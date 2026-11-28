@@ -1498,6 +1498,7 @@ fn claims_render_settings(resource_highlight: bool) -> RenderSettings {
         compound_map_time: false,
         show_resource_icons: false,
         show_territory_ornaments: false,
+        show_overflowing_tags_and_icons: false,
         hq_crown_style: HqCrownStyle::default(),
         hq_crown_scale: 1.0,
         war_outline: Default::default(),

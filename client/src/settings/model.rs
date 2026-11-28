@@ -40,6 +40,8 @@ pub(crate) struct Settings {
     pub territory_fill_opacity: f64,
     pub show_resource_icons: bool,
     pub show_territory_ornaments: bool,
+    /// Guild tags and resource icons drawn whole where they do not fit their territory.
+    pub show_overflowing_tags_and_icons: bool,
     #[serde(deserialize_with = "lenient_default")]
     pub hq_crown_style: HqCrownStyle,
     #[serde(deserialize_with = "lenient_default")]
@@ -99,6 +101,7 @@ impl Default for Settings {
             territory_fill_opacity: DEFAULT_TERRITORY_OPACITY,
             show_resource_icons: true,
             show_territory_ornaments: false,
+            show_overflowing_tags_and_icons: false,
             hq_crown_style: HqCrownStyle::default(),
             cooldown_display: CooldownDisplay::default(),
             hq_crown_scale: DEFAULT_HQ_CROWN_SCALE,

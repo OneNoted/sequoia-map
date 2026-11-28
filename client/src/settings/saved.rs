@@ -255,7 +255,11 @@ mod tests {
     #[test]
     fn the_blob_is_written_as_before() {
         let before: serde_json::Value = serde_json::from_str(r#"{"defaults_version":4,"show_connections":true,"abbreviate_names":true,"show_countdown":false,"granular_map_time":false,"compound_map_time":true,"show_names":false,"show_claim_labels":false,"show_far_zoom_territory_tags":true,"thick_cooldown_borders":true,"bold_connections":false,"connection_style":"Classic","connection_opacity_scale":1.0,"connection_solid_opacity":1.0,"connection_thickness_scale":1.0,"sidebar_open":false,"war_panel_open":true,"war_panel_width":300.0,"show_war_queue":true,"show_war_markers":true,"activity_include_unconfirmed":false,"show_player_heads":true,"player_head_render_head":true,"player_head_render_label":false,"player_head_size":20.0,"resource_highlight":false,"resource_highlight_opacity":0.45,"territory_fill_opacity":0.26,"defense_highlight":false,"map_intel_enabled":false,"show_resource_icons":true,"show_territory_ornaments":false,"hq_crown_style":"NameBelow","cooldown_display":"Fill","hq_crown_scale":1.0,"war_outline":{"style":"Solid","color":"Stage","progress":true,"width":1.0,"opacity":0.88},"manual_sr_scalar":1.5,"auto_sr_scalar_enabled":true,"show_leaderboard_sr_gain":false,"show_leaderboard_sr_value":false,"show_leaderboard_territory_count":true,"show_leaderboard_online":true,"leaderboard_sort_by_sr":false,"heat_mode_enabled":false,"heat_live_source":"all_time","heat_history_basis":"season_cumulative","heat_selected_season_id":null,"readable_font":false,"show_minimap":false,"name_color":"Guild","tag_color":"Guild","label_scale_master":1.0,"label_scale_static":1.0,"label_scale_static_name":1.0,"label_scale_dynamic":1.0,"label_scale_icons":1.0,"sidebar_width":420.0,"show_debug_info":false}"#).unwrap();
-        assert_eq!(document(&Settings::default(), &Layout::default()), before);
+        // Settings added since are written too, at their defaults, and a blob from before
+        // them reads as those defaults.
+        let mut written = before.clone();
+        written["show_overflowing_tags_and_icons"] = json!(false);
+        assert_eq!(document(&Settings::default(), &Layout::default()), written);
         assert_eq!(loaded(before), (Settings::default(), Layout::default()));
     }
 
@@ -274,6 +278,7 @@ mod tests {
             label_scale_static_name: 1.35,
             heat_selected_season_id: Some(30),
             manual_sr_scalar: 2.25,
+            show_overflowing_tags_and_icons: true,
             ..Settings::default()
         };
         let layout = Layout {

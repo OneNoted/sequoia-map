@@ -30,10 +30,11 @@ use sequoia_map_engine::label_layout::{
 use sequoia_map_engine::minimap::MinimapLayout;
 use sequoia_map_engine::overlay_sizing::{
     STATIC_NAME_BASELINE_GAP_MULTIPLIER, STATIC_NAME_MIN_RENDERED_PX, compute_dynamic_label_sizing,
-    compute_far_zoom_tag_sizing, compute_resource_icon_center_y_world,
-    compute_resource_icon_label_lift_world, compute_resource_icon_size_world,
-    compute_static_label_sizing, compute_territory_ornament_sizing,
-    compute_territory_ornament_tint, static_name_bottom_bound,
+    compute_far_zoom_tag_sizing, compute_overflowing_resource_icon_center_y_world,
+    compute_resource_icon_center_y_world, compute_resource_icon_label_lift_world,
+    compute_resource_icon_size_world, compute_static_label_sizing,
+    compute_territory_ornament_sizing, compute_territory_ornament_tint, dynamic_label_sizing,
+    static_name_bottom_bound,
 };
 use sequoia_map_engine::scene::{
     LABEL_VISIBILITY_MIN_SCALE, NextRefresh, Rebuild, TIMER_VISIBILITY_MIN_SCALE,
@@ -427,19 +428,21 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
 }
 
+/// Whether a territory `sw` x `sh` CSS pixels on screen draws its resource icons: when they
+/// are on and it has some, and it is large enough for them unless the viewer keeps icons that
+/// do not fit.
 #[inline]
 fn resource_icons_visible_for_territory(
-    show_resource_icons: bool,
+    settings: &RenderSettings,
     sw: f32,
     sh: f32,
     detail_layout_alpha: f32,
     resources: &Resources,
 ) -> bool {
-    show_resource_icons
-        && sw > 55.0
-        && sh > 35.0
-        && detail_layout_alpha > 0.001
+    settings.show_resource_icons
         && resource_icons_drawable(resources)
+        && (settings.show_overflowing_tags_and_icons
+            || (sw > 55.0 && sh > 35.0 && detail_layout_alpha > 0.001))
 }
 
 #[inline]
@@ -465,27 +468,18 @@ fn far_zoom_tags_active(settings: &RenderSettings, px_per_world: f32) -> bool {
         && claim_label_zoom_active(f64::from(px_per_world))
 }
 
-/// An HQ territory's caption, the line naming its owner, as the static label pass lays it out
-/// at this zoom: the far-zoom tag when zoomed out with tags on, the static tag otherwise,
-/// nothing under claim labels. The crown is sized from it and makes room for it if drawn.
-fn hq_caption_metrics(
-    ct: &ClientTerritory,
-    settings: &RenderSettings,
-    px_per_world: f32,
-) -> Caption {
+/// A territory's caption, the line naming its owner, as the static label pass lays it out at
+/// this zoom: the far-zoom tag when zoomed out with tags on, the static tag otherwise, nothing
+/// under claim labels. An HQ's crown is sized from it and makes room for it if drawn.
+fn caption_metrics(ct: &ClientTerritory, settings: &RenderSettings, px_per_world: f32) -> Caption {
     let loc = &ct.territory.location;
     let (ww, hh) = (loc.width() as f32, loc.height() as f32);
     let (sw, sh) = (ww * px_per_world, hh * px_per_world);
     let cy = loc.midpoint_y() as f32;
     let icon_alpha =
         compute_label_layout_metrics(f64::from(sw), f64::from(sh), false).detail_layout_alpha;
-    let icons_visible = resource_icons_visible_for_territory(
-        settings.show_resource_icons,
-        sw,
-        sh,
-        icon_alpha,
-        &ct.territory.resources,
-    );
+    let icons_visible =
+        resource_icons_visible_for_territory(settings, sw, sh, icon_alpha, &ct.territory.resources);
     let static_sizing = compute_static_label_sizing(ww, hh);
     let static_tag_size = static_sizing.as_ref().map_or(0.0, |sizing| {
         sizing.tag_size * settings.label_scales.static_tag()
@@ -499,8 +493,13 @@ fn hq_caption_metrics(
         };
     }
     if far_zoom_tags_active(settings, px_per_world) {
-        let sizing =
-            compute_far_zoom_tag_sizing(sw, sh, px_per_world, settings.label_scales.static_tag());
+        let sizing = compute_far_zoom_tag_sizing(
+            sw,
+            sh,
+            px_per_world,
+            settings.label_scales.static_tag(),
+            settings.show_overflowing_tags_and_icons,
+        );
         let lift = compute_resource_icon_label_lift_world(hh, icon_alpha, icons_visible);
         let has_tag =
             !ct.territory.guild.is_unclaimed() && !ct.territory.guild.prefix.trim().is_empty();
@@ -540,7 +539,7 @@ fn hq_layout(
     hq: HqCrown,
     px_per_world: f32,
 ) -> (HqLayout, Caption) {
-    let caption = hq_caption_metrics(ct, settings, px_per_world);
+    let caption = caption_metrics(ct, settings, px_per_world);
     let loc = &ct.territory.location;
     let territory = TerritoryBox {
         top: loc.top() as f32,
@@ -1999,9 +1998,23 @@ impl GpuRenderer {
             return None;
         };
 
+        // The pixel font sharpens coverage around one threshold (`fs_main`), which keeps its
+        // block strokes crisp; the readable font's thin strokes need their coverage kept
+        // (`text_readable.wgsl`). The pixel font's module is `text.wgsl` alone, as it was.
+        let (text_source, fragment_entry_point) = if readable_font {
+            (
+                concat!(
+                    include_str!("text.wgsl"),
+                    include_str!("text_readable.wgsl")
+                ),
+                "fs_readable_font",
+            )
+        } else {
+            (include_str!("text.wgsl"), "fs_main")
+        };
         let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("text-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("text.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(text_source.into()),
         });
 
         let text_instance_layout = wgpu::VertexBufferLayout {
@@ -2050,7 +2063,7 @@ impl GpuRenderer {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &text_shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fragment_entry_point),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -3159,9 +3172,13 @@ impl GpuRenderer {
                         if ct.territory.guild.prefix.trim().is_empty() {
                             continue;
                         }
-                        let Some(sizing) =
-                            compute_far_zoom_tag_sizing(sw, sh, scale, static_tag_scale)
-                        else {
+                        let Some(sizing) = compute_far_zoom_tag_sizing(
+                            sw,
+                            sh,
+                            scale,
+                            static_tag_scale,
+                            settings.show_overflowing_tags_and_icons,
+                        ) else {
                             continue;
                         };
                         let hq_placement = is_hq.then(|| hq_layout(ct, settings, hq, scale));
@@ -3175,7 +3192,7 @@ impl GpuRenderer {
                                     tracking_units: tag_tracking_units,
                                 },
                                 sizing.font_height_world,
-                                sizing.max_width_world,
+                                sizing.fit_width_world,
                                 FAR_ZOOM_CAPTION_MIN_PX / scale,
                             ),
                             None => (ct.territory.guild.prefix.trim(), sizing.font_height_world),
@@ -3195,7 +3212,7 @@ impl GpuRenderer {
                             compute_label_layout_metrics(sw as f64, sh as f64, false)
                                 .detail_layout_alpha;
                         let resource_icons_visible = resource_icons_visible_for_territory(
-                            settings.show_resource_icons,
+                            settings,
                             sw,
                             sh,
                             resource_icon_detail_layout_alpha,
@@ -3254,7 +3271,7 @@ impl GpuRenderer {
                         compute_label_layout_metrics(sw as f64, sh as f64, false)
                             .detail_layout_alpha;
                     let resource_icons_visible = resource_icons_visible_for_territory(
-                        settings.show_resource_icons,
+                        settings,
                         sw,
                         sh,
                         resource_icon_detail_layout_alpha,
@@ -3295,6 +3312,13 @@ impl GpuRenderer {
                         let tag_halo_boost = 1.0 - smoothstep_f32(9.6, 13.8, tag_px);
                         let tag_halo_alpha = (0.70 - tag_halo_boost * 0.22).clamp(0.42, 0.76);
 
+                        // A tag wider than its territory is narrowed to fit, unless the viewer
+                        // keeps it whole.
+                        let tag_draw_w = if settings.show_overflowing_tags_and_icons {
+                            f32::INFINITY
+                        } else {
+                            tag_max_w
+                        };
                         push_text_line(
                             &mut instances,
                             glyphs,
@@ -3303,7 +3327,7 @@ impl GpuRenderer {
                             cx,
                             tag_y,
                             caption_size,
-                            tag_max_w,
+                            tag_draw_w,
                             tag_tracking_units,
                             tag_color,
                             [0.0, 0.0, 0.0, tag_halo_alpha],
@@ -3491,7 +3515,7 @@ impl GpuRenderer {
                     && time_px >= DYNAMIC_TIME_MIN_RENDERED_PX;
                 let has_timer_line = show_dynamic_time || show_dynamic_cooldown;
                 let resource_icons_visible = resource_icons_visible_for_territory(
-                    settings.show_resource_icons,
+                    settings,
                     sw,
                     sh,
                     detail_layout_alpha,
@@ -3692,7 +3716,7 @@ impl GpuRenderer {
             let resource_icon_detail_layout_alpha =
                 compute_label_layout_metrics(sw as f64, sh as f64, false).detail_layout_alpha;
             let resource_icons_visible = resource_icons_visible_for_territory(
-                settings.show_resource_icons,
+                settings,
                 sw,
                 sh,
                 resource_icon_detail_layout_alpha,
@@ -3815,10 +3839,19 @@ impl GpuRenderer {
                 resource_icons_visible,
             );
 
-            let Some(sizing) =
-                compute_dynamic_label_sizing(ww, hh, scale, dynamic_label_scale, state.is_fresh)
-            else {
-                continue;
+            let overflowing = settings.show_overflowing_tags_and_icons;
+            let sizing = match compute_dynamic_label_sizing(
+                ww,
+                hh,
+                scale,
+                dynamic_label_scale,
+                state.is_fresh,
+            ) {
+                Some(sizing) => sizing,
+                None if overflowing => {
+                    dynamic_label_sizing(ww, dynamic_label_scale, state.is_fresh)
+                }
+                None => continue,
             };
             let tag_size = sizing.tag_size;
             let detail_size = sizing.detail_size;
@@ -3890,14 +3923,35 @@ impl GpuRenderer {
             } else {
                 content_bottom_y + icon_size_world / 2.0 + icon_offset_world
             };
-            let Some(icon_y) = compute_resource_icon_center_y_world(
+            let icon_y = match compute_resource_icon_center_y_world(
                 loc.top() as f32,
                 hh,
                 detail_layout_alpha,
                 base_icon_y,
                 icon_size_world,
-            ) else {
-                continue;
+            ) {
+                Some(icon_y) => icon_y,
+                None if overflowing => {
+                    // Below the tag as drawn, which zoomed out can be taller than the
+                    // territory. An HQ's caption is already in the labels above.
+                    let caption = caption_metrics(ct, settings, px_per_world);
+                    let below_tag = if caption.drawn && !is_hq {
+                        caption.center_y
+                            + caption.size * 0.5
+                            + icon_size_world * 0.5
+                            + icon_offset_world
+                    } else {
+                        base_icon_y
+                    };
+                    compute_overflowing_resource_icon_center_y_world(
+                        loc.top() as f32,
+                        hh,
+                        detail_layout_alpha,
+                        base_icon_y.max(below_tag),
+                        icon_size_world,
+                    )
+                }
+                None => continue,
             };
             let total_w = (icon_kinds.len() as f32 - 1.0) * icon_gap_world + icon_size_world;
             let mut dx = cx - total_w / 2.0;
