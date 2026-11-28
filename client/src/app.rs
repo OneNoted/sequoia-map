@@ -542,6 +542,7 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
             compound_map_time: s.compound_map_time,
             show_resource_icons: s.show_resource_icons,
             show_territory_ornaments: s.show_territory_ornaments,
+            show_overflowing_tags_and_icons: s.show_overflowing_tags_and_icons,
             hq_crown_style: s.hq_crown_style,
             hq_crown_scale: s.hq_crown_scale as f32,
             war_outline: s.war_outline,

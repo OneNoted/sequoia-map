@@ -49,7 +49,12 @@ pub struct StaticLabelSizing {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FarZoomTagSizing {
     pub font_height_world: f32,
+    /// The widest the tag is drawn: past it, it is shortened. Unbounded for a viewer who keeps
+    /// tags that do not fit.
     pub max_width_world: f32,
+    /// The width the territory offers its caption, which an HQ's guild name must fit in to be
+    /// drawn instead of the tag.
+    pub fit_width_world: f32,
     pub alpha: f32,
 }
 
@@ -125,11 +130,17 @@ pub fn compute_static_label_sizing(ww: f32, hh: f32) -> Option<StaticLabelSizing
     })
 }
 
+/// A zoomed-out guild tag in a territory `sw` x `sh` CSS pixels on screen at camera `scale`.
+/// A territory too small for its tag fades it, fits it to its height and width (shortening it
+/// with an ellipsis where it is wider) or, smallest, leaves it out (`None`). With
+/// `show_overflowing`, such a tag is drawn whole and opaque at the size it has where it fits,
+/// past the territory's edges; a tag that fits is sized as without it.
 pub fn compute_far_zoom_tag_sizing(
     sw: f32,
     sh: f32,
     scale: f32,
     tag_scale: f32,
+    show_overflowing: bool,
 ) -> Option<FarZoomTagSizing> {
     if !sw.is_finite() || !sh.is_finite() || !scale.is_finite() || scale <= 0.0 {
         return None;
@@ -137,35 +148,49 @@ pub fn compute_far_zoom_tag_sizing(
     if !tag_scale.is_finite() {
         return None;
     }
-    if sw < FAR_ZOOM_TAG_MIN_SCREEN_W || sh < FAR_ZOOM_TAG_MIN_SCREEN_H {
-        return None;
-    }
 
-    let max_font_px = sh * FAR_ZOOM_TAG_BOX_H_FRACTION;
-    if max_font_px < FAR_ZOOM_TAG_MIN_RENDERED_PX {
+    let box_w_px = sw * FAR_ZOOM_TAG_BOX_W_FRACTION;
+    let box_h_px = sh * FAR_ZOOM_TAG_BOX_H_FRACTION;
+    let fits = sw >= FAR_ZOOM_TAG_MIN_SCREEN_W
+        && sh >= FAR_ZOOM_TAG_MIN_SCREEN_H
+        && box_h_px >= FAR_ZOOM_TAG_MIN_RENDERED_PX;
+    if !fits && !show_overflowing {
         return None;
     }
+    // The room the tag is sized to: none of the territory's, for an overflowing tag.
+    let (max_font_px, max_held_w_px) = if show_overflowing {
+        (f32::INFINITY, f32::INFINITY)
+    } else {
+        (box_h_px, box_w_px)
+    };
 
     // The static tag's size at the map's zoom, never smaller than its size at the hold zoom.
     // Only that held size is fitted to the territory, so the tag zooms with the map into the
     // static tag at the handover without changing size. Above 100% the held size grows only
     // while the territory's width still holds a letter and an ellipsis, so a larger size never
     // shortens a tag to nothing.
-    let box_w_px = sw * FAR_ZOOM_TAG_BOX_W_FRACTION;
     let held_px = |tag_scale: f32| {
         (STATIC_TAG_SIZE_WORLD * tag_scale * FAR_ZOOM_TAG_HOLD_SCALE)
             .min(max_font_px)
             .max(FAR_ZOOM_TAG_MIN_RENDERED_PX)
     };
     let held = held_px(tag_scale.min(1.0))
-        .max(held_px(tag_scale).min(box_w_px / FAR_ZOOM_TAG_MIN_WIDTH_EMS));
+        .max(held_px(tag_scale).min(max_held_w_px / FAR_ZOOM_TAG_MIN_WIDTH_EMS));
     let font_px = (STATIC_TAG_SIZE_WORLD * tag_scale * scale).max(held);
-    let width_px = box_w_px.max(font_px * 1.6);
-    let alpha = smoothstep_f32(8.0, 14.0, sh).min(smoothstep_f32(11.0, 22.0, sw));
+    let fit_width_px = box_w_px.max(font_px * 1.6);
+    let (max_width_px, alpha) = if show_overflowing {
+        (f32::INFINITY, 1.0)
+    } else {
+        (
+            fit_width_px,
+            smoothstep_f32(8.0, 14.0, sh).min(smoothstep_f32(11.0, 22.0, sw)),
+        )
+    };
 
     Some(FarZoomTagSizing {
         font_height_world: font_px / scale,
-        max_width_world: width_px / scale,
+        max_width_world: max_width_px / scale,
+        fit_width_world: fit_width_px / scale,
         alpha,
     })
 }
@@ -220,7 +245,16 @@ pub fn compute_dynamic_label_sizing(
     if !dynamic_label_visible(sw, sh) {
         return None;
     }
+    Some(dynamic_label_sizing(ww, dynamic_label_scale, is_fresh))
+}
 
+/// The timer lines' sizes for a territory `ww` world units wide, whether or not it has room
+/// on screen to show them: what overflowing resource icons are placed below.
+pub fn dynamic_label_sizing(
+    ww: f32,
+    dynamic_label_scale: f32,
+    is_fresh: bool,
+) -> DynamicLabelSizing {
     let small_timer_factor = 0.0;
     let tag_size = DYNAMIC_TAG_SIZE_WORLD * dynamic_label_scale;
     let detail_size = DYNAMIC_DETAIL_SIZE_WORLD * dynamic_label_scale;
@@ -233,7 +267,7 @@ pub fn compute_dynamic_label_sizing(
     let cooldown_size = DYNAMIC_COOLDOWN_SIZE_WORLD * dynamic_label_scale;
     let line_gap = DYNAMIC_LINE_GAP_WORLD * dynamic_label_scale;
 
-    Some(DynamicLabelSizing {
+    DynamicLabelSizing {
         small_timer_factor,
         tag_size,
         detail_size,
@@ -242,7 +276,7 @@ pub fn compute_dynamic_label_sizing(
         line_gap,
         time_max_width: timer_max_width_world(ww, DYNAMIC_TIME_MIN_WIDTH_WORLD),
         cooldown_max_width: timer_max_width_world(ww, DYNAMIC_COOLDOWN_MIN_WIDTH_WORLD),
-    })
+    }
 }
 
 pub fn compute_resource_icon_size_world(icon_scale: f32) -> f32 {
@@ -268,6 +302,9 @@ pub fn compute_resource_icon_label_lift_world(
         * alpha
 }
 
+/// The centre of a territory's row of resource icons: no higher than `base_center_y`, below
+/// its labels, and in the lower part of the territory. `None` where the row would not fit
+/// inside it.
 pub fn compute_resource_icon_center_y_world(
     territory_top: f32,
     territory_height: f32,
@@ -277,13 +314,31 @@ pub fn compute_resource_icon_center_y_world(
 ) -> Option<f32> {
     let territory_height = territory_height.max(0.0);
     let icon_half = icon_size_world.max(1.0) * 0.5;
-    let top_limit = territory_top + icon_half + RESOURCE_ICON_EDGE_PADDING_WORLD;
     let bottom_limit =
         territory_top + territory_height - icon_half - RESOURCE_ICON_EDGE_PADDING_WORLD;
-    if bottom_limit <= top_limit {
-        return None;
-    }
+    let center_y = compute_overflowing_resource_icon_center_y_world(
+        territory_top,
+        territory_height,
+        detail_layout_alpha,
+        base_center_y,
+        icon_size_world,
+    );
+    let top_limit = territory_top + icon_half + RESOURCE_ICON_EDGE_PADDING_WORLD;
+    (bottom_limit > top_limit && center_y <= bottom_limit).then_some(center_y)
+}
 
+/// [`compute_resource_icon_center_y_world`] for a row kept where it does not fit: where it
+/// would go in a territory tall enough, hanging past this one's bottom edge.
+pub fn compute_overflowing_resource_icon_center_y_world(
+    territory_top: f32,
+    territory_height: f32,
+    detail_layout_alpha: f32,
+    base_center_y: f32,
+    icon_size_world: f32,
+) -> f32 {
+    let territory_height = territory_height.max(0.0);
+    let icon_half = icon_size_world.max(1.0) * 0.5;
+    let top_limit = territory_top + icon_half + RESOURCE_ICON_EDGE_PADDING_WORLD;
     let lower_anchor = territory_top
         + territory_height
             * lerp_f32(
@@ -291,11 +346,7 @@ pub fn compute_resource_icon_center_y_world(
                 RESOURCE_ICON_LOWER_ANCHOR_END_RATIO,
                 detail_layout_alpha,
             );
-    let desired_center_y = base_center_y.max(lower_anchor).max(top_limit);
-    if desired_center_y > bottom_limit {
-        return None;
-    }
-    Some(desired_center_y)
+    base_center_y.max(lower_anchor).max(top_limit)
 }
 
 pub fn compute_territory_ornament_sizing(
@@ -372,9 +423,10 @@ pub fn teammate_head_px(min_px: f64, scale: f64) -> f64 {
 mod tests {
     use super::{
         compute_dynamic_label_sizing, compute_far_zoom_tag_sizing,
-        compute_resource_icon_center_y_world, compute_resource_icon_label_lift_world,
-        compute_static_label_sizing, compute_territory_ornament_sizing,
-        compute_territory_ornament_tint, teammate_head_px,
+        compute_overflowing_resource_icon_center_y_world, compute_resource_icon_center_y_world,
+        compute_resource_icon_label_lift_world, compute_static_label_sizing,
+        compute_territory_ornament_sizing, compute_territory_ornament_tint, dynamic_label_sizing,
+        teammate_head_px,
     };
 
     fn assert_close(actual: f32, expected: f32) {
@@ -402,8 +454,10 @@ mod tests {
 
     #[test]
     fn far_zoom_tags_hold_a_readable_size_once_the_map_would_shrink_them_below_it() {
-        let near = compute_far_zoom_tag_sizing(42.0, 18.0, 0.20, 1.0).expect("sizing should exist");
-        let far = compute_far_zoom_tag_sizing(42.0, 18.0, 0.10, 1.0).expect("sizing should exist");
+        let near =
+            compute_far_zoom_tag_sizing(42.0, 18.0, 0.20, 1.0, false).expect("sizing should exist");
+        let far =
+            compute_far_zoom_tag_sizing(42.0, 18.0, 0.10, 1.0, false).expect("sizing should exist");
 
         assert_close(near.font_height_world * 0.20, far.font_height_world * 0.10);
         assert_close(near.max_width_world * 0.20, far.max_width_world * 0.10);
@@ -414,7 +468,7 @@ mod tests {
         // A large territory at overview zoom, well past where tags stop shrinking.
         let (ww, hh, scale) = (500.0, 250.0, 0.16);
         let px = |tag_scale| {
-            compute_far_zoom_tag_sizing(ww * scale, hh * scale, scale, tag_scale)
+            compute_far_zoom_tag_sizing(ww * scale, hh * scale, scale, tag_scale, false)
                 .expect("a large territory has a far tag")
                 .font_height_world
                 * scale
@@ -431,7 +485,7 @@ mod tests {
         // A narrow territory, 32 px wide at this zoom.
         let (ww, hh, scale) = (200.0, 200.0, 0.16);
         let sizing = |tag_scale| {
-            compute_far_zoom_tag_sizing(ww * scale, hh * scale, scale, tag_scale)
+            compute_far_zoom_tag_sizing(ww * scale, hh * scale, scale, tag_scale, false)
                 .expect("the territory has a far tag")
         };
         let default = sizing(1.0);
@@ -458,7 +512,7 @@ mod tests {
             .expect("a large territory has a static tag")
             .tag_size;
         for tag_scale in [0.94, 1.0, 1.5, 2.0, 3.0, 4.0] {
-            let far = compute_far_zoom_tag_sizing(ww * scale, hh * scale, scale, tag_scale)
+            let far = compute_far_zoom_tag_sizing(ww * scale, hh * scale, scale, tag_scale, false)
                 .expect("a large territory has a far tag");
             assert_close(far.font_height_world, tag_world * tag_scale);
         }
@@ -472,7 +526,7 @@ mod tests {
             for step in 10..=60 {
                 let scale = step as f32 / 100.0;
                 let Some(sizing) =
-                    compute_far_zoom_tag_sizing(ww * scale, hh * scale, scale, tag_scale)
+                    compute_far_zoom_tag_sizing(ww * scale, hh * scale, scale, tag_scale, false)
                 else {
                     continue;
                 };
@@ -488,19 +542,19 @@ mod tests {
 
     #[test]
     fn far_zoom_tag_sizing_hides_impossible_boxes() {
-        assert!(compute_far_zoom_tag_sizing(9.0, 18.0, 0.30, 1.0).is_none());
-        assert!(compute_far_zoom_tag_sizing(42.0, 7.0, 0.30, 1.0).is_none());
+        assert!(compute_far_zoom_tag_sizing(9.0, 18.0, 0.30, 1.0, false).is_none());
+        assert!(compute_far_zoom_tag_sizing(42.0, 7.0, 0.30, 1.0, false).is_none());
     }
 
     #[test]
     fn far_zoom_tag_sizing_rejects_non_finite_tag_scale() {
-        assert!(compute_far_zoom_tag_sizing(42.0, 18.0, 0.30, f32::NAN).is_none());
-        assert!(compute_far_zoom_tag_sizing(42.0, 18.0, 0.30, f32::INFINITY).is_none());
+        assert!(compute_far_zoom_tag_sizing(42.0, 18.0, 0.30, f32::NAN, false).is_none());
+        assert!(compute_far_zoom_tag_sizing(42.0, 18.0, 0.30, f32::INFINITY, false).is_none());
     }
 
     #[test]
     fn far_zoom_tag_sizing_keeps_small_readable_boxes() {
-        let sizing = compute_far_zoom_tag_sizing(18.0, 10.0, 0.30, 1.0)
+        let sizing = compute_far_zoom_tag_sizing(18.0, 10.0, 0.30, 1.0, false)
             .expect("small readable territory should keep a tag");
 
         assert!(sizing.font_height_world * 0.30 >= 7.5);
@@ -509,9 +563,57 @@ mod tests {
     }
 
     #[test]
+    fn a_far_tag_that_does_not_fit_is_kept_whole_and_opaque_when_asked() {
+        let scale = 0.30;
+        // Too small for a tag, and small enough to fade and narrow one.
+        for (sw, sh) in [(9.0, 18.0), (42.0, 7.0), (18.0, 10.0)] {
+            let kept = compute_far_zoom_tag_sizing(sw, sh, scale, 1.0, true)
+                .expect("an overflowing tag is kept");
+            assert_eq!(kept.alpha, 1.0);
+            assert_eq!(kept.max_width_world, f32::INFINITY);
+            // The size it has in a territory that holds it, not one fitted to this one.
+            assert_close(kept.font_height_world * scale, 12.0);
+            assert_close(kept.fit_width_world * scale, (sw * 0.92).max(12.0 * 1.6));
+        }
+        let faded = compute_far_zoom_tag_sizing(18.0, 10.0, scale, 1.0, false)
+            .expect("a small readable territory keeps its tag");
+        assert!(faded.alpha < 1.0);
+        assert!(faded.font_height_world * scale < 12.0);
+    }
+
+    #[test]
+    fn a_far_tag_that_fits_is_the_same_whether_or_not_overflow_is_kept() {
+        for (sw, sh, scale) in [(80.0, 40.0, 0.16), (60.0, 30.0, 0.30), (120.0, 60.0, 0.55)] {
+            for tag_scale in [0.6, 1.0, 1.5, 2.0] {
+                let fitted = compute_far_zoom_tag_sizing(sw, sh, scale, tag_scale, false)
+                    .expect("the territory holds its tag");
+                let kept = compute_far_zoom_tag_sizing(sw, sh, scale, tag_scale, true)
+                    .expect("an overflowing tag is kept");
+                assert_eq!(fitted.alpha, 1.0, "{sw}x{sh} at {scale}");
+                assert_eq!(kept.alpha, 1.0);
+                assert_close(kept.font_height_world, fitted.font_height_world);
+                assert_close(kept.fit_width_world, fitted.fit_width_world);
+                assert_close(fitted.fit_width_world, fitted.max_width_world);
+            }
+        }
+    }
+
+    #[test]
+    fn far_zoom_tag_sizing_rejects_bad_input_even_when_overflow_is_kept() {
+        assert!(compute_far_zoom_tag_sizing(42.0, 18.0, 0.30, f32::NAN, true).is_none());
+        assert!(compute_far_zoom_tag_sizing(f32::NAN, 18.0, 0.30, 1.0, true).is_none());
+        assert!(compute_far_zoom_tag_sizing(42.0, 18.0, 0.0, 1.0, true).is_none());
+    }
+
+    #[test]
     fn dynamic_sizing_still_hides_when_territory_is_too_small() {
         let sizing = compute_dynamic_label_sizing(20.0, 18.0, 1.0, 1.0, true);
         assert!(sizing.is_none());
+        // Its sizes, for overflowing icons to be placed below, are those a visible one has.
+        assert_eq!(
+            compute_dynamic_label_sizing(200.0, 180.0, 1.0, 1.0, true),
+            Some(dynamic_label_sizing(200.0, 1.0, true))
+        );
     }
 
     #[test]
@@ -542,6 +644,27 @@ mod tests {
     fn resource_icon_center_hides_when_vertical_space_would_overlap_labels() {
         let center = compute_resource_icon_center_y_world(100.0, 70.0, 1.0, 260.0, 29.0);
         assert!(center.is_none());
+    }
+
+    #[test]
+    fn a_kept_resource_icon_row_that_does_not_fit_hangs_below_the_labels() {
+        // Below the labels, past the bottom edge (170) of a territory too short for it.
+        assert_close(
+            compute_overflowing_resource_icon_center_y_world(100.0, 70.0, 1.0, 260.0, 29.0),
+            260.0,
+        );
+        // Shorter than the icon itself: still below the labels and clear of the top edge.
+        assert_close(
+            compute_overflowing_resource_icon_center_y_world(100.0, 20.0, 0.0, 90.0, 29.0),
+            117.5,
+        );
+        // A row that fits is placed the same either way.
+        assert_eq!(
+            compute_resource_icon_center_y_world(100.0, 120.0, 1.0, 145.0, 29.0),
+            Some(compute_overflowing_resource_icon_center_y_world(
+                100.0, 120.0, 1.0, 145.0, 29.0
+            ))
+        );
     }
 
     #[test]

@@ -131,6 +131,7 @@ pub(crate) fn SettingsPanel() -> impl IntoView {
                         (ZoomedOutLabels::Off, Signal::stored("Off")),
                     ]
                 />
+                <SettingsSwitch label="Overflowing Tags & Icons" setting=settings::OVERFLOWING_TAGS_AND_ICONS hint="Drawn whole past a territory too small for them" />
                 <SettingsSwitch label="Readable Font" shortcut="F" setting=settings::READABLE_FONT hint="Plain text instead of the pixel font" />
                 <SettingsColorRow label="Territory name color" setting=settings::NAME_COLOR />
                 <SettingsColorRow label="Guild tag color" setting=settings::TAG_COLOR />

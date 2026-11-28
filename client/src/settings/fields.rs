@@ -126,6 +126,8 @@ pub(crate) const ZOOMED_OUT: Setting<ZoomedOutLabels> = Setting {
         ) = choice.flags(settings.show_far_zoom_territory_tags);
     },
 };
+pub(crate) const OVERFLOWING_TAGS_AND_ICONS: Setting<bool> =
+    setting!("Overflowing Tags & Icons", show_overflowing_tags_and_icons);
 pub(crate) const READABLE_FONT: Setting<bool> = setting!("Readable Font", readable_font);
 pub(crate) const NAME_COLOR: Setting<NameColor> = setting!("Territory name color", name_color);
 pub(crate) const TAG_COLOR: Setting<NameColor> = setting!("Guild tag color", tag_color);

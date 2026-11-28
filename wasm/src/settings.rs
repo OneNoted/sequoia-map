@@ -208,6 +208,10 @@ pub struct RenderSettings {
     pub compound_map_time: bool,
     pub show_resource_icons: bool,
     pub show_territory_ornaments: bool,
+    /// Guild tags and resource icons that do not fit their territory are drawn whole and
+    /// opaque, past its edges, instead of being shortened, faded or left out. What fits is
+    /// drawn as without it, and tags and icons still follow their own settings.
+    pub show_overflowing_tags_and_icons: bool,
 
     // Headquarters.
     pub hq_crown_style: HqCrownStyle,
@@ -349,8 +353,10 @@ impl RenderSettings {
         let timers = self.show_countdown != previous.show_countdown
             || self.granular_map_time != previous.granular_map_time
             || self.compound_map_time != previous.compound_map_time;
-        // Resource icons lift every label above them.
-        let resource_icons = self.show_resource_icons != previous.show_resource_icons;
+        // Resource icons lift every label above them, and keeping ones that do not fit shows
+        // more of them, along with whole tags.
+        let resource_icons = self.show_resource_icons != previous.show_resource_icons
+            || self.show_overflowing_tags_and_icons != previous.show_overflowing_tags_and_icons;
         let ornaments = self.show_territory_ornaments != previous.show_territory_ornaments;
         // The crown moves every label of its territory.
         let hq = self.hq_crown_style != previous.hq_crown_style
@@ -424,6 +430,7 @@ pub(crate) mod tests {
             compound_map_time: true,
             show_resource_icons: true,
             show_territory_ornaments: false,
+            show_overflowing_tags_and_icons: false,
             hq_crown_style: super::HqCrownStyle::NameBelow,
             hq_crown_scale: 1.0,
             war_outline: super::WarOutline::default(),
@@ -598,10 +605,12 @@ pub(crate) mod tests {
                 ..Rebuild::NONE
             }
         );
-        // Names, resource icons, static scales and the HQ crown shift every label layer.
+        // Names, resource icons, overflowing tags and icons, static scales and the HQ crown
+        // shift every label layer.
         for change in [
             (|s: &mut RenderSettings| s.show_names = true) as fn(&mut RenderSettings),
             |s| s.show_resource_icons = false,
+            |s| s.show_overflowing_tags_and_icons = true,
             |s| s.label_scales.master = 1.5,
             |s| s.hq_crown_style = super::HqCrownStyle::Fill,
             |s| s.hq_crown_scale = 1.3,
