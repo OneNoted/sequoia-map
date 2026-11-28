@@ -1998,9 +1998,23 @@ impl GpuRenderer {
             return None;
         };
 
+        // The pixel font sharpens coverage around one threshold (`fs_main`), which keeps its
+        // block strokes crisp; the readable font's thin strokes need their coverage kept
+        // (`text_readable.wgsl`). The pixel font's module is `text.wgsl` alone, as it was.
+        let (text_source, fragment_entry_point) = if readable_font {
+            (
+                concat!(
+                    include_str!("text.wgsl"),
+                    include_str!("text_readable.wgsl")
+                ),
+                "fs_readable_font",
+            )
+        } else {
+            (include_str!("text.wgsl"), "fs_main")
+        };
         let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("text-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("text.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(text_source.into()),
         });
 
         let text_instance_layout = wgpu::VertexBufferLayout {
@@ -2049,7 +2063,7 @@ impl GpuRenderer {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &text_shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fragment_entry_point),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: Some(wgpu::BlendState::ALPHA_BLENDING),
