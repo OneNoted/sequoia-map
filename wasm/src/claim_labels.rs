@@ -1,11 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::territory::ClientTerritoryMap;
 use crate::viewport::Viewport;
 
 pub const CLAIM_LABEL_MIN_SCALE: f64 = 0.10;
 pub const CLAIM_LABEL_MAX_SCALE: f64 = 0.60;
-const CLAIM_LABEL_GUILD_AGGREGATE_MAX_SCALE: f64 = CLAIM_LABEL_MAX_SCALE;
 pub const CLAIM_LABEL_FULL_NAME_MIN_SCALE: f64 = 0.14;
 pub const CLAIM_LABEL_MIN_TERRITORIES: usize = 4;
 pub const CLAIM_LABEL_MIN_SCREEN_WIDTH: f32 = 56.0;
@@ -19,8 +18,6 @@ pub const CLAIM_LABEL_LETTER_SPACING_EM: f32 = 0.065;
 const CLAIM_LABEL_BOUNDS_INSET_PX: f32 = 6.0;
 const CLAIM_LABEL_COLLISION_TOLERANCE_PX: f32 = 4.0;
 const CLAIM_CLUSTER_GAP_WORLD: f32 = 24.0;
-const CLAIM_CLUSTER_MERGE_GAP_WORLD: f32 = 220.0;
-const CLAIM_CLUSTER_MERGE_MIN_OVERLAP_WORLD: f32 = 40.0;
 const CLAIM_COMPACT_LABEL_MIN_SCREEN_WIDTH: f32 = 24.0;
 const CLAIM_COMPACT_LABEL_MIN_SCREEN_HEIGHT: f32 = 20.0;
 const CLAIM_COMPACT_LABEL_MAX_TERRITORIES: usize = 2;
@@ -92,7 +89,7 @@ impl Rect {
             && self.bottom > other.top
     }
 
-    fn from_center_size(center: [f32; 2], width: f32, height: f32) -> Self {
+    pub fn from_center_size(center: [f32; 2], width: f32, height: f32) -> Self {
         let half_w = width * 0.5;
         let half_h = height * 0.5;
         Self {
@@ -123,6 +120,8 @@ pub struct ClaimCluster {
     pub territory_count: usize,
     pub bounds_world: Rect,
     pub centroid_world: [f32; 2],
+    territories: Vec<Rect>,
+    pub headquarters: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,8 +137,10 @@ pub struct ClaimLabelCandidate {
 }
 
 #[derive(Clone, Debug)]
-struct TerritoryNode {
-    territory_name: String,
+struct TerritoryNode<'a> {
+    territory_name: &'a str,
+    neighbors: Vec<&'a str>,
+    headquarters: bool,
     guild_name: String,
     guild_prefix: String,
     guild_color: (u8, u8, u8),
@@ -151,6 +152,18 @@ pub fn claim_label_zoom_active(scale: f64) -> bool {
 }
 
 pub fn build_claim_clusters(territories: &ClientTerritoryMap) -> Vec<ClaimCluster> {
+    // A trade route can be reported from either end. Keep neutral territories in
+    // the graph too, since they can be the single gap between two holdings.
+    let mut routes: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, ct) in territories {
+        for other in &ct.territory.connections {
+            if territories.contains_key(other) {
+                routes.entry(name).or_default().push(other);
+                routes.entry(other).or_default().push(name);
+            }
+        }
+    }
+    let has_routes = !routes.is_empty();
     let mut by_guild: BTreeMap<String, Vec<TerritoryNode>> = BTreeMap::new();
     for (territory_name, ct) in territories {
         let guild = &ct.territory.guild;
@@ -164,7 +177,9 @@ pub fn build_claim_clusters(territories: &ClientTerritoryMap) -> Vec<ClaimCluste
         };
         let location = &ct.territory.location;
         by_guild.entry(guild_key).or_default().push(TerritoryNode {
-            territory_name: territory_name.clone(),
+            territory_name,
+            neighbors: routes.remove(territory_name.as_str()).unwrap_or_default(),
+            headquarters: ct.territory.runtime.as_ref().and_then(|r| r.headquarters) == Some(true),
             guild_name: guild.name.clone(),
             guild_prefix: guild.prefix.clone(),
             guild_color: ct.guild_color,
@@ -179,24 +194,20 @@ pub fn build_claim_clusters(territories: &ClientTerritoryMap) -> Vec<ClaimCluste
 
     let mut clusters = Vec::new();
     for mut nodes in by_guild.into_values() {
-        nodes.sort_by(|a, b| a.territory_name.cmp(&b.territory_name));
-        let base_components = connected_components(nodes.len(), |idx, next| {
-            rectangles_share_claim_edge(nodes[idx].bounds_world, nodes[next].bounds_world)
+        nodes.sort_by_key(|node| node.territory_name);
+        let components = connected_components(nodes.len(), |idx, next| {
+            let (a, b) = (&nodes[idx], &nodes[next]);
+            // Older snapshots can lack routes altogether.
+            if !has_routes {
+                return rectangles_share_claim_edge(a.bounds_world, b.bounds_world);
+            }
+            // Only owned nodes extend a component. A shared neighbor bridges a
+            // gap for the label, but never contributes its size or position.
+            a.neighbors.contains(&b.territory_name)
+                || a.neighbors.iter().any(|name| b.neighbors.contains(name))
         });
-        let base_component_bounds = base_components
-            .iter()
-            .map(|component| component_bounds(&nodes, component))
-            .collect::<Vec<_>>();
-        let macro_components = connected_components(base_components.len(), |idx, next| {
-            rectangles_share_claim_blob(base_component_bounds[idx], base_component_bounds[next])
-        });
-
-        for macro_component in macro_components {
-            let territory_component = macro_component
-                .into_iter()
-                .flat_map(|component_idx| base_components[component_idx].iter().copied())
-                .collect::<Vec<_>>();
-            clusters.push(build_cluster(&nodes, &territory_component));
+        for component in components {
+            clusters.push(build_cluster(&nodes, &component));
         }
     }
 
@@ -242,6 +253,7 @@ pub fn select_claim_label_candidates<F>(
     clusters: &[ClaimCluster],
     vp: &Viewport,
     viewport_screen_bounds: Rect,
+    crowns: &[Rect],
     line_height_units: f32,
     measure_units: F,
 ) -> Vec<ClaimLabelCandidate>
@@ -266,37 +278,19 @@ where
     }
 
     for guild_clusters in clusters_by_guild.into_values() {
-        let mut emitted_primary = false;
-        if vp.scale <= CLAIM_LABEL_GUILD_AGGREGATE_MAX_SCALE && guild_clusters.len() > 1 {
-            let aggregate_cluster = merge_claim_cluster_group(&guild_clusters);
-            if let Some(candidate) = claim_label_candidate_for_cluster(
-                &aggregate_cluster,
+        let before = candidates.len();
+        candidates.extend(guild_clusters.iter().filter_map(|cluster| {
+            claim_label_candidate_for_cluster(
+                cluster,
                 vp,
                 viewport_screen_bounds,
+                crowns,
                 line_height_units,
                 &measure_units,
-            ) {
-                candidates.push(candidate);
-                emitted_primary = true;
-            }
-        }
+            )
+        }));
 
-        if !emitted_primary {
-            for cluster in &guild_clusters {
-                if let Some(candidate) = claim_label_candidate_for_cluster(
-                    cluster,
-                    vp,
-                    viewport_screen_bounds,
-                    line_height_units,
-                    &measure_units,
-                ) {
-                    candidates.push(candidate);
-                    emitted_primary = true;
-                }
-            }
-        }
-
-        if !emitted_primary
+        if candidates.len() == before
             && let Some(candidate) = guild_clusters
                 .into_iter()
                 .filter_map(|cluster| {
@@ -304,6 +298,7 @@ where
                         cluster,
                         vp,
                         viewport_screen_bounds,
+                        crowns,
                         line_height_units,
                         &measure_units,
                     )
@@ -353,6 +348,7 @@ fn claim_label_candidate_for_cluster<F>(
     cluster: &ClaimCluster,
     vp: &Viewport,
     viewport_screen_bounds: Rect,
+    crowns: &[Rect],
     line_height_units: f32,
     measure_units: &F,
 ) -> Option<ClaimLabelCandidate>
@@ -408,28 +404,13 @@ where
 
     let inset_world = CLAIM_LABEL_BOUNDS_INSET_PX / vp.scale.max(f64::EPSILON) as f32;
     let safe_bounds_world = cluster.bounds_world.inset(inset_world)?;
-    if text_width_world > safe_bounds_world.width()
-        || text_height_world > safe_bounds_world.height()
-    {
-        return None;
-    }
-
-    let min_center = [
-        safe_bounds_world.left + text_width_world * 0.5,
-        safe_bounds_world.top + text_height_world * 0.5,
-    ];
-    let max_center = [
-        safe_bounds_world.right - text_width_world * 0.5,
-        safe_bounds_world.bottom - text_height_world * 0.5,
-    ];
-    if min_center[0] > max_center[0] || min_center[1] > max_center[1] {
-        return None;
-    }
-
-    let center_world = [
-        cluster.centroid_world[0].clamp(min_center[0], max_center[0]),
-        cluster.centroid_world[1].clamp(min_center[1], max_center[1]),
-    ];
+    let center_world = label_center(
+        cluster,
+        crowns,
+        safe_bounds_world,
+        text_width_world,
+        text_height_world,
+    )?;
     let text_bounds_world =
         Rect::from_center_size(center_world, text_width_world, text_height_world);
     let text_bounds_screen = text_bounds_world.to_screen(vp);
@@ -457,6 +438,7 @@ fn compact_claim_label_candidate_for_cluster<F>(
     cluster: &ClaimCluster,
     vp: &Viewport,
     viewport_screen_bounds: Rect,
+    crowns: &[Rect],
     line_height_units: f32,
     measure_units: &F,
 ) -> Option<ClaimLabelCandidate>
@@ -500,28 +482,13 @@ where
 
     let inset_world = CLAIM_COMPACT_LABEL_BOUNDS_INSET_PX / vp.scale.max(f64::EPSILON) as f32;
     let safe_bounds_world = cluster.bounds_world.inset(inset_world)?;
-    if text_width_world > safe_bounds_world.width()
-        || text_height_world > safe_bounds_world.height()
-    {
-        return None;
-    }
-
-    let min_center = [
-        safe_bounds_world.left + text_width_world * 0.5,
-        safe_bounds_world.top + text_height_world * 0.5,
-    ];
-    let max_center = [
-        safe_bounds_world.right - text_width_world * 0.5,
-        safe_bounds_world.bottom - text_height_world * 0.5,
-    ];
-    if min_center[0] > max_center[0] || min_center[1] > max_center[1] {
-        return None;
-    }
-
-    let center_world = [
-        cluster.centroid_world[0].clamp(min_center[0], max_center[0]),
-        cluster.centroid_world[1].clamp(min_center[1], max_center[1]),
-    ];
+    let center_world = label_center(
+        cluster,
+        crowns,
+        safe_bounds_world,
+        text_width_world,
+        text_height_world,
+    )?;
     let text_bounds_world =
         Rect::from_center_size(center_world, text_width_world, text_height_world);
     let text_bounds_screen = text_bounds_world.to_screen(vp);
@@ -573,6 +540,11 @@ fn build_cluster(nodes: &[TerritoryNode], component: &[usize]) -> ClaimCluster {
         guild_prefix: first.guild_prefix.clone(),
         guild_color: first.guild_color,
         territory_count: component.len(),
+        territories: component.iter().map(|&i| nodes[i].bounds_world).collect(),
+        headquarters: component
+            .iter()
+            .find(|&&i| nodes[i].headquarters)
+            .map(|&i| nodes[i].territory_name.to_owned()),
         bounds_world: Rect {
             left,
             top,
@@ -587,68 +559,58 @@ fn build_cluster(nodes: &[TerritoryNode], component: &[usize]) -> ClaimCluster {
     }
 }
 
-fn merge_claim_cluster_group(clusters: &[&ClaimCluster]) -> ClaimCluster {
-    let mut left = f32::INFINITY;
-    let mut top = f32::INFINITY;
-    let mut right = f32::NEG_INFINITY;
-    let mut bottom = f32::NEG_INFINITY;
-    let mut weight_sum = 0.0f32;
-    let mut centroid_x = 0.0f32;
-    let mut centroid_y = 0.0f32;
-    let mut territory_count = 0usize;
-
-    for cluster in clusters {
-        left = left.min(cluster.bounds_world.left);
-        top = top.min(cluster.bounds_world.top);
-        right = right.max(cluster.bounds_world.right);
-        bottom = bottom.max(cluster.bounds_world.bottom);
-        let weight = cluster.territory_count.max(1) as f32;
-        weight_sum += weight;
-        centroid_x += cluster.centroid_world[0] * weight;
-        centroid_y += cluster.centroid_world[1] * weight;
-        territory_count += cluster.territory_count;
+// Start at the area-weighted center. For hollow or bent claims, choose the
+// nearest owned interior that fits the text and leaves the HQ crown clear.
+fn label_center(
+    cluster: &ClaimCluster,
+    crowns: &[Rect],
+    safe: Rect,
+    width: f32,
+    height: f32,
+) -> Option<[f32; 2]> {
+    let [x, y] = cluster.centroid_world;
+    let left = safe.left + width * 0.5;
+    let right = safe.right - width * 0.5;
+    let top = safe.top + height * 0.5;
+    let bottom = safe.bottom - height * 0.5;
+    if left > right || top > bottom {
+        return None;
     }
-
-    let first = clusters[0];
-    ClaimCluster {
-        guild_name: first.guild_name.clone(),
-        guild_prefix: first.guild_prefix.clone(),
-        guild_color: first.guild_color,
-        territory_count,
-        bounds_world: Rect {
-            left,
-            top,
-            right,
-            bottom,
-        },
-        centroid_world: if weight_sum > 0.0 {
-            [centroid_x / weight_sum, centroid_y / weight_sum]
+    let mut best = None;
+    let mut distance = f32::INFINITY;
+    for rect in &cluster.territories {
+        let (x0, x1) = (left.max(rect.left), right.min(rect.right));
+        let (y0, y1) = (top.max(rect.top), bottom.min(rect.bottom));
+        if x0 > x1 || y0 > y1 {
+            continue;
+        }
+        let cx = x.clamp(x0, x1);
+        let cy = y.clamp(y0, y1);
+        let mut consider = |center: [f32; 2]| {
+            let d = (x - center[0]).powi(2) + (y - center[1]).powi(2);
+            if d < distance
+                && !crowns
+                    .iter()
+                    .any(|c| c.intersects(Rect::from_center_size(center, width, height)))
+            {
+                best = Some(center);
+                distance = d;
+            }
+        };
+        let bounds = Rect::from_center_size([cx, cy], width, height);
+        if let Some(crown) = crowns.iter().find(|c| c.intersects(bounds)) {
+            // Even a guild with only its HQ can have room below the crown.
+            let clearance = height * 0.55;
+            for dy in [crown.bottom + clearance, crown.top - clearance] {
+                if (y0..=y1).contains(&dy) {
+                    consider([cx, dy]);
+                }
+            }
         } else {
-            [(left + right) * 0.5, (top + bottom) * 0.5]
-        },
+            consider([cx, cy]);
+        }
     }
-}
-
-fn component_bounds(nodes: &[TerritoryNode], component: &[usize]) -> Rect {
-    let mut left = f32::INFINITY;
-    let mut top = f32::INFINITY;
-    let mut right = f32::NEG_INFINITY;
-    let mut bottom = f32::NEG_INFINITY;
-
-    for idx in component {
-        let rect = nodes[*idx].bounds_world;
-        left = left.min(rect.left);
-        top = top.min(rect.top);
-        right = right.max(rect.right);
-        bottom = bottom.max(rect.bottom);
-    }
-
-    Rect {
-        left,
-        top,
-        right,
-        bottom,
-    }
+    best
 }
 
 fn claim_font_height_world(bounds_world: Rect) -> f32 {
@@ -722,18 +684,6 @@ fn rectangles_share_claim_edge(a: Rect, b: Rect) -> bool {
 
     (overlap_x > 0.0 && vertical_gap <= CLAIM_CLUSTER_GAP_WORLD)
         || (overlap_y > 0.0 && horizontal_gap <= CLAIM_CLUSTER_GAP_WORLD)
-}
-
-fn rectangles_share_claim_blob(a: Rect, b: Rect) -> bool {
-    let overlap_x = (a.right.min(b.right) - a.left.max(b.left)).max(0.0);
-    let overlap_y = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0.0);
-    let horizontal_gap = (b.left - a.right).max(a.left - b.right).max(0.0);
-    let vertical_gap = (b.top - a.bottom).max(a.top - b.bottom).max(0.0);
-
-    (overlap_x >= CLAIM_CLUSTER_MERGE_MIN_OVERLAP_WORLD
-        && vertical_gap <= CLAIM_CLUSTER_MERGE_GAP_WORLD)
-        || (overlap_y >= CLAIM_CLUSTER_MERGE_MIN_OVERLAP_WORLD
-            && horizontal_gap <= CLAIM_CLUSTER_MERGE_GAP_WORLD)
 }
 
 #[cfg(test)]
@@ -810,6 +760,13 @@ mod tests {
                 right: bounds[2],
                 bottom: bounds[3],
             },
+            territories: vec![super::Rect {
+                left: bounds[0],
+                top: bounds[1],
+                right: bounds[2],
+                bottom: bounds[3],
+            }],
+            headquarters: None,
             centroid_world: [(bounds[0] + bounds[2]) * 0.5, (bounds[1] + bounds[3]) * 0.5],
         }
     }
@@ -862,20 +819,58 @@ mod tests {
     }
 
     #[test]
-    fn build_claim_clusters_merges_nearby_macro_regions() {
-        let map = make_map(&[
-            ("A", "Nia", "NIA", [0, 0, 100, 100]),
-            ("B", "Nia", "NIA", [100, 0, 200, 100]),
-            ("C", "Nia", "NIA", [350, 0, 450, 100]),
-            ("D", "Nia", "NIA", [450, 0, 550, 100]),
+    fn one_gap_joins_the_claim_but_two_split_it_even_at_close_range() {
+        let mut map = make_map(&[
+            ("A", "Aqua", "AQA", [0, 0, 100, 100]),
+            ("B", "Aqua", "AQA", [200, 0, 300, 100]),
+            ("C", "Aqua", "AQA", [300, 0, 400, 100]),
+            ("D", "Aqua", "AQA", [400, 0, 500, 100]),
+            ("Pass", "Fire", "F", [100, 0, 200, 100]),
+            ("Road", "Fire", "F", [100, 100, 200, 200]),
         ]);
+        map.get_mut("Pass").unwrap().territory.connections =
+            vec!["A".into(), "B".into(), "Road".into()];
+        map.get_mut("C").unwrap().territory.connections = vec!["B".into(), "D".into()];
+        let joined = build_claim_clusters(&map);
+        assert_eq!(joined[0].territory_count, 4);
+        assert_eq!(joined[0].centroid_world, [275.0, 50.0]);
+        map.get_mut("Pass").unwrap().territory.connections.remove(0);
+        map.get_mut("A").unwrap().territory.connections = vec!["Road".into()];
+        let split = build_claim_clusters(&map);
+        assert_eq!((split[0].territory_count, split[1].territory_count), (1, 3));
+    }
 
-        let clusters = build_claim_clusters(&map);
-
-        assert_eq!(clusters.len(), 1);
-        assert_eq!(clusters[0].territory_count, 4);
-        assert_eq!(clusters[0].bounds_world.left, 0.0);
-        assert_eq!(clusters[0].bounds_world.right, 550.0);
+    #[test]
+    fn label_center_stays_on_owned_land_and_off_the_crown() {
+        let mut group = cluster("Black Fangs", "BFS", 8, [0., 0., 400., 600.]);
+        let hq = super::Rect {
+            left: 100.,
+            right: 300.,
+            top: 200.,
+            bottom: 370.,
+        };
+        let owned = super::Rect {
+            left: 100.,
+            right: 250.,
+            top: 420.,
+            bottom: 550.,
+        };
+        group.territories = vec![hq, owned];
+        let vp = Viewport {
+            offset_x: 0.,
+            offset_y: 0.,
+            scale: 0.25,
+        };
+        let labels = select_claim_label_candidates(
+            &[group],
+            &vp,
+            viewport_screen_bounds(),
+            &[hq],
+            10.,
+            measure_units,
+        );
+        assert!(!labels[0].text_bounds_world.intersects(hq));
+        assert!(labels[0].center_world[1] >= owned.top);
     }
 
     #[test]
@@ -908,6 +903,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -928,6 +924,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -950,6 +947,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -976,6 +974,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -985,7 +984,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_labels_prefer_single_aggregate_label_per_guild_when_zoomed_out() {
+    fn disconnected_claims_each_get_a_label_when_zoomed_out() {
         let vp = Viewport {
             offset_x: 0.0,
             offset_y: 0.0,
@@ -1010,13 +1009,15 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
 
-        assert_eq!(labels.len(), 1);
-        assert_eq!(labels[0].text, "PUN");
-        assert_eq!(labels[0].territory_count, 9);
+        assert_eq!(labels.len(), 2);
+        assert!(labels.iter().all(|l| l.text == "PUN"));
+        assert_eq!(labels[0].territory_count, 5);
+        assert_eq!(labels[1].territory_count, 4);
     }
 
     #[test]
@@ -1028,15 +1029,18 @@ mod tests {
         };
         let clusters = vec![cluster("Aequitas", "Aeq", 1, [0.0, 0.0, 173.0, 153.0])];
 
+        let crown = super::Rect::from_center_size([86., 45.], 70., 70.);
         let labels = select_claim_label_candidates(
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[crown],
             10.0,
             measure_units,
         );
 
         assert_eq!(labels.len(), 1);
+        assert!(labels[0].text_bounds_world.top > crown.bottom);
         assert_eq!(labels[0].text, "Aeq");
         assert_eq!(labels[0].territory_count, 1);
     }
@@ -1057,6 +1061,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -1082,6 +1087,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -1092,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn claim_labels_fall_back_to_visible_cluster_when_aggregate_label_is_offscreen() {
+    fn offscreen_claim_does_not_hide_visible_claim() {
         let vp = Viewport {
             offset_x: 0.0,
             offset_y: 0.0,
@@ -1112,6 +1118,7 @@ mod tests {
             &clusters,
             &vp,
             visible_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
