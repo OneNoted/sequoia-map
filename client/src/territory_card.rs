@@ -63,7 +63,7 @@ pub(crate) fn TreasuryValue(level: TreasuryLevel, #[prop(optional)] buff: bool) 
     let (r, g, b) = level.color_rgb();
     let percent = level.buff_percent();
     view! {
-        <dd style:color=rgba_css(r, g, b, 1.0)>
+        <dd class="tcard-treasury" style:color=rgba_css(r, g, b, 1.0)>
             {level.label()}
             {(buff && percent > 0).then(|| view! { <span class="tcard-buff">{format!("+{percent}%")}</span> })}
         </dd>

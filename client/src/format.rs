@@ -26,6 +26,23 @@ pub(crate) fn rate(value: f64) -> String {
     }
 }
 
+/// Elapsed map time. Keep seconds for recent captures, then use the two
+/// largest units so multi-day holds stay short enough for a phone.
+pub(crate) fn duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    let (major, unit, minor, next) = match seconds {
+        0..60 => return format!("{seconds}s"),
+        60..3_600 => (seconds / 60, "m", seconds % 60, "s"),
+        3_600..86_400 => (seconds / 3_600, "h", seconds / 60 % 60, "m"),
+        _ => (seconds / 86_400, "d", seconds / 3_600 % 24, "h"),
+    };
+    if minor == 0 {
+        format!("{major}{unit}")
+    } else {
+        format!("{major}{unit} {minor}{next}")
+    }
+}
+
 /// How long ago, coarsely: `just now`, `6m ago`, `2h ago`, `3d ago`, `2w ago`.
 pub(crate) fn ago(seconds: i64) -> String {
     match seconds.max(0) {
@@ -83,6 +100,18 @@ mod tests {
         assert_eq!(rate(340.4), "340");
         assert_eq!(rate(39.94), "39.9");
         assert_eq!(rate(2.5), "2.50");
+    }
+
+    #[test]
+    fn elapsed_time_rolls_over_to_larger_units() {
+        assert_eq!(duration(-2), "0s");
+        assert_eq!(duration(59), "59s");
+        assert_eq!(duration(60), "1m");
+        assert_eq!(duration(3599), "59m 59s");
+        assert_eq!(duration(3600), "1h");
+        assert_eq!(duration(5028), "1h 23m");
+        assert_eq!(duration(86_400), "1d");
+        assert_eq!(duration(9 * 86_400 + 11 * 3600 + 59), "9d 11h");
     }
 
     #[test]

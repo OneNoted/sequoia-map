@@ -83,6 +83,16 @@ pub(crate) fn CloseIcon() -> impl IntoView {
     }
 }
 
+/// The same stepped arrow opens a map panel or a territory from the phone card.
+#[component]
+pub(crate) fn PanelArrow() -> impl IntoView {
+    view! {
+        <svg class="panel-arrow" width="10" height="16" viewBox="0 0 5 8" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+            <path d="M0 0h2v1h1v1h1v1h1v2H4v1H3v1H2v1H0V6h1V5h1V4H2V3H1V2H0z" />
+        </svg>
+    }
+}
+
 /// A pixel map pin, drawn on whole pixels to sit with the Minecraft type: Locate and Show on map.
 #[component]
 pub(crate) fn MapPinIcon() -> impl IntoView {
