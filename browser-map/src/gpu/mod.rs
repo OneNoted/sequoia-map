@@ -549,6 +549,25 @@ fn hq_layout(
     (hq.layout(territory, px_per_world, caption), caption)
 }
 
+/// Use the same footprint for the drawn icon and for claim label clearance.
+fn crown_slot(
+    ct: &ClientTerritory,
+    settings: &RenderSettings,
+    hq: HqCrown,
+    scale: f32,
+) -> Option<(f32, f32)> {
+    if hq.fills(scale) {
+        let loc = &ct.territory.location;
+        let short_side = loc.width().min(loc.height()).max(1) as f32;
+        Some((hq.fill_size(short_side, scale), loc.midpoint_y() as f32))
+    } else {
+        hq_layout(ct, settings, hq, scale)
+            .0
+            .crown
+            .map(|slot| (slot.size, slot.center_y))
+    }
+}
+
 /// Bottom of an HQ territory's static labels (caption, then territory name), so the timers
 /// and resource icons below start clear of them.
 fn hq_static_label_bottom(
@@ -3120,10 +3139,20 @@ impl GpuRenderer {
                     .claim_clusters
                     .as_ref()
                     .map_or(&[][..], |(_, clusters)| clusters.as_slice());
+                let crowns = claim_clusters
+                    .iter()
+                    .filter_map(|claim| {
+                        let ct = territories.get(claim.headquarters.as_ref()?)?;
+                        let (size, y) = crown_slot(ct, settings, hq, scale)?;
+                        let x = ct.territory.location.midpoint_x() as f32;
+                        Some(claim_labels::Rect::from_center_size([x, y], size, size))
+                    })
+                    .collect::<Vec<_>>();
                 let claim_labels = select_claim_label_candidates(
                     claim_clusters,
                     vp,
                     viewport_screen_bounds,
+                    &crowns,
                     line_height,
                     |text| line_units_with_tracking(text, glyphs, claim_tracking_units),
                 );
@@ -3711,7 +3740,6 @@ impl GpuRenderer {
             let px_per_world = scale.max(0.0001);
             let cx = loc.midpoint_x() as f32;
             let cy = loc.midpoint_y() as f32;
-            let short_side_world = ww.min(hh).max(1.0);
             let expanded_hq_crown = is_hq && hq.fills(scale);
             let resource_icon_detail_layout_alpha =
                 compute_label_layout_metrics(sw as f64, sh as f64, false).detail_layout_alpha;
@@ -3789,17 +3817,9 @@ impl GpuRenderer {
                     }
                 }
             }
-            let crown_slot = if expanded_hq_crown {
-                Some((hq.fill_size(short_side_world, scale), cy))
-            } else if is_hq {
-                hq_layout(ct, settings, hq, scale)
-                    .0
-                    .crown
-                    .map(|slot| (slot.size, slot.center_y))
-            } else {
-                None
-            };
-            if let Some((crown_size_world, crown_center_y)) = crown_slot
+            if is_hq
+                && let Some((crown_size_world, crown_center_y)) =
+                    crown_slot(ct, settings, hq, scale)
                 && let Some(crown_uv) = renderer.uv_by_kind.get(&IconKind::HqCrown).copied()
             {
                 renderer.instances_buf.push(IconInstance {

@@ -89,7 +89,7 @@ impl Rect {
             && self.bottom > other.top
     }
 
-    fn from_center_size(center: [f32; 2], width: f32, height: f32) -> Self {
+    pub fn from_center_size(center: [f32; 2], width: f32, height: f32) -> Self {
         let half_w = width * 0.5;
         let half_h = height * 0.5;
         Self {
@@ -121,7 +121,7 @@ pub struct ClaimCluster {
     pub bounds_world: Rect,
     pub centroid_world: [f32; 2],
     territories: Vec<Rect>,
-    headquarters: Option<Rect>,
+    pub headquarters: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -253,6 +253,7 @@ pub fn select_claim_label_candidates<F>(
     clusters: &[ClaimCluster],
     vp: &Viewport,
     viewport_screen_bounds: Rect,
+    crowns: &[Rect],
     line_height_units: f32,
     measure_units: F,
 ) -> Vec<ClaimLabelCandidate>
@@ -283,6 +284,7 @@ where
                 cluster,
                 vp,
                 viewport_screen_bounds,
+                crowns,
                 line_height_units,
                 &measure_units,
             )
@@ -296,6 +298,7 @@ where
                         cluster,
                         vp,
                         viewport_screen_bounds,
+                        crowns,
                         line_height_units,
                         &measure_units,
                     )
@@ -345,6 +348,7 @@ fn claim_label_candidate_for_cluster<F>(
     cluster: &ClaimCluster,
     vp: &Viewport,
     viewport_screen_bounds: Rect,
+    crowns: &[Rect],
     line_height_units: f32,
     measure_units: &F,
 ) -> Option<ClaimLabelCandidate>
@@ -402,6 +406,7 @@ where
     let safe_bounds_world = cluster.bounds_world.inset(inset_world)?;
     let center_world = label_center(
         cluster,
+        crowns,
         safe_bounds_world,
         text_width_world,
         text_height_world,
@@ -433,6 +438,7 @@ fn compact_claim_label_candidate_for_cluster<F>(
     cluster: &ClaimCluster,
     vp: &Viewport,
     viewport_screen_bounds: Rect,
+    crowns: &[Rect],
     line_height_units: f32,
     measure_units: &F,
 ) -> Option<ClaimLabelCandidate>
@@ -478,6 +484,7 @@ where
     let safe_bounds_world = cluster.bounds_world.inset(inset_world)?;
     let center_world = label_center(
         cluster,
+        crowns,
         safe_bounds_world,
         text_width_world,
         text_height_world,
@@ -537,7 +544,7 @@ fn build_cluster(nodes: &[TerritoryNode], component: &[usize]) -> ClaimCluster {
         headquarters: component
             .iter()
             .find(|&&i| nodes[i].headquarters)
-            .map(|&i| nodes[i].bounds_world),
+            .map(|&i| nodes[i].territory_name.to_owned()),
         bounds_world: Rect {
             left,
             top,
@@ -554,7 +561,13 @@ fn build_cluster(nodes: &[TerritoryNode], component: &[usize]) -> ClaimCluster {
 
 // Start at the area-weighted center. For hollow or bent claims, choose the
 // nearest owned interior that fits the text and leaves the HQ crown clear.
-fn label_center(cluster: &ClaimCluster, safe: Rect, width: f32, height: f32) -> Option<[f32; 2]> {
+fn label_center(
+    cluster: &ClaimCluster,
+    crowns: &[Rect],
+    safe: Rect,
+    width: f32,
+    height: f32,
+) -> Option<[f32; 2]> {
     let [x, y] = cluster.centroid_world;
     let left = safe.left + width * 0.5;
     let right = safe.right - width * 0.5;
@@ -571,20 +584,30 @@ fn label_center(cluster: &ClaimCluster, safe: Rect, width: f32, height: f32) -> 
         if x0 > x1 || y0 > y1 {
             continue;
         }
-        let [cx, cy] = rect.center();
-        for center in [
-            [x.clamp(x0, x1), y.clamp(y0, y1)],
-            [cx.clamp(x0, x1), cy.clamp(y0, y1)],
-        ] {
-            let bounds = Rect::from_center_size(center, width, height);
-            if cluster.headquarters.is_some_and(|hq| hq.intersects(bounds)) {
-                continue;
-            }
+        let cx = x.clamp(x0, x1);
+        let cy = y.clamp(y0, y1);
+        let mut consider = |center: [f32; 2]| {
             let d = (x - center[0]).powi(2) + (y - center[1]).powi(2);
-            if d < distance {
+            if d < distance
+                && !crowns
+                    .iter()
+                    .any(|c| c.intersects(Rect::from_center_size(center, width, height)))
+            {
                 best = Some(center);
                 distance = d;
             }
+        };
+        let bounds = Rect::from_center_size([cx, cy], width, height);
+        if let Some(crown) = crowns.iter().find(|c| c.intersects(bounds)) {
+            // Even a guild with only its HQ can have room below the crown.
+            let clearance = height * 0.55;
+            for dy in [crown.bottom + clearance, crown.top - clearance] {
+                if (y0..=y1).contains(&dy) {
+                    consider([cx, dy]);
+                }
+            }
+        } else {
+            consider([cx, cy]);
         }
     }
     best
@@ -833,7 +856,6 @@ mod tests {
             bottom: 550.,
         };
         group.territories = vec![hq, owned];
-        group.headquarters = Some(hq);
         let vp = Viewport {
             offset_x: 0.,
             offset_y: 0.,
@@ -843,6 +865,7 @@ mod tests {
             &[group],
             &vp,
             viewport_screen_bounds(),
+            &[hq],
             10.,
             measure_units,
         );
@@ -880,6 +903,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -900,6 +924,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -922,6 +947,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -948,6 +974,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -982,6 +1009,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -1001,15 +1029,18 @@ mod tests {
         };
         let clusters = vec![cluster("Aequitas", "Aeq", 1, [0.0, 0.0, 173.0, 153.0])];
 
+        let crown = super::Rect::from_center_size([86., 45.], 70., 70.);
         let labels = select_claim_label_candidates(
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[crown],
             10.0,
             measure_units,
         );
 
         assert_eq!(labels.len(), 1);
+        assert!(labels[0].text_bounds_world.top > crown.bottom);
         assert_eq!(labels[0].text, "Aeq");
         assert_eq!(labels[0].territory_count, 1);
     }
@@ -1030,6 +1061,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -1055,6 +1087,7 @@ mod tests {
             &clusters,
             &vp,
             viewport_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
@@ -1085,6 +1118,7 @@ mod tests {
             &clusters,
             &vp,
             visible_screen_bounds(),
+            &[],
             10.0,
             measure_units,
         );
