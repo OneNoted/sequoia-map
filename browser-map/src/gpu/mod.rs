@@ -4020,6 +4020,21 @@ impl GpuRenderer {
             )
     }
 
+    fn draw_icons(&self, pass: &mut wgpu::RenderPass<'_>, stats: &mut DrawStats) {
+        if let Some(icon_renderer) = self.icon_renderer.as_ref()
+            && icon_renderer.instance_count > 0
+        {
+            pass.set_pipeline(&icon_renderer.pipeline);
+            pass.set_bind_group(0, &self.viewport_bind_group, &[]);
+            pass.set_bind_group(1, &icon_renderer.bind_group, &[]);
+            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, icon_renderer.instance_buffer.slice(..));
+            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..6, 0, 0..icon_renderer.instance_count);
+            stats.draw();
+        }
+    }
+
     /// Draws a frame, first rebuilding the cached layers named in `rebuild`.
     pub fn render(&mut self, frame: &Frame, rebuild: Rebuild) -> FrameOutcome {
         let vp = frame.camera;
@@ -4230,6 +4245,14 @@ impl GpuRenderer {
                 }
             }
 
+            // A claim spans several territories. Keep the letters and their outline
+            // above resource icons wherever the two cross.
+            let claim_labels =
+                frame.settings.show_claim_labels && claim_label_zoom_active(vp.scale);
+            if claim_labels {
+                self.draw_icons(&mut pass, &mut stats);
+            }
+
             if let Some(text_renderer) = self.text_renderer.as_ref() {
                 pass.set_bind_group(0, &self.viewport_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
@@ -4253,17 +4276,8 @@ impl GpuRenderer {
                 }
             }
 
-            if let Some(icon_renderer) = self.icon_renderer.as_ref()
-                && icon_renderer.instance_count > 0
-            {
-                pass.set_pipeline(&icon_renderer.pipeline);
-                pass.set_bind_group(0, &self.viewport_bind_group, &[]);
-                pass.set_bind_group(1, &icon_renderer.bind_group, &[]);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                pass.set_vertex_buffer(1, icon_renderer.instance_buffer.slice(..));
-                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..6, 0, 0..icon_renderer.instance_count);
-                stats.draw();
+            if !claim_labels {
+                self.draw_icons(&mut pass, &mut stats);
             }
         }
 
