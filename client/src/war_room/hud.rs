@@ -711,7 +711,7 @@ fn WarPanelToggle(panel_open: RwSignal<bool>) -> impl IntoView {
             title=label
             on:click=move |_| panel_open.update(|open| *open = !*open)
         >
-            {move || if panel_open.get() { "\u{00AB}" } else { "\u{00BB}" }}
+            <crate::ui::PanelArrow />
         </button>
     }
 }

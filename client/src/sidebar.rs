@@ -19,7 +19,7 @@ use crate::app::{
     SidebarTransient, TerritoryGeometryStore,
 };
 use crate::colors::rgba_css;
-use crate::format::{compact, rate, since};
+use crate::format::{compact, duration, rate, since};
 use crate::history;
 use crate::keybinds::KeybindHelp;
 use crate::season_scalar::{EffectiveScalar, ScalarSource, effective_scalar};
@@ -47,20 +47,6 @@ const GUILD_LIST_HOLD: std::time::Duration = std::time::Duration::from_millis(20
 
 fn format_confidence(confidence: f32) -> String {
     format!("{:.0}%", (confidence.clamp(0.0, 1.0) * 100.0))
-}
-
-fn format_age_seconds(age_secs: i64) -> String {
-    let secs = age_secs.max(0);
-    if secs < 60 {
-        return format!("{secs}s");
-    }
-    if secs < 3600 {
-        let mins = secs / 60;
-        return format!("{mins}m {}s", secs % 60);
-    }
-    let hours = secs / 3600;
-    let mins = (secs % 3600) / 60;
-    format!("{hours}h {mins}m")
 }
 
 fn visibility_label(provenance: &DataProvenance) -> &'static str {
@@ -373,16 +359,13 @@ fn LiveDataBadge() -> impl IntoView {
                 let reason = if working {
                     "recent Wynncraft API territory data is arriving".to_string()
                 } else if !fresh {
-                    format!(
-                        "latest Wynncraft API data is stale ({} old)",
-                        format_age_seconds(age)
-                    )
+                    format!("latest Wynncraft API data is stale ({} old)", duration(age))
                 } else {
                     "no active live data source".to_string()
                 };
                 let facts = vec![
                     format!("Observed: {}", since(&latest.observed_at, now)),
-                    format!("Age: {}", format_age_seconds(age)),
+                    format!("Age: {}", duration(age)),
                     format!("Source: {}", latest.source),
                     format!("Samples: {}", latest.reporters),
                     format!("Visibility: {}", latest.visibility),
@@ -1369,7 +1352,7 @@ fn DetailPanel() -> impl IntoView {
                         })}
 
                         <dl class="tcard-stats tcard-stats-wide">
-                            <div><dt>"Acquired"</dt><dd title=acquired_title>{move || crate::format::ago(held())}</dd></div>
+                            <div><dt>"Held for"</dt><dd class="tcard-duration" title=acquired_title>{move || duration(held())}</dd></div>
                             <div><dt>"Treasury"</dt>{move || view! { <TreasuryValue level=treasury(treasury_runtime.as_ref(), held()) buff=true /> }}</div>
                             {runtime.as_ref().and_then(|runtime| runtime.defense_tier.clone()).map(|tier| view! {
                                 <div><dt>"Defense"</dt><DefenseValue tier /></div>

@@ -26,7 +26,7 @@ mod ui_icons;
 mod war_room;
 
 // Shared map math and state helpers, also used by the other browser client.
-pub(crate) use sequoia_map_engine::{colors, defense, territory, time_format, viewport};
+pub(crate) use sequoia_map_engine::{colors, defense, territory, viewport};
 
 use leptos::mount::mount_to;
 use leptos::prelude::*;

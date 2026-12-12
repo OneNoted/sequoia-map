@@ -293,6 +293,7 @@ fn prefers_reduced_motion() -> Signal<bool> {
 }
 
 use crate::colors::rgba_css;
+use crate::format::duration;
 use crate::heat::{self, HeatFetchInput};
 use crate::history;
 use crate::keybinds::{KeybindHelpOpen, Shortcut};
@@ -307,8 +308,8 @@ use crate::territory_card::{
     DefenseValue, ResourceRow, ResourceTable, TerritoryHead, TerritoryWar, TreasuryValue, cooldown,
     territory_resource_rows, treasury,
 };
-use crate::time_format::format_hms;
 use crate::timeline::Timeline;
+use crate::ui::PanelArrow;
 use crate::viewport::Viewport;
 use crate::war_room::{self, WarRoom, WarRoomInputs};
 use sequoia_browser_map::live_feed::{self, LiveFeed};
@@ -409,6 +410,7 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
     let (settings, layout) = ViewerSettings::load();
     let heat_mode_enabled = settings.value(settings::HEAT_MAP);
     let show_minimap = settings.value(settings::MINIMAP);
+    let readable_font = settings.value(settings::READABLE_FONT);
     let heat_selected_season_id = settings.value(settings::HEAT_SEASON);
     let heat_live_season = settings.value(settings::HEAT_LIVE_SEASON);
     let heat_history_season = settings.value(settings::HEAT_HISTORY_SEASON);
@@ -1779,8 +1781,7 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
     }
 
     let on_map_event = move |event: MapEvent| match event {
-        // On mobile a tap only peeks; the card's Details action opens the full panel.
-        // Hover leaves the card alone so a narrow mouse window can still reach Details.
+        // A phone tap peeks. Tapping the card opens the full panel.
         MapEvent::Tap { territory, .. } if is_mobile.get_untracked() => {
             selected.set(None);
             detail_return_guild.set(None);
@@ -1811,7 +1812,7 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
     let sheet_drag: RwSignal<Option<SheetDrag>> = RwSignal::new(None);
 
     view! {
-        <div style="width: 100%; height: 100%; position: relative;">
+        <div class:map-readable=move || readable_font.get() style="width: 100%; height: 100%; position: relative;">
             <div style="width: 100%; height: 100%; position: relative; overflow: hidden; background: var(--bg-page);">
                 <MapCanvas map on_event=on_map_event />
                 <HeatLegend />
@@ -1841,23 +1842,29 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
                 <MapIntelOverlay />
                 <crate::players::PlayerHeadsOverlay />
                 <crate::war_room::WarRoomHud />
-                // Mobile HUD buttons — bottom-right stack
-                <MobileHistoryToggle />
-                // Mobile FAB — opens sidebar
-                <button
-                    class="mobile-sidebar-fab"
+                <div
+                    class="map-tools"
+                    role="group"
+                    aria-label="Map controls"
                     style:display=move || {
                         if is_mobile.get() && !sidebar_open.get() { "flex" } else { "none" }
                     }
-                    style="position: absolute; bottom: 16px; right: 16px; z-index: 20; width: 48px; height: 48px; border-radius: 12px; background: var(--color-deep); border: 1px solid var(--color-border-accent); align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 4px 16px rgba(0,0,0,0.5), 0 0 1px rgba(168,85,247,0.15); color: var(--color-gold); font-size: 1.4rem; font-family: var(--font-mono); touch-action: manipulation;"
-                    aria-label="Open sidebar"
-                    on:click=move |_| {
-                        sidebar_open.set(true);
-                        sidebar_transient.set(false);
-                    }
                 >
-                    "\u{2630}"
-                </button>
+                    <MobileHistoryToggle />
+                    <button
+                        type="button"
+                        class="map-menu"
+                        aria-label="Open sidebar"
+                        on:click=move |_| {
+                            sidebar_open.set(true);
+                            sidebar_transient.set(false);
+                        }
+                    >
+                        <svg width="20" height="20" viewBox="0 0 10 10" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+                            <path d="M0 0h10v2H0zM0 4h10v2H0zM0 8h10v2H0z"/>
+                        </svg>
+                    </button>
+                </div>
             </div>
             // Scrim overlay for mobile bottom sheet
             <div
@@ -1908,16 +1915,12 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
                     ().into_any()
                 }
             }}
-        </div>
-        // Tooltip only on desktop; TerritoryPeekCard handles mobile feedback
-        {move || {
-            if !is_mobile.get() {
-                view! { <Tooltip /> }.into_any()
+            {move || if is_mobile.get() {
+                view! { <TerritoryPeekCard /> }.into_any()
             } else {
-                ().into_any()
-            }
-        }}
-        <TerritoryPeekCard />
+                view! { <Tooltip /> }.into_any()
+            }}
+        </div>
     }
 }
 
@@ -2059,6 +2062,7 @@ fn SidebarToggle() -> impl IntoView {
         <button
             type="button"
             class="sidebar-toggle"
+            aria-expanded=move || sidebar_open.get().to_string()
             title=move || if sidebar_open.get() { "Hide sidebar" } else { "Show sidebar" }
             aria-label=move || if sidebar_open.get() { "Hide sidebar" } else { "Show sidebar" }
             on:click=move |_| {
@@ -2066,7 +2070,7 @@ fn SidebarToggle() -> impl IntoView {
                 sidebar_transient.set(false);
             }
         >
-            {move || if sidebar_open.get() { "\u{00BB}" } else { "\u{00AB}" }}
+            <PanelArrow />
         </button>
     }
 }
@@ -2268,11 +2272,9 @@ fn BottomSheetHandle(drag: RwSignal<Option<SheetDrag>>) -> impl IntoView {
     }
 }
 
-/// Mobile-only floating button to toggle history mode without opening the sidebar.
+/// The timeline itself offers the way back to live.
 #[component]
 fn MobileHistoryToggle() -> impl IntoView {
-    let IsMobile(is_mobile) = expect_context();
-    let SidebarOpen(sidebar_open) = expect_context();
     let CurrentMode(map_mode) = expect_context();
     let HistoryAvailable(history_available) = expect_context();
     let HistoryLegacyGeometryActive(history_legacy_geometry_active) = expect_context();
@@ -2280,97 +2282,54 @@ fn MobileHistoryToggle() -> impl IntoView {
     let HistoryMapTime(history_map_time) = expect_context();
     let HistoryBoundsSignal(history_bounds) = expect_context();
     let HistoryFetchNonce(history_fetch_nonce) = expect_context();
-    let PlaybackActive(playback_active) = expect_context();
-    let LastLiveSeq(last_live_seq) = expect_context();
     let HistoryBufferedUpdates(history_buffered_updates) = expect_context();
     let HistoryBufferModeActive(history_buffer_mode_active) = expect_context();
     let HistorySeasonScalarSample(history_season_scalar_sample) = expect_context();
     let HistorySeasonLeaderboard(history_season_leaderboard) = expect_context();
     let NeedsLiveResync(needs_live_resync) = expect_context();
-    let LiveHandoffResyncCount(live_handoff_resync_count) = expect_context();
     let TerritoryGeometryStore(geo_store) = expect_context();
     let GuildColorStore(guild_color_store) = expect_context();
     let territories: RwSignal<ClientTerritoryMap> = expect_context();
 
-    let is_history = move || map_mode.get() == MapMode::History;
-
     view! {
         <button
-            class="mobile-history-toggle"
+            type="button"
+            class="map-history"
             aria-label="History"
-            style:display=move || {
-                if is_mobile.get() && !sidebar_open.get() && history_available.get() && !is_history() {
-                    "flex"
-                } else {
-                    "none"
-                }
-            }
-            style:bottom=move || if is_history() { "76px" } else { "72px" }
-            style:background=move || if is_history() { "var(--color-gold)" } else { "var(--color-deep)" }
-            style:color=move || if is_history() { "var(--color-deep)" } else { "var(--color-text-secondary)" }
-            style:border-color=move || if is_history() { "var(--color-gold)" } else { "var(--color-border-accent)" }
-            style:box-shadow=move || {
-                if is_history() {
-                    "0 0 12px rgba(245,197,66,0.4), 0 4px 16px rgba(0,0,0,0.5)"
-                } else {
-                    "0 4px 16px rgba(0,0,0,0.5), 0 0 1px rgba(168,85,247,0.15)"
-                }
-            }
-            style="position: absolute; right: 16px; z-index: 20; width: 48px; height: 48px; border-radius: 12px; border: 1px solid; align-items: center; justify-content: center; cursor: pointer; touch-action: manipulation; transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;"
+            hidden=move || !history_available.get() || map_mode.get() == MapMode::History
             on:click=move |_| {
-                if is_history() {
-                    history::exit_history_mode(history::ExitHistoryModeInput {
-                        mode: map_mode,
-                        playback_active,
-                        history_fetch_nonce,
-                        history_timestamp,
-                        history_legacy_geometry_active,
-                        history_buffered_updates,
-                        history_buffer_mode_active,
-                        last_live_seq,
-                        needs_live_resync,
-                        live_handoff_resync_count,
-                        history_sr_leaderboard: history_season_leaderboard,
-                        territories,
-                    });
-                } else {
-                    history::enter_history_mode(history::EnterHistoryModeInput {
-                        history_map_time,
-                        mode: map_mode,
-                        history_timestamp,
-                        history_bounds,
-                        history_fetch_nonce,
-                        history_legacy_geometry_active,
-                        history_buffered_updates,
-                        history_buffer_mode_active,
-                        needs_live_resync,
-                        history_scalar_sample: history_season_scalar_sample,
-                        history_sr_leaderboard: history_season_leaderboard,
-                        geo_store,
-                        guild_color_store,
-                        territories,
-                    });
-                }
+                history::enter_history_mode(history::EnterHistoryModeInput {
+                    history_map_time,
+                    mode: map_mode,
+                    history_timestamp,
+                    history_bounds,
+                    history_fetch_nonce,
+                    history_legacy_geometry_active,
+                    history_buffered_updates,
+                    history_buffer_mode_active,
+                    needs_live_resync,
+                    history_scalar_sample: history_season_scalar_sample,
+                    history_sr_leaderboard: history_season_leaderboard,
+                    geo_store,
+                    guild_color_store,
+                    territories,
+                });
             }
         >
-            <svg
-                width="18" height="18" viewBox="0 0 16 16" fill="currentColor"
-                xmlns="http://www.w3.org/2000/svg"
-            >
-                <path d="M8 0a8 8 0 1 0 0 16A8 8 0 0 0 8 0Zm0 14.4A6.4 6.4 0 1 1 8 1.6a6.4 6.4 0 0 1 0 12.8ZM8.4 4H7.2v4.8l4.2 2.52.6-1-3.6-2.12V4Z"/>
+            <svg width="22" height="22" viewBox="0 0 11 11" fill="currentColor" shape-rendering="crispEdges" aria-hidden="true">
+                <path d="M3 0h5v1h2v2h1v5h-1v2H8v1H3v-1H1V8H0V7h1v1h1v1h1v1h5V9h1V8h1V3H9V2H8V1H3v1H2v1h2v1H3v1H0V1h1v1h1V1h1zM5 2h1v3h1v1h1v1H6V6H5z"/>
             </svg>
         </button>
     }
 }
 
 #[derive(Clone, PartialEq)]
-struct TooltipInfo {
+struct TerritoryGlance {
     name: String,
     guild_name: String,
     guild_prefix: String,
-    held: String,
+    acquired: i64,
     guild_color: (u8, u8, u8),
-    cooldown: Option<(String, f64)>,
     treasury: TreasuryLevel,
     resources: Vec<ResourceRow>,
     defense_tier: Option<String>,
@@ -2417,19 +2376,16 @@ fn DefenseLegend() -> impl IntoView {
     }
 }
 
-/// Tooltip that follows the mouse cursor when hovering a territory.
-#[component]
-fn Tooltip() -> impl IntoView {
-    let Hovered(hovered) = expect_context();
+/// Shared by touch and hover. The ticking clock updates the duration in place
+/// so a new second never replays the entrance or replaces a focused button.
+fn territory_glance(target: RwSignal<Option<String>>) -> Memo<Option<TerritoryGlance>> {
     let territories: RwSignal<ClientTerritoryMap> = expect_context();
-    let pointer = expect_context::<BrowserMap>().pointer();
     let MapClock(map_clock) = expect_context();
     let heat_mode_enabled = expect_context::<ViewerSettings>().value(settings::HEAT_MAP);
     let HeatEntriesByTerritory(heat_entries_by_territory) = expect_context();
 
-    let tooltip_info = Memo::new(move |_| {
-        let reference_secs = map_clock.get();
-        let name = hovered.get()?;
+    Memo::new(move |_| {
+        let name = target.get()?;
         territories.with(|map| {
             let ct = map.get(&name)?;
             let runtime = ct.territory.runtime.as_ref();
@@ -2441,25 +2397,19 @@ fn Tooltip() -> impl IntoView {
             let takes_in_window = if heat_mode_enabled.get() {
                 Some(
                     heat_entries_by_territory
-                        .get()
-                        .get(&name)
-                        .copied()
-                        .unwrap_or(0),
+                        .with(|entries| entries.get(&name).copied().unwrap_or(0)),
                 )
             } else {
                 None
             };
-            let secs = (reference_secs - ct.territory.acquired.timestamp()).max(0);
-            let treasury = treasury(runtime, secs);
-            let cooldown = cooldown(secs);
-
-            Some(TooltipInfo {
+            let acquired = ct.territory.acquired.timestamp();
+            let treasury = treasury(runtime, map_clock.get() - acquired);
+            Some(TerritoryGlance {
                 name,
                 guild_name: ct.territory.guild.name.clone(),
                 guild_prefix: ct.territory.guild.prefix.clone(),
-                held: format_hms(secs),
+                acquired,
                 guild_color: ct.guild_color,
-                cooldown,
                 treasury,
                 resources,
                 defense_tier,
@@ -2467,11 +2417,15 @@ fn Tooltip() -> impl IntoView {
                 takes_in_window,
             })
         })
-    });
+    })
+}
 
-    // Keyed by territory so the war line keeps its own state while the pointer stays on one.
-    let hovered_name =
-        Memo::new(move |_| tooltip_info.with(|info| info.as_ref().map(|info| info.name.clone())));
+#[component]
+fn Tooltip() -> impl IntoView {
+    let Hovered(hovered) = expect_context();
+    let pointer = expect_context::<BrowserMap>().pointer();
+    let MapClock(map_clock) = expect_context();
+    let tooltip_info = territory_glance(hovered);
 
     view! {
         {move || {
@@ -2479,7 +2433,8 @@ fn Tooltip() -> impl IntoView {
                 return ().into_any();
             };
             let (r, g, b) = info.guild_color;
-            let territory = Signal::derive(move || hovered_name.get().unwrap_or_default());
+            let territory = Signal::stored(info.name.clone());
+            let held = move || map_clock.get() - info.acquired;
             view! {
                 <div
                     class="tooltip-animate tcard tcard-hover"
@@ -2494,13 +2449,13 @@ fn Tooltip() -> impl IntoView {
                         // The card follows the pointer, so nothing on it can be clicked.
                         <span class="tcard-guild">{info.guild_name.clone()}</span>
                         <span class="tcard-tag">"[" {info.guild_prefix.clone()} "]"</span>
-                        <span class="tcard-held" title="Held for">{info.held.clone()}</span>
+                        <span class="tcard-held">"Held "{move || duration(held())}</span>
                     </div>
                     <TerritoryWar territory />
                     <dl class="tcard-stats">
                         <div>
                             <dt>"Cooldown"</dt>
-                            {match info.cooldown.clone() {
+                            {move || match cooldown(held()) {
                                 Some((remaining, frac)) => view! {
                                     <dd class="tcard-cooldown">
                                         {remaining}
@@ -2527,11 +2482,10 @@ fn Tooltip() -> impl IntoView {
     }
 }
 
-/// Mobile peek card shown on territory tap. Displays summary info with a button to open full details.
+/// The whole card opens the territory. Keep the hit target clear of the map controls.
 #[component]
 fn TerritoryPeekCard() -> impl IntoView {
     let PeekTerritory(peek_territory) = expect_context();
-    let territories: RwSignal<ClientTerritoryMap> = expect_context();
     let MapClock(map_clock) = expect_context();
     let CurrentMode(mode) = expect_context();
     let HistoryBarHeight(history_bar_height) = expect_context();
@@ -2539,40 +2493,7 @@ fn TerritoryPeekCard() -> impl IntoView {
     let DetailReturnGuild(detail_return_guild) = expect_context();
     let SidebarOpen(sidebar_open) = expect_context();
     let ShowSettings(show_settings) = expect_context();
-    let heat_mode_enabled = expect_context::<ViewerSettings>().value(settings::HEAT_MAP);
-    let HeatEntriesByTerritory(heat_entries_by_territory) = expect_context();
-
-    let peek_info = Memo::new(move |_| {
-        let reference_secs = map_clock.get();
-        let name = peek_territory.get()?;
-        territories.with(|map| {
-            let ct = map.get(&name)?;
-            let (r, g, b) = ct.guild_color;
-            let takes_in_window = if heat_mode_enabled.get() {
-                Some(
-                    heat_entries_by_territory
-                        .get()
-                        .get(&name)
-                        .copied()
-                        .unwrap_or(0),
-                )
-            } else {
-                None
-            };
-            let secs = (reference_secs - ct.territory.acquired.timestamp()).max(0);
-            let held = format_hms(secs);
-            let treasury = treasury(ct.territory.runtime.as_ref(), secs);
-            Some((
-                name,
-                ct.territory.guild.name.clone(),
-                ct.territory.guild.prefix.clone(),
-                held,
-                (r, g, b),
-                treasury,
-                takes_in_window,
-            ))
-        })
-    });
+    let peek_info = territory_glance(peek_territory);
 
     view! {
         {move || {
@@ -2581,10 +2502,8 @@ fn TerritoryPeekCard() -> impl IntoView {
             let Some(info) = peek_info.get().filter(|_| !sidebar_open.get()) else {
                 return view! { <div style="display:none;" /> }.into_any();
             };
-            let (r, g, b) = info.4;
-            let treasury = info.5;
-            let takes_in_window = info.6;
-            let name = info.0.clone();
+            let (r, g, b) = info.guild_color;
+            let name = info.name;
             // In History the card stands clear of the bar, whose height already includes the
             // safe area.
             let bottom = move || {
@@ -2601,24 +2520,26 @@ fn TerritoryPeekCard() -> impl IntoView {
                     style:bottom=bottom
                     style:--tcard-guild=rgba_css(r, g, b, 0.9)
                 >
-                    <div class="tcard-peek-body">
-                        <TerritoryHead name=info.0.clone() hq=false />
-                        <div class="tcard-owner">
-                            <span class="tcard-guild">{info.1}</span>
-                            <span class="tcard-tag">"[" {info.2.clone()} "]"</span>
-                            <span class="tcard-held" title="Held for">{info.3}</span>
-                        </div>
-                        <TerritoryWar territory />
-                        <dl class="tcard-stats">
-                            <div><dt>"Treasury"</dt><TreasuryValue level=treasury /></div>
-                            {takes_in_window.map(|count| view! {
-                                <div><dt>"Takes"</dt><dd>{count}</dd></div>
-                            })}
-                        </dl>
+                    <TerritoryHead name=name.clone() hq=info.is_headquarters />
+                    <div class="tcard-owner">
+                        <span class="tcard-guild">{info.guild_name}</span>
+                        <span class="tcard-tag">"[" {info.guild_prefix} "]"</span>
                     </div>
+                    <TerritoryWar territory />
+                    <dl class="tcard-stats">
+                        {info.defense_tier.map(|tier| view! {
+                            <div><dt>"Defense"</dt><DefenseValue tier /></div>
+                        })}
+                        <div><dt>"Treasury"</dt><TreasuryValue level=info.treasury /></div>
+                        <div><dt>"Held for"</dt><dd class="tcard-duration">{move || duration(map_clock.get() - info.acquired)}</dd></div>
+                        {info.takes_in_window.map(|count| view! {
+                            <div><dt>"Takes"</dt><dd>{count}</dd></div>
+                        })}
+                    </dl>
                     <button
                         type="button"
-                        class="tcard-peek-details"
+                        class="tcard-open"
+                        aria-label=format!("Open details for {name}")
                         on:click=move |_| {
                             show_settings.set(false);
                             detail_return_guild.set(None);
@@ -2627,7 +2548,7 @@ fn TerritoryPeekCard() -> impl IntoView {
                             peek_territory.set(None);
                         }
                     >
-                        "Details"
+                        <PanelArrow />
                     </button>
                 </div>
             }.into_any()
