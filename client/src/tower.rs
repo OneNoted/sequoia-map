@@ -14,6 +14,23 @@ const MAX_CONNECTIONS: u32 = 20;
 /// Most externals within three hops the calculator accepts.
 const MAX_EXTERNALS: u32 = 50;
 
+/// Direct neighbors count as externals too. Keep the two- and three-hop
+/// territories even when the calculator has no direct connections selected.
+fn all_externals(
+    name: &str,
+    routes: &HashMap<String, Vec<String>>,
+    connections: u32,
+) -> Option<u32> {
+    let direct = routes.get(name)?;
+    let mut reachable = tower::find_externals(name, routes, 3);
+    let total = reachable.len() as u32;
+    for neighbor in direct {
+        reachable.remove(neighbor);
+    }
+    let distant = reachable.len() as u32;
+    Some((distant + connections).min(total).min(MAX_EXTERNALS))
+}
+
 /// Persistent tower calculator state, provided via context so stats survive territory switches.
 #[derive(Clone, Copy)]
 pub struct TowerState {
@@ -192,22 +209,18 @@ pub fn TowerCalculator() -> impl IntoView {
         }
     };
 
-    let selected_for_all_ext = selected;
-    let territories_for_all_ext = territories;
     let on_apply_all_externals = move |_| {
-        let Some(name) = selected_for_all_ext.get_untracked() else {
+        let Some(name) = selected.get_untracked() else {
             return;
         };
-        let map = territories_for_all_ext.get_untracked();
-        if !map.contains_key(&name) {
-            return;
+        let routes = territories.with_untracked(|map| {
+            map.iter()
+                .map(|(name, ct)| (name.clone(), ct.territory.connections.clone()))
+                .collect()
+        });
+        if let Some(count) = all_externals(&name, &routes, connections.get_untracked()) {
+            externals.set(count);
         }
-        let connections_map: HashMap<String, Vec<String>> = map
-            .iter()
-            .map(|(territory, ct)| (territory.clone(), ct.territory.connections.clone()))
-            .collect();
-        let all_ext = tower::find_externals(&name, &connections_map, 3).len() as u32;
-        externals.set(all_ext);
     };
 
     // Linked territories lift every stat; externals only count for a headquarters. A raised
@@ -289,7 +302,7 @@ pub fn TowerCalculator() -> impl IntoView {
                 <button
                     type="button"
                     class="ui-button tower-action"
-                    title="Externals: every territory within 3 hops, whoever owns it"
+                    title="All territories two or three hops away, plus the selected direct connections"
                     on:click=on_apply_all_externals
                 >"All Ext"</button>
             </div>
@@ -391,5 +404,30 @@ fn StatRow(
             </div>
             <span class="tower-stat-detail">{move || detail.get()}</span>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashMap, all_externals};
+
+    #[test]
+    fn all_externals_uses_only_the_direct_connections_selected() {
+        let routes = HashMap::from([
+            (
+                "Hub".into(),
+                ["A", "B", "C", "D", "E"].map(String::from).to_vec(),
+            ),
+            ("A".into(), vec!["Hub".into(), "F".into()]),
+            ("B".into(), vec!["F".into(), "G".into()]),
+            ("F".into(), vec!["H".into()]),
+            ("H".into(), vec!["I".into()]),
+        ]);
+
+        // F, G and H count once each, even with no direct connections. I is four hops away.
+        assert_eq!(all_externals("Hub", &routes, 2), Some(5));
+        assert_eq!(all_externals("Hub", &routes, 0), Some(3));
+        assert_eq!(all_externals("Hub", &routes, 5), Some(8));
+        assert_eq!(all_externals("Hub", &routes, 6), Some(8));
     }
 }
