@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
 use sequoia_shared::{TerritoryState, TerritoryStateField};
 use serde::{Deserialize, Serialize};
 use sqlx_core::types::Json;
@@ -103,31 +104,29 @@ async fn page(pool: &sqlx::PgPool, metrics: &Metrics) -> Result<usize, sqlx::Err
         Some(bytes) => postcard::from_bytes(&bytes).map_err(protocol)?,
         None => Cursor::default(),
     };
-    let polls: Vec<PollRow> = sqlx::query_as(
+    let mut polls = sqlx::query_as::<_, PollRow>(
         "SELECT observed_at, restarted, headers FROM history_resource_poll \
          WHERE observed_at > $1 AND observed_at <= $2 ORDER BY observed_at",
     )
     .bind(cursor.observed.unwrap_or_else(beginning))
     .bind(end)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut polls = polls
-        .into_iter()
-        .map(|(observed_at, restarted, headers)| Poll {
-            observed_at,
-            restarted,
-            headers: headers.map(|h| h.0),
-        })
-        .peekable();
-
+    .fetch(&mut *tx)
+    .map_ok(|(observed_at, restarted, headers)| Poll {
+        observed_at,
+        restarted,
+        headers: headers.map(|h| h.0),
+    });
+    let mut next = polls.try_next().await?;
     let count = states.len();
     let mut samples = Vec::new();
     for (seq, observed_at, changes) in states {
         let moved = cursor.apply(state::decode(&changes).map_err(protocol)?);
-        while let Some(poll) = polls.next_if(|p| p.observed_at < observed_at) {
+        while let Some(poll) = next.filter(|p| p.observed_at < observed_at) {
             cursor.poll(poll, false);
+            next = polls.try_next().await?;
         }
-        let publication = if let Some(poll) = polls.next_if(|p| p.observed_at == observed_at) {
+        let publication = if let Some(poll) = next.filter(|p| p.observed_at == observed_at) {
+            next = polls.try_next().await?;
             cursor.poll(poll, moved > 0)
         } else {
             cursor.observed = Some(observed_at);
@@ -145,6 +144,7 @@ async fn page(pool: &sqlx::PgPool, metrics: &Metrics) -> Result<usize, sqlx::Err
             ));
         }
     }
+    drop(polls);
     insert(&mut tx, &samples).await?;
     sqlx::query("UPDATE history_resource_cursor SET through_seq = $1, checkpoint = $2")
         .bind(through)

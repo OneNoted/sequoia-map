@@ -244,6 +244,14 @@ async fn postgres_keeps_every_storage_position_across_backfill_retries_and_resta
             )
             .await;
         assert_eq!(catch_up(&pool, &metrics).await.unwrap(), 1);
+        if seq == 3 {
+            let at_repeat: i64 = sqlx::query_scalar("SELECT tick_id FROM resource_tick_at($1)")
+                .bind(time(90_000))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(at_repeat, 2);
+        }
     }
     assert_eq!(catch_up(&pool, &metrics).await.unwrap(), 0);
     let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(

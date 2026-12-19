@@ -195,7 +195,7 @@ impl Clock {
                     tick.continuity = "continuous";
                     tick.missed = Some(0);
                 } else {
-                    if steps > 4 || self.points.len() == 1 {
+                    if steps > 4 || (self.points.len() == 1 && publication.source == "header") {
                         self.period = None;
                     }
                     self.points.clear();

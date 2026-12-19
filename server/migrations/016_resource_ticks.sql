@@ -53,22 +53,25 @@ LANGUAGE SQL STABLE STRICT AS $$
         SELECT * FROM resource_ticks WHERE best_at > moment
         ORDER BY best_at, tick_id LIMIT 1
     )
-    SELECT CASE WHEN p.tick_id IS NULL OR p.continuity = 'no_consensus'
-                    OR (f.tick_id IS NULL AND moment > p.published_at)
-                    OR (f.tick_id IS NOT NULL AND f.missed IS DISTINCT FROM 0
-                        AND moment > p.published_at)
-                THEN NULL ELSE p.tick_id END,
-           CASE WHEN p.tick_id IS NULL OR p.continuity = 'no_consensus'
-                    OR (f.tick_id IS NULL AND moment > p.published_at) THEN 'unobserved'
-                WHEN f.tick_id IS NOT NULL AND f.missed IS DISTINCT FROM 0
-                    AND moment > p.published_at THEN 'gap'
-                WHEN moment < p.latest_at OR moment >= f.earliest_at
-                    OR (f.tick_id IS NOT NULL AND f.earliest_at IS NULL) THEN 'uncertain'
-                ELSE 'bounded' END,
+    SELECT CASE WHEN status IN ('gap', 'unobserved') THEN NULL ELSE p.tick_id END,
+           status,
            CASE WHEN moment < p.latest_at THEN
                       (SELECT tick_id FROM resource_ticks WHERE best_at < p.best_at
                        ORDER BY best_at DESC, tick_id DESC LIMIT 1)
                 WHEN moment >= f.earliest_at THEN f.tick_id END
     FROM (VALUES (1)) AS one(n)
-    LEFT JOIN prior p ON true LEFT JOIN following f ON true;
+    LEFT JOIN prior p ON true LEFT JOIN following f ON true
+    CROSS JOIN LATERAL (
+        SELECT greatest(p.best_at, max(s.published_at)) AS seen_through
+        FROM resource_samples s WHERE s.tick_id = p.tick_id AND s.continuity <> 'regression'
+    ) AS coverage
+    CROSS JOIN LATERAL (
+        SELECT CASE WHEN p.tick_id IS NULL OR p.continuity = 'no_consensus'
+                    OR (f.tick_id IS NULL AND moment > seen_through) THEN 'unobserved'
+                WHEN f.tick_id IS NOT NULL AND f.missed IS DISTINCT FROM 0
+                    AND moment > seen_through THEN 'gap'
+                WHEN moment < p.latest_at OR moment >= f.earliest_at
+                    OR (f.tick_id IS NOT NULL AND f.earliest_at IS NULL) THEN 'uncertain'
+                ELSE 'bounded' END AS status
+    ) AS placement;
 $$;
