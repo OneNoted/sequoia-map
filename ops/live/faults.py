@@ -35,44 +35,50 @@ def steps(kind, cold):
     yield from ("remove", "cleanup")
 
 
+def after(method, hit, matches=lambda *args: True):
+    original = getattr(deploy, method)
+
+    def wrapper(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if matches(*args):
+            setattr(deploy, method, original)
+            hit()
+        return result
+
+    setattr(deploy, method, wrapper)
+
+
 def inject(kind, step, mode):
     def hit():
-        print("injected", kind, step, mode, flush=True)
-        if mode == "kill":
+        print("injected", kind, step, mode, time.monotonic(), flush=True)
+        if mode in ("router", "both"):
+            deploy.docker("kill", deploy.router)
+            if mode == "router":
+                deploy.docker("start", deploy.router)
+                deploy.idle()
+        if mode in ("kill", "both"):
             os.kill(os.getpid(), signal.SIGKILL)
         if mode == "fail":
             raise RuntimeError(f"injected {step}")
 
-    def after(method, matches=lambda *args: True):
-        original = getattr(deploy, method)
-
-        def wrapper(*args, **kwargs):
-            result = original(*args, **kwargs)
-            if matches(*args):
-                setattr(deploy, method, original)
-                hit()
-            return result
-
-        setattr(deploy, method, wrapper)
-
     if step == "pending":
-        after("write", lambda path, _: path.name == "pending")
+        after("write", hit, lambda path, _: path.name == "pending")
     elif step == "create":
-        after("run", lambda *args: "compose" in args and "run" in args)
+        after("run", hit, lambda *args: "compose" in args and "run" in args)
     elif step == "restart-policy":
-        after("docker", lambda action, *_: action == "update")
+        after("docker", hit, lambda action, *_: action == "update")
     elif step == "ready":
-        after("start")
+        after("start", hit)
     elif step == "route":
-        after("admin", lambda path: path.startswith("swap?"))
+        after("admin", hit, lambda path: path.startswith("swap?"))
     elif step == "healthy":
-        after("switch")
+        after("switch", hit)
     elif step == "commit":
-        after("save", lambda path, _: path == "current.json")
+        after("save", hit, lambda path, _: path == "current.json")
     elif step == "remove":
-        after("docker", lambda action, *_: action == "rm")
+        after("docker", hit, lambda action, *_: action == "rm")
     elif step in ("clients", "activate", "check", "cleanup"):
-        after(step)
+        after(step, hit)
     else:
         original = deploy.switch
 
@@ -80,8 +86,8 @@ def inject(kind, step, mode):
             assert service == kind
             deploy.switch = original
             path = Path("state") / kind
-            if step == "record":
-                if mode == "kill":
+            if step == "record" and kind == "edge":
+                if mode != "fail":
 
                     def recorded():
                         deadline = time.monotonic() + 40
@@ -130,12 +136,31 @@ def intercept(path, step, mode, hit, switch):
             with connection:
                 payload = connection.makefile("rb").read()
                 verb = payload.split(b"\n", 1)[0].decode()
+                if step == "record" and verb == "start" and mode != "fail":
+                    bypass.replace(path)
+                    hit()
+                    return
+                if step == "cancel" and verb == "cancel":
+                    bypass.replace(path)
+                    hit()
+                    time.sleep(0.75)
+                    return
                 with socket.socket(socket.AF_UNIX) as upstream:
                     upstream.settimeout(5)
                     upstream.connect(str(bypass))
                     upstream.sendall(payload)
                     upstream.shutdown(socket.SHUT_WR)
                     reply = upstream.makefile("rb").read()
+                if verb == "take" and reply.startswith(b"ok\n"):
+                    if step == "record" and mode == "fail":
+                        path.with_suffix(".ready").unlink()
+                        connection.sendall(reply)
+                        try:
+                            hit()
+                        except RuntimeError:
+                            return
+                    if step == "cancel":
+                        continue
                 if verb == step and reply.startswith(b"ok\n"):
                     bypass.replace(path)
                     if mode == "kill":
@@ -146,6 +171,8 @@ def intercept(path, step, mode, hit, switch):
                         return
                     if mode == "timeout":
                         time.sleep(3.75)
+                    if mode == "undo":
+                        connection.sendall(reply)
                     return
                 connection.sendall(reply)
 
@@ -159,3 +186,64 @@ def intercept(path, step, mode, hit, switch):
         listener.close()
         if bypass.exists():
             bypass.replace(path)
+
+
+UNDO = (
+    "disable",
+    "idle",
+    "stage-server",
+    "freeze-server",
+    "stage-ingest",
+    "freeze-ingest",
+    "legacy-server",
+    "legacy-ingest",
+    "start",
+    "migration",
+    "territories",
+    "health",
+    "page",
+    "state",
+    "route",
+)
+
+
+def undo(step):
+    def fail():
+        raise RuntimeError(f"injected {step}")
+
+    if step == "idle":
+        after("idle", fail, lambda: True)
+    elif step.startswith("stage-"):
+        after(
+            "write",
+            fail,
+            lambda path, _: path.name == "staging" and path.parent.name == step[6:],
+        )
+    elif step.startswith("freeze-"):
+        after("freeze", fail, lambda kind: kind == step[7:])
+    elif step.startswith("legacy-"):
+        after(
+            "command",
+            fail,
+            lambda kind, _, action: action == "legacy" and kind == step[7:],
+        )
+    elif step == "start":
+        after("docker", fail, lambda action, *_: action == "start")
+    elif step in ("health", "territories", "page"):
+        suffix = {
+            "health": "/iris/health",
+            "territories": "/api/territories",
+            "page": "/",
+        }[step]
+        after("ready", fail, lambda url, *_: url.endswith(suffix))
+    elif step == "state":
+        after("sync_directory", fail, lambda path: path == deploy.ROOT)
+    elif step == "route":
+        unlink = Path.unlink
+
+        def remove(path, *args, **kwargs):
+            if path.name == "map-live.yaml":
+                fail()
+            return unlink(path, *args, **kwargs)
+
+        Path.unlink = remove

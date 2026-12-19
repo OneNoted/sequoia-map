@@ -54,16 +54,32 @@ socket. Its admin socket and the handoff sockets stay on private host mounts.
   that view. Undo restores the original table name in one transaction.
 - Caddy must reach both services before it can replace the old edge.
 
-**A swap can pause territory writing for at most 12 seconds** on a functioning
-host and database. The router owns the handoff even if the deployer exits.
-Before freeze, POSTs get up to 2 seconds to finish. A busy writer keeps
-running and can defer an attempt for 10 seconds. Freeze through start shares
-8 seconds, including up to 2 seconds to move streams. The candidate must
-hold the lease and acknowledge it with its write gate closed before the router
-records its name. Only then can it start writing. On an ambiguous reply the
-router allows another half second to resolve ownership. The candidate either
-confirms it is already writing and receives traffic, or releases the unused
-lease so the original can resume within the remaining 3.5 seconds.
+**A warm swap can pause writing for up to 12 seconds** on a functioning
+host and database. POSTs have 2 seconds to finish before freeze. A busy
+writer keeps running and can defer an attempt for 10 seconds. Freeze through
+start shares 8 seconds, including up to 2 seconds to move streams. The
+router sends take only while at least 3 seconds remain.
+
+Both services run a watchdog every 100 ms independently of socket I/O.
+The candidate takes the database lease with its write gate closed and
+syncs a file containing its own name. The router commits by renaming that
+file to `active` and routes to the new name immediately. This is the only
+decision. A lost start or status reply cannot reverse it.
+
+- The candidate gives the router **4 seconds from take**. Once named, it
+  opens its gate even if start never arrives. On expiry it unlinks the
+  offer before checking the name again. If the rename won, it starts.
+  If the unlink won, no late rename can succeed and the lease is released.
+- The frozen writer waits **8 seconds from freeze**. If it is still named
+  it retries the lease and reopens its gate with the saved in-memory state,
+  including its poll deadline. An early cancel and start can shorten this
+  pause. Neither is required.
+
+The 12-second budget includes the last possible offer, watchdog scheduling
+and reacquisition with a responsive database. The next update also depends
+on the feed and poll interval. No sync, timer tick or working control socket
+is required. A restarted router reads the same names. Traefik retries
+transport failures on GET and HEAD while the router restarts.
 
 Old reads drain for at most 2 seconds after start. Stragglers are cut and
 EventSource reconnects. A retry gets a fresh request group. The admin call
@@ -147,12 +163,15 @@ commands use that path. The system package stays unchanged.
    ssh sequoia 'bash /opt/sequoia-map/cutover.sh undo'
    ```
 
-   This disables the timer, freezes both writers, reverses only their adoption
-   guards, starts the original apps and returns traffic to them. Entering and
-   leaving managed mode change rows in PostgreSQL. Neither requires dropping
-   triggers or waiting for pg_dump. If a writer cannot freeze, restoration
-   stops with the route intact. Keep the private directory and staged
-   containers until the public route is confirmed.
+   Undo disables the timer, waits for the deploy lock and for the router
+   to finish, and refuses after any later publication has been applied,
+   even after a rollback. Use normal rollback in that case. Undo freezes
+   the server first, then Iris, before either guard changes. Each guard
+   is reversed under its database lock. The public override stays in place
+   until the original edge serves a nonempty map, Iris health and the page.
+   If a step fails, the script stops the original apps, restores both managed
+   writers and re-enables the timer. A writer that might have been superseded
+   by a legacy process recovers from durable storage before writing again.
 
 ### Normal rollback and checks
 
@@ -190,11 +209,17 @@ pages, CSS, territory reads and paired signed reports. A local feed gives
 each poll a distinct owner and repeats the final legacy poll at adoption.
 The probe checks PostgreSQL history, archive order, cadence and container
 identity. A real pg_dump holds its table locks through adoption and undo.
-For each service the [fault matrix](../ops/live/faults.py) injects failures and
-deployer kills during warm handoff and cold replacement. It also delays lease,
-start and status replies past their deadlines. Each case runs sync and rollback,
-checks the active writer, polls and public map, and checks for leftover
-containers. The probe removes test containers, registry images and volumes on exit.
+For each service the [fault matrix](../ops/live/faults.py) injects failures,
+kills the deployer and restarts the router at warm and cold swap boundaries.
+It drops cancel requests and delays take, start and status replies. With the
+timer disabled it kills both controller processes and waits for the named
+writer and a fresh public territory owner before running sync or rollback.
+It also starts undo during a swap, fails each undo step, exercises an
+incompatible legacy migration and tries undo after a later release.
+The probe checks both leases, HTTP responses, cleanup and the largest
+gap between feed polls and public owner changes against 13 seconds with
+its one-second feed. It removes test containers, registry images and volumes
+on exit.
 
 ## Client releases
 
@@ -310,6 +335,10 @@ sequoia-server history convert   # ownership events and snapshots (previous serv
 sequoia-server history archive   # canonical archive; any time after cutover
 sequoia-server history verify    # every legacy event, snapshot and archive row
 ```
+
+Run `history verify` and `history archive` inside the active server container
+when managed. They use its database configuration without taking the exclusive
+writer lock. Convert and rollback still require an exclusive writer.
 
 All three need `DATABASE_URL` and run from a directory holding `server/migrations` (the
 image's working directory, `/app`). `verify` compares every legacy event, snapshot and

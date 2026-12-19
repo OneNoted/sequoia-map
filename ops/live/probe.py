@@ -2,6 +2,7 @@ import base64
 import collections
 import contextlib
 import datetime
+import fcntl
 import functools
 import hashlib
 import itertools
@@ -136,6 +137,11 @@ if len(sys.argv) > 1:
 
         controller.activate = fail
     action = sys.argv[1]
+    if action == "restore":
+        if Path("fail-undo").exists():
+            faults.undo(Path("fail-undo").read_text())
+        controller.main(sys.argv[1:])
+        sys.exit(0)
     if action == "matrix":
         kind, step, mode, action = sys.argv[2:]
         faults.inject(kind, step, mode)
@@ -462,13 +468,15 @@ def release(kind, action):
     print(kind, action, round(time.monotonic() - started, 2), dict(delta), flush=True)
 
 
-def watch(stop_event, samples):
+def watch(stop_event, samples, changes=None):
     with http() as viewer:
         while not stop_event.is_set():
             try:
                 response = viewer.get("/api/territories", timeout=12)
                 samples[response.status_code] += 1
-                valid(response).json()["Probe"]
+                owner = valid(response).json()["Probe"]["guild"]["uuid"]
+                if changes is not None and (not changes or owner != changes[-1][1]):
+                    changes.append((time.monotonic(), owner))
             except (httpx.HTTPError, AssertionError, KeyError, ValueError) as error:
                 samples[type(error).__name__] += 1
             stop_event.wait(0.04)
@@ -528,76 +536,42 @@ def dumping():
         sql("DROP TABLE dump_pad")
 
 
-with dumping():
-    cutover(True)
-last_legacy = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
-with dumping():
-    cutover(False)
-time.sleep(1.5)
-first_live = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
-handover = sql(f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int FROM history_fact f
-JOIN history_territory t ON t.id=f.territory_id JOIN history_guild g ON g.id=f.guild_id
-WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from '^guild-([0-9]+)$')::int BETWEEN {last_legacy} AND {first_live}
-ORDER BY stream_seq""")
-assert list(map(int, handover.splitlines())) == list(
-    range(last_legacy, first_live + 1)
-), handover
-print("adoption", handover.splitlines(), "with a late poll and repeat", flush=True)
-
-
-reporters = [reporter(), reporter()]
-report()
-for function, interval in ((stream, 0), (sample, 0.1), (report, 0.5)):
-    threading.Thread(target=worker, args=(function, interval), daemon=True).start()
-try:
-    for kind in ("server", "ingest", "edge", "client"):
-        publish(kind)
-        release(kind, "sync")
-        release(kind, "rollback")
-        if kind == "server":
-            lookups = httpx.get(
-                endpoint("map-proof-feed", 16789) + "/lookups", trust_env=False
-            ).json()
-            assert lookups == 1, lookups
-            print("session lookups through two swaps", lookups, flush=True)
-        unchanged = identities()
-        deploy("sync")
-        assert unchanged == identities()
-finally:
-    stop.set()
-time.sleep(0.4)
-assert not errors, errors
-assert seq and seen
-verify = f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int FROM history_fact f
-JOIN history_territory t ON t.id=f.territory_id JOIN history_guild g ON g.id=f.guild_id
-WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from '^guild-([0-9]+)$')::int BETWEEN {seen[0]} AND {seen[-1]}
-ORDER BY stream_seq"""
-facts = list(map(int, sql(verify).splitlines()))
-ticks = [
-    float(row.split()[1])
-    for row in docker("logs", "map-proof-feed").splitlines()
-    if seen[0] <= int(row.split()[0]) <= seen[-1]
-]
-intervals = [b - a for a, b in itertools.pairwise(ticks)]
-assert min(intervals) > 0.7 and max(intervals) < 1.4, intervals
-print(f"poll spacing {min(intervals):.3f}..{max(intervals):.3f}s")
-assert facts == list(range(seen[0], seen[-1] + 1)), facts
-assert owners == list(range(owners[0], owners[-1] + 1)), owners
-assert owners[0] <= seen[0] + 1 and owners[-1] >= seen[-1], (seen, owners)
-print("ordered stream owners", owners[0], "through", owners[-1], flush=True)
-print(
-    f"{len(facts)} ordered polls, SSE {seq[0]}..{seq[-1]}, {dict(counts)}, no disconnect",
-    flush=True,
-)
-query = f"SELECT idempotency_key FROM canonical_report WHERE idempotency_key LIKE '{run}-%' ORDER BY id"
-deadline = time.monotonic() + len(jobs) + 10
-while True:
-    delivered = sql(query).splitlines()
-    if delivered == jobs:
-        break
-    assert time.monotonic() < deadline, (len(delivered), len(jobs))
-    time.sleep(2)
-print(f"{len(jobs)} quorum reports delivered in order, zero errors")
+def failed_undo(step):
+    flag = Path("fail-disable" if step == "disable" else "fail-undo")
+    flag.write_text(step)
+    if step == "migration":
+        sql(
+            "INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(1999999,'probe',true,'',1)"
+        )
+    try:
+        process = subprocess.run(
+            ["bash", "cutover.sh", "undo"],
+            timeout=100,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert process.returncode, (step, process.stdout, process.stderr)
+        if step == "later":
+            assert "later release was applied" in process.stderr, process.stderr
+        elif step == "migration":
+            assert "not ready" in process.stderr, process.stderr
+            assert (
+                docker("inspect", "-f", "{{.State.ExitCode}}", "map-proof-server-1")
+                != "0"
+            )
+        elif step != "disable":
+            assert "injected " + step in process.stderr, process.stderr
+        assert Path("timer").exists() and Path("dynamic/map-live.yaml").exists()
+        assert all(
+            controller.stopped(name) for name in controller.config["legacy"].values()
+        )
+        assert sql("SELECT count(*) FROM _sqlx_migrations WHERE version=1000000") == "1"
+        assert valid(client().get("/api/territories")).headers["X-Map-Router"] == "live"
+    finally:
+        flag.unlink()
+        if step == "migration":
+            sql("DELETE FROM _sqlx_migrations WHERE version=1999999")
 
 
 def stalled(method, path):
@@ -658,22 +632,48 @@ def consistent():
             "{{.Names}}",
         ).splitlines()
     )
+    writers()
+    assert api("/api/territories")["Probe"]
+    valid(client().get("/iris/health"))
+    return state
+
+
+def writers():
+    names = controller.names()
     assert all(controller.healthy(kind, name) for kind, name in names.items())
+    for kind in ("server", "ingest"):
+        for path in Path("state", kind).glob("*.sock"):
+            if path.stem == names[kind]:
+                continue
+            if not controller.stopped(path.stem):
+                assert not controller.command(kind, path.stem, "status")
+        assert not list(Path("state", kind).glob("*.ready"))
+    volume = docker(
+        "volume", "inspect", "-f", "{{.Mountpoint}}", "map-proof_ingest-data"
+    )
+    with Path(volume, "sequoia-ingest.db.writer").open() as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("Iris writer lock is free")
     assert (
         sql("""SELECT w.instance FROM map_writer w JOIN pg_locks l ON l.pid=w.backend
         WHERE l.locktype='advisory' AND l.classid=0 AND l.objid=1936548176 AND l.granted""")
         == names["server"]
     )
-    assert api("/api/territories")["Probe"]
-    valid(client().get("/iris/health"))
-    return state
+
+
+gaps = {}
 
 
 def observe(label, inject):
     end = threading.Event()
     samples = collections.Counter()
     polls = len(docker("logs", "map-proof-feed").splitlines())
-    watching = threading.Thread(target=watch, args=(end, samples))
+    changes = []
+    watching = threading.Thread(target=watch, args=(end, samples, changes))
     watching.start()
     stream_reader = threading.Thread(target=live_viewer, args=(end, samples))
     stream_reader.start()
@@ -696,13 +696,27 @@ def observe(label, inject):
             for row in docker("logs", "map-proof-feed").splitlines()[polls - 1 :]
         ]
         gap = max((b - a for a, b in itertools.pairwise(ticks)), default=0)
-        print(label, samples, "max gap", round(gap, 3), flush=True)
-    assert samples[200] and samples["frames"] and gap <= 13
+        public_gap = max(
+            (b[0] - a[0] for a, b in itertools.pairwise(changes)), default=0
+        )
+        gaps[label] = max(gap, public_gap)
+        print(
+            label,
+            samples,
+            "poll",
+            round(gap, 3),
+            "public",
+            round(public_gap, 3),
+            flush=True,
+        )
+    assert samples[200] and samples["frames"] and gaps[label] <= 13
     assert not (set(samples) - {200, "frames", "reconnects"}), samples
     consistent()
 
 
 def fault_case(kind, cold, step, mode):
+    if mode == "both":
+        Path("timer").unlink()
     if cold:
         old = active(kind)
         docker("update", "--restart", "no", old)
@@ -727,8 +741,32 @@ def fault_case(kind, cold, step, mode):
         result.stdout,
         result.stderr,
     )
-    if mode == "kill":
+    if mode in ("kill", "both"):
         assert result.returncode == -signal.SIGKILL
+    if mode == "both":
+        moment = float(
+            result.stdout.split(f"injected {kind} {step} {mode} ")[1].split()[0]
+        )
+        docker("start", controller.router)
+        controller.idle()
+        owner = api("/api/territories")["Probe"]["guild"]["uuid"]
+        while (
+            not controller.healthy(kind, active(kind))
+            or api("/api/territories")["Probe"]["guild"]["uuid"] == owner
+        ):
+            assert time.monotonic() - moment < 13
+            time.sleep(0.1)
+        elapsed = time.monotonic() - moment
+        assert elapsed <= 13 and not Path("timer").exists()
+        writers()
+        print("autonomous", kind, step, round(elapsed, 3), flush=True)
+        Path("timer").touch()
+    elif not cold and kind != "edge":
+        controller.idle()
+        deadline = time.monotonic() + 12
+        while not controller.command(kind, active(kind), "status"):
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
     deploy("sync")
     state = consistent()
     deploy("rollback")
@@ -743,10 +781,19 @@ def matrix():
         publish(kind)
         deploy("sync")
         for cold in (True, False):
-            for step in faults.steps(kind, cold):
-                modes = ["fail", "kill"]
-                if step in ("take", "start", "status"):
+            steps = list(faults.steps(kind, cold))
+            if kind != "edge":
+                steps.insert(0, "cancel")
+            for step in steps:
+                modes = ["router", "fail", "kill"] if step != "cancel" else []
+                if step in ("cancel", "take", "start", "status"):
                     modes.append("timeout")
+                if (
+                    not cold
+                    and step in ("freeze", "take", "start")
+                    or (kind != "edge" and step == "record")
+                ):
+                    modes.insert(0, "both")
                 for mode in modes:
                     label = f"{kind} {'cold' if cold else 'warm'} {step} {mode}"
                     observe(
@@ -830,7 +877,10 @@ def kill_at(action):
     prior = active("server")
     result = deploy(action, success=False)
     assert "killed " + action in result.stdout, (result.stdout, result.stderr)
-    assert active("server") == prior
+    if action in ("start", "started"):
+        assert active("server") != prior and controller.stopped(prior)
+    else:
+        assert active("server") == prior
 
 
 def interrupted():
@@ -908,6 +958,131 @@ def crash_loop():
     assert active("server") != old
 
 
+def undo_mid_swap():
+    state = consistent()
+    name = controller.candidate("server")
+    controller.write(Path("pending"), state["release"]["commit"])
+    controller.start(state["release"], "server", name)
+    path = Path("state/server", name + ".sock")
+    undo = None
+
+    def begin():
+        nonlocal undo
+        undo = subprocess.Popen(["bash", "cutover.sh", "undo"], stderr=subprocess.PIPE)
+        until = time.monotonic() + 3
+        while Path("timer").exists():
+            assert time.monotonic() < until and undo.poll() is None
+            time.sleep(0.02)
+        time.sleep(0.5)
+        assert undo.poll() is None and not Path("state/server/staging").exists()
+
+    faults.intercept(
+        path, "take", "undo", begin, lambda: controller.switch("server", name)
+    )
+    _, errors = undo.communicate(timeout=90)
+    assert undo.returncode == 0 and b"409" in errors, errors
+    assert controller.stopped(name)
+
+
+with dumping():
+    cutover(True)
+last_legacy = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
+with dumping():
+    cutover(False)
+time.sleep(1.5)
+first_live = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
+handover = sql(f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int FROM history_fact f
+JOIN history_territory t ON t.id=f.territory_id JOIN history_guild g ON g.id=f.guild_id
+WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from '^guild-([0-9]+)$')::int BETWEEN {last_legacy} AND {first_live}
+ORDER BY stream_seq""")
+assert list(map(int, handover.splitlines())) == list(
+    range(last_legacy, first_live + 1)
+), handover
+print("adoption", handover.splitlines(), "with a late poll and repeat", flush=True)
+
+
+for action in ("verify", "archive"):
+    docker("exec", active("server"), "/app/sequoia-server", "history", action)
+for step in faults.UNDO:
+    observe("undo " + step, lambda step=step: failed_undo(step))
+
+
+def undo_and_adopt():
+    with dumping():
+        unchanged = identities()
+        undo_mid_swap()
+        assert unchanged == identities()
+        assert not Path("dynamic/map-live.yaml").exists()
+        assert not Path("timer").exists()
+        assert sql("SELECT count(*) FROM _sqlx_migrations WHERE version=1000000") == "0"
+        for kind in ("server", "ingest"):
+            assert not controller.command(kind, active(kind), "status")
+            assert not controller.stopped(controller.config["legacy"][kind])
+        owner = api("/api/territories")["Probe"]["guild"]["uuid"]
+        end = time.monotonic() + 4
+        while api("/api/territories")["Probe"]["guild"]["uuid"] == owner:
+            assert time.monotonic() < end
+            time.sleep(0.1)
+    cutover(False)
+
+
+observe("undo during swap and pg_dump", undo_and_adopt)
+
+reporters = [reporter(), reporter()]
+report()
+for function, interval in ((stream, 0), (sample, 0.1), (report, 0.5)):
+    threading.Thread(target=worker, args=(function, interval), daemon=True).start()
+try:
+    for kind in ("server", "ingest", "edge", "client"):
+        publish(kind)
+        release(kind, "sync")
+        release(kind, "rollback")
+        if kind == "server":
+            lookups = httpx.get(
+                endpoint("map-proof-feed", 16789) + "/lookups", trust_env=False
+            ).json()
+            assert lookups == 1, lookups
+            print("session lookups through two swaps", lookups, flush=True)
+        unchanged = identities()
+        deploy("sync")
+        assert unchanged == identities()
+finally:
+    stop.set()
+time.sleep(0.4)
+assert not errors, errors
+assert seq and seen
+verify = f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int FROM history_fact f
+JOIN history_territory t ON t.id=f.territory_id JOIN history_guild g ON g.id=f.guild_id
+WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from '^guild-([0-9]+)$')::int BETWEEN {seen[0]} AND {seen[-1]}
+ORDER BY stream_seq"""
+facts = list(map(int, sql(verify).splitlines()))
+ticks = [
+    float(row.split()[1])
+    for row in docker("logs", "map-proof-feed").splitlines()
+    if seen[0] <= int(row.split()[0]) <= seen[-1]
+]
+intervals = [b - a for a, b in itertools.pairwise(ticks)]
+assert min(intervals) > 0.7 and max(intervals) < 1.4, intervals
+print(f"poll spacing {min(intervals):.3f}..{max(intervals):.3f}s")
+assert facts == list(range(seen[0], seen[-1] + 1)), facts
+assert owners == list(range(owners[0], owners[-1] + 1)), owners
+assert owners[0] <= seen[0] + 1 and owners[-1] >= seen[-1], (seen, owners)
+print("ordered stream owners", owners[0], "through", owners[-1], flush=True)
+print(
+    f"{len(facts)} ordered polls, SSE {seq[0]}..{seq[-1]}, {dict(counts)}, no disconnect",
+    flush=True,
+)
+query = f"SELECT idempotency_key FROM canonical_report WHERE idempotency_key LIKE '{run}-%' ORDER BY id"
+deadline = time.monotonic() + len(jobs) + 10
+while True:
+    delivered = sql(query).splitlines()
+    if delivered == jobs:
+        break
+    assert time.monotonic() < deadline, (len(delivered), len(jobs))
+    time.sleep(2)
+print(f"{len(jobs)} quorum reports delivered in order, zero errors")
+
+
 blocked_commit()
 before_faults = identities()
 observe("crash loop", crash_loop)
@@ -925,15 +1100,9 @@ with stalled("POST", "/iris/v1/attest/challenge"):
 miss()
 matrix()
 after_faults = identities()
-assert all(
-    before_faults[key] == after_faults[key] for key in ("db", "backup", "router")
-)
+assert all(before_faults[key] == after_faults[key] for key in ("db", "backup"))
 
-with dumping():
-    unchanged = identities()
-    subprocess.run(["bash", "cutover.sh", "undo"], check=True, timeout=100)
-    assert unchanged == identities()
-    assert not Path("dynamic/map-live.yaml").exists()
-    assert sql("SELECT count(*) FROM _sqlx_migrations WHERE version=1000000") == "0"
-    assert api("/api/territories")["Probe"]
-    print("undo during pg_dump", flush=True)
+observe("undo after later release", lambda: failed_undo("later"))
+print(
+    "total", len(gaps), "largest gap", max(gaps.items(), key=lambda p: p[1]), flush=True
+)

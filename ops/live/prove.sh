@@ -99,6 +99,17 @@ YAML
 sed -e 's/map-live-router/proof-live-router/g' -e 's/^      tls:$/      tls: {}/' -e '/certResolver:/d' "$dir/route.yaml" >route.yaml
 sed -e "s|/data/coolify/proxy/dynamic|$PWD/dynamic|" \
     -e "s|--resolve map.seqwawa.com:443:127.0.0.1|--cacert dynamic/test.crt --connect-to map.seqwawa.com:443:$ip:8443|" \
-    -e '/systemctl/d' -e '/install .*map-release.service/d' \
+    -e 's|systemctl |./systemctl |g' -e '/install .*map-release.service/d' \
     -e "s|python3 deploy.py|$1 -B $dir/probe.py|" "$dir/cutover.sh" >cutover.sh
+cat >systemctl <<'TIMER'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+    daemon-reload) ;;
+    enable) touch timer ;;
+    disable) rm -f timer; test ! -f fail-disable ;;
+    *) exit 1 ;;
+esac
+TIMER
+chmod 700 systemctl
 "$1" -B "$dir/probe.py"
