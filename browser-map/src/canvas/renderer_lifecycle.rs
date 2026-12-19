@@ -3,11 +3,10 @@
 //!
 //! A start the browser refuses is retried a few times on a growing delay. After that the
 //! map shows the failure with a Retry button, which works at most once per cooldown. A
-//! context the browser takes away is asked back with `preventDefault` and rebuilt once it
+//! [lost context](https://developer.mozilla.org/en-US/docs/Web/API/HTMLCanvasElement/webglcontextlost_event) is asked back with `preventDefault` and rebuilt once it
 //! returns. Every start carries an attempt number, and one that finishes after a loss, a
 //! newer start or unmount superseded it is dropped, so only the current start can install
-//! a renderer. A superseded start also stops: one that has not begun never touches the
-//! canvas, and one waiting on the browser finishes that step and goes no further.
+//! a renderer.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -382,28 +381,16 @@ impl RendererLifecycle {
         // Unmounting takes the canvas out of the document before its cleanup reaches the
         // lifecycle, so a start that is still current but whose canvas has gone is not wanted
         // either.
-        let wanted = {
-            let this = Rc::downgrade(self);
-            let canvas = canvas.clone();
-            move || {
-                canvas.is_connected()
-                    && this
-                        .upgrade()
-                        .is_some_and(|this| this.lifecycle.borrow().is_current(attempt))
-            }
-        };
         let this = self.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            if !wanted() {
+            if !canvas.is_connected() || !this.lifecycle.borrow().is_current(attempt) {
                 return;
             }
-            let result = GpuRenderer::init(canvas, wanted).await;
+            let result = GpuRenderer::init(canvas);
             this.finished(attempt, result);
         });
     }
 
-    /// Stops any pending restart or cooldown. A running start sees it is superseded at its
-    /// next step.
     fn cancel(&self) {
         self.timer.borrow_mut().take();
     }

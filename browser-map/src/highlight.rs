@@ -9,10 +9,8 @@ pub(crate) const NO_INSTANCE: i32 = -1;
 /// and selected territories reach the shader as two indices into it, so changing either needs
 /// no rebuild of the instances, only of this lookup when the instances themselves are rebuilt.
 #[derive(Debug, Default)]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) struct InstanceIndex(HashMap<String, i32>);
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 impl InstanceIndex {
     /// Records `names` in instance order.
     pub(crate) fn rebuild<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {

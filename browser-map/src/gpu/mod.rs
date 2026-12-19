@@ -1,4 +1,4 @@
-//! The wgpu/WebGL2 map renderer.
+//! The [WebGL2](https://registry.khronos.org/webgl/specs/latest/2.0/) map renderer.
 //!
 //! It owns every GPU resource: pipelines, tile textures, the glyph and icon atlases, the
 //! cached instance buffers and the minimap terrain image. What to rebuild each frame is
@@ -10,14 +10,13 @@ use std::fmt::Write as _;
 
 use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
-use wgpu::util::DeviceExt;
 
 use sequoia_map_engine::claim_labels::{
     self, CLAIM_LABEL_LETTER_SPACING_EM, ClaimCluster, build_claim_clusters,
     claim_label_zoom_active, select_claim_label_candidates,
 };
 use sequoia_map_engine::colors::brighten;
-use sequoia_map_engine::connections::{self, ConnectionMesh, ConnectionProjection};
+use sequoia_map_engine::connections::{ConnectionMesh, ConnectionProjection, ConnectionVertex};
 use sequoia_map_engine::cooldown::{COOLDOWN_SECS, CooldownEndsCache};
 use sequoia_map_engine::defense::DefenseTier;
 use sequoia_map_engine::hq_layout::{Caption, HqCrown, HqLayout, TerritoryBox};
@@ -29,12 +28,12 @@ use sequoia_map_engine::label_layout::{
 };
 use sequoia_map_engine::minimap::MinimapLayout;
 use sequoia_map_engine::overlay_sizing::{
-    STATIC_NAME_BASELINE_GAP_MULTIPLIER, STATIC_NAME_MIN_RENDERED_PX, compute_dynamic_label_sizing,
-    compute_far_zoom_tag_sizing, compute_overflowing_resource_icon_center_y_world,
-    compute_resource_icon_center_y_world, compute_resource_icon_label_lift_world,
-    compute_resource_icon_size_world, compute_static_label_sizing,
-    compute_territory_ornament_sizing, compute_territory_ornament_tint, dynamic_label_sizing,
-    static_name_bottom_bound,
+    DynamicLabelSizing, STATIC_NAME_BASELINE_GAP_MULTIPLIER, STATIC_NAME_MIN_RENDERED_PX,
+    compute_dynamic_label_sizing, compute_far_zoom_tag_sizing,
+    compute_overflowing_resource_icon_center_y_world, compute_resource_icon_center_y_world,
+    compute_resource_icon_label_lift_world, compute_resource_icon_size_world,
+    compute_static_label_sizing, compute_territory_ornament_sizing,
+    compute_territory_ornament_tint, dynamic_label_sizing, static_name_bottom_bound,
 };
 use sequoia_map_engine::scene::{
     LABEL_VISIBILITY_MIN_SCALE, NextRefresh, Rebuild, TIMER_VISIBILITY_MIN_SCALE,
@@ -51,48 +50,19 @@ use sequoia_shared::territory::Resources;
 use sequoia_shared::war_board::StageKind;
 
 use crate::frame::{Frame, FrameMetrics, FrameOutcome, InitError, InitStage};
-use crate::highlight::{InstanceIndex, NO_INSTANCE};
+use crate::highlight::InstanceIndex;
 use crate::icons::ResourceAtlas;
-use crate::tiles::LoadedTile;
 
+mod gl;
 mod glyphs;
 mod markers;
-mod mipmaps;
 mod overlay;
 mod terrain;
+use gl::{Attribute::Float, Buffer, Device, Gl, Mesh, Program, Texture};
 use glyphs::{GlyphMeta, GlyphRef, GlyphSet, TextFit, hq_caption, line_units_with_tracking};
 use markers::GpuMarkerRenderer;
 use overlay::GpuOverlayRenderer;
 
-// --- GPU data types ---
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct Vertex {
-    position: [f32; 2],
-}
-
-const QUAD_VERTICES: &[Vertex] = &[
-    Vertex {
-        position: [0.0, 0.0],
-    },
-    Vertex {
-        position: [1.0, 0.0],
-    },
-    Vertex {
-        position: [0.0, 1.0],
-    },
-    Vertex {
-        position: [1.0, 1.0],
-    },
-];
-
-const QUAD_INDICES: &[u16] = &[0, 1, 2, 2, 1, 3];
-const QUAD_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 1] = [wgpu::VertexAttribute {
-    offset: 0,
-    shader_location: 0,
-    format: wgpu::VertexFormat::Float32x2,
-}];
 const STATIC_NAME_FILL_ALPHA_MULTIPLIER: f32 = 0.84;
 const STATIC_NAME_HALO_ALPHA_MULTIPLIER: f32 = 0.88;
 
@@ -119,38 +89,8 @@ struct ViewportUniform {
     y_flip: f32,
 }
 
-/// wgpu's GLSL turns clip space upside down so that textures read top row first; the canvas
-/// shows its framebuffer the other way up, so drawing straight into it turns it back.
 const CANVAS_Y_FLIP: f32 = -1.0;
 const TEXTURE_Y_FLIP: f32 = 1.0;
-/// The canvas's own framebuffer, which frames are drawn into.
-const CANVAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-
-/// The pipeline a terrain draw needs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TilePipeline {
-    Rgba,
-    Palette,
-    Atlas,
-}
-
-impl TilePipeline {
-    fn of(texture: &terrain::TileTexture) -> Self {
-        if texture.palette {
-            Self::Palette
-        } else {
-            Self::Rgba
-        }
-    }
-}
-
-/// The canvas's framebuffer as a wgpu render target, for one canvas size.
-struct CanvasTarget {
-    size: (u32, u32),
-    view: wgpu::TextureView,
-}
-
-const NO_INTERACTION: [i32; 4] = [NO_INSTANCE, NO_INSTANCE, 0, 0];
 /// The territory overlay as it has always been drawn: the minimap's overview, and the default.
 const FULL_TERRITORY: [f32; 2] = [1.0, 0.0];
 
@@ -162,14 +102,14 @@ const COOLDOWN_PULSE: u32 = 2;
 /// Per-territory instance data: 28 floats = 112 bytes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct TerritoryInstance {
-    pub rect: [f32; 4],          // x, y, width, height (world coords)
-    pub color: [f32; 4],         // r, g, b, 1.0 — target/static guild color
-    pub state: [f32; 4],         // fill_alpha, border_alpha, flags, 0.0
-    pub cooldown: [f32; 4],      // acquired_time_rel_secs, war start, queue start, queue end
-    pub anim_color: [f32; 4],    // from_r, from_g, from_b, 0.0
-    pub anim_time: [f32; 4], // start_time_relative_secs, duration_secs, war outline width, opacity
-    pub resource_data: [f32; 4], // mode, idx_a, idx_b, flags
+struct TerritoryInstance {
+    rect: [f32; 4],          // x, y, width, height (world coords)
+    color: [f32; 4],         // r, g, b, 1.0 — target/static guild color
+    state: [f32; 4],         // fill_alpha, border_alpha, flags, 0.0
+    cooldown: [f32; 4],      // acquired_time_rel_secs, war start, queue start, queue end
+    anim_color: [f32; 4],    // from_r, from_g, from_b, 0.0
+    anim_time: [f32; 4],     // start_time_relative_secs, duration_secs, war outline width, opacity
+    resource_data: [f32; 4], // mode, idx_a, idx_b, flags
 }
 
 #[repr(C)]
@@ -183,12 +123,6 @@ struct GlowUniform {
     fill_tint_alpha: f32,
     fill_tint_rgb: [f32; 3],
     _pad: f32,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct TileRectUniform {
-    rect: [f32; 4],
 }
 
 /// One glyph of a label, drawn twice: in its halo colour from the halo atlas, then, after
@@ -210,24 +144,6 @@ struct IconInstance {
     tint: [f32; 4],    // rgba
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-struct ConnectionVertex {
-    world_pos: [f32; 2],
-    color: [f32; 4],
-    /// CSS pixels added after projection (solid strips' half-width).
-    offset_px: [f32; 2],
-    /// Main-map CSS pixels, in world units at the main camera's scale (classic hairlines).
-    spread_px: [f32; 2],
-}
-
-const CONNECTION_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
-    0 => Float32x2,
-    1 => Float32x4,
-    2 => Float32x2,
-    3 => Float32x2,
-];
-
 /// `connection.wgsl`'s per-frame projection of the camera-independent connection mesh.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -247,141 +163,17 @@ impl ConnectionProjectionUniform {
     };
 }
 
-/// A connection vertex buffer that grows to fit what is written to it.
-struct ConnectionBuffer {
-    label: &'static str,
-    buffer: wgpu::Buffer,
-    capacity: u32,
-    count: u32,
-    staging: Vec<ConnectionVertex>,
-}
-
-impl ConnectionBuffer {
-    const INITIAL_CAPACITY: u32 = 4096;
-
-    fn new(device: &wgpu::Device, label: &'static str) -> Self {
-        Self {
-            label,
-            buffer: Self::allocate(device, label, Self::INITIAL_CAPACITY),
-            capacity: Self::INITIAL_CAPACITY,
-            count: 0,
-            staging: Vec::new(),
-        }
-    }
-
-    fn allocate(device: &wgpu::Device, label: &'static str, capacity: u32) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: u64::from(capacity) * std::mem::size_of::<ConnectionVertex>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    /// Replaces the contents; returns the bytes uploaded.
-    fn upload(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        vertices: &[connections::ConnectionVertex],
-    ) -> u64 {
-        self.staging.clear();
-        self.staging
-            .extend(vertices.iter().map(|vertex| ConnectionVertex {
-                world_pos: vertex.world,
-                color: vertex.color,
-                offset_px: vertex.offset,
-                spread_px: vertex.spread,
-            }));
-        self.count = self.staging.len() as u32;
-        if self.count > self.capacity {
-            self.capacity = self.count.next_power_of_two();
-            self.buffer = Self::allocate(device, self.label, self.capacity);
-        }
-        if self.staging.is_empty() {
-            return 0;
-        }
-        let bytes: &[u8] = bytemuck::cast_slice(&self.staging);
-        queue.write_buffer(&self.buffer, 0, bytes);
-        bytes.len() as u64
-    }
-}
-
 struct GlyphAtlas {
-    bind_group_layout: wgpu::BindGroupLayout,
-    fill_bind_group: wgpu::BindGroup,
-    halo_bind_group: wgpu::BindGroup,
+    masks: [(Program, Texture); 2],
     glyphs: GlyphSet,
     line_height: f32,
-}
-
-struct GpuTextRenderer {
-    halo_pipeline: wgpu::RenderPipeline,
-    fill_pipeline: wgpu::RenderPipeline,
-    fill_bind_group: wgpu::BindGroup,
-    halo_bind_group: wgpu::BindGroup,
-    /// Guild tags, territory names and claim labels.
-    static_layer: TextLayer,
-    /// Held-time and cooldown timers.
-    dynamic_layer: TextLayer,
-    glyphs: GlyphSet,
-    line_height: f32,
-}
-
-/// A layer of label glyphs and the GPU buffer they were last uploaded to.
-struct TextLayer {
-    label: &'static str,
-    instances: Vec<TextInstance>,
-    buffer: wgpu::Buffer,
-    capacity: u32,
-    /// Glyphs in the buffer.
-    count: u32,
-}
-
-impl TextLayer {
-    const INITIAL_CAPACITY: u32 = 4096;
-
-    fn new(device: &wgpu::Device, label: &'static str) -> Self {
-        Self {
-            label,
-            instances: Vec::new(),
-            buffer: Self::allocate(device, label, Self::INITIAL_CAPACITY),
-            capacity: Self::INITIAL_CAPACITY,
-            count: 0,
-        }
-    }
-
-    fn allocate(device: &wgpu::Device, label: &'static str, capacity: u32) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: u64::from(capacity) * std::mem::size_of::<TextInstance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    /// Uploads `instances`; returns the bytes uploaded.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> u64 {
-        self.count = self.instances.len() as u32;
-        if self.count > self.capacity {
-            self.capacity = self.count.next_power_of_two();
-            self.buffer = Self::allocate(device, self.label, self.capacity);
-        }
-        if self.instances.is_empty() {
-            return 0;
-        }
-        let bytes: &[u8] = bytemuck::cast_slice(&self.instances);
-        queue.write_buffer(&self.buffer, 0, bytes);
-        bytes.len() as u64
-    }
+    readable: bool,
+    pending: Option<String>,
 }
 
 struct GpuIconRenderer {
-    pipeline: wgpu::RenderPipeline,
-    bind_group: wgpu::BindGroup,
-    instance_buffer: wgpu::Buffer,
-    instance_count: u32,
-    instance_capacity: u32,
+    texture: Texture,
+    mesh: Mesh,
     instances_buf: Vec<IconInstance>,
     uv_by_kind: HashMap<IconKind, [f32; 4]>,
     default_ornament_uv: [f32; 4],
@@ -404,7 +196,6 @@ const STATIC_TAG_MIN_WIDTH_WORLD: f32 = 88.0;
 const STATIC_NAME_MIN_WIDTH_WORLD: f32 = 176.0;
 const STATIC_TAG_MIN_RENDERED_PX: f32 = 13.5;
 const DYNAMIC_TIME_LETTER_SPACING_EM: f32 = 0.035;
-const DYNAMIC_COOLDOWN_LETTER_SPACING_EM_MIN: f32 = 0.0035;
 const DYNAMIC_TIME_MIN_RENDERED_PX: f32 = 11.5;
 const DYNAMIC_COOLDOWN_MIN_RENDERED_PX: f32 = 12.0;
 /// Territory instance flags for the war stages; `territory.wgsl` reads the same bits.
@@ -455,6 +246,90 @@ fn in_area(area: &WorldRect, ct: &ClientTerritory) -> bool {
         right: f64::from(loc.right()),
         bottom: f64::from(loc.bottom()),
     })
+}
+
+struct TimerLayout {
+    time_y: Option<f32>,
+    cooldown_y: Option<f32>,
+    bottom: f32,
+}
+
+fn timer_layout(
+    ct: &ClientTerritory,
+    settings: &RenderSettings,
+    scale: f64,
+    sizing: DynamicLabelSizing,
+    fresh: bool,
+    detail_layout_alpha: f32,
+    resource_icons_visible: bool,
+) -> TimerLayout {
+    let loc = &ct.territory.location;
+    let ww = loc.width() as f32;
+    let hh = loc.height() as f32;
+    let cy = loc.midpoint_y() as f32;
+    let px_per_world = scale as f32;
+    let DynamicLabelSizing {
+        tag_size,
+        detail_size,
+        time_size,
+        cooldown_size,
+        line_gap,
+        ..
+    } = sizing;
+    let visible = scale >= TIMER_VISIBILITY_MIN_SCALE;
+    let countdown = visible
+        && settings.show_countdown
+        && fresh
+        && cooldown_size * px_per_world >= DYNAMIC_COOLDOWN_MIN_RENDERED_PX;
+    let elapsed = visible
+        && !countdown
+        && (settings.show_countdown || settings.granular_map_time || settings.compound_map_time)
+        && time_size * px_per_world >= DYNAMIC_TIME_MIN_RENDERED_PX;
+    let lift =
+        compute_resource_icon_label_lift_world(hh, detail_layout_alpha, resource_icons_visible);
+    let mut name_bottom = static_name_bottom_bound(
+        true,
+        settings.show_names,
+        ww,
+        hh,
+        cy,
+        px_per_world,
+        settings.label_scales.static_tag(),
+        settings.label_scales.static_name(),
+        resource_icons_visible,
+    );
+    if headquarters(ct)
+        && let Some(bottom) =
+            hq_static_label_bottom(ct, settings, HqCrown::from_settings(settings), px_per_world)
+    {
+        name_bottom = Some(name_bottom.map_or(bottom, |y| y.max(bottom)));
+    }
+    let compact = cy + tag_size * 0.5 - lift;
+    let mut time_y = compact + detail_size * 0.5 + line_gap;
+    if let Some(y) = name_bottom {
+        time_y = time_y.max(y + time_size * 0.5 + line_gap * 0.8);
+    }
+    let mut bottom = if elapsed || countdown {
+        lerp_f32(compact, time_y + time_size * 0.5, detail_layout_alpha)
+    } else {
+        compact
+    };
+    if let Some(y) = name_bottom {
+        bottom = bottom.max(y + line_gap * 0.6);
+    }
+    TimerLayout {
+        time_y: elapsed.then_some(time_y),
+        cooldown_y: countdown.then_some(bottom + cooldown_size * 0.5 + 3.5 + line_gap * 0.35),
+        bottom,
+    }
+}
+
+fn headquarters(ct: &ClientTerritory) -> bool {
+    ct.territory
+        .runtime
+        .as_ref()
+        .and_then(|r| r.headquarters)
+        .unwrap_or_default()
 }
 
 fn hq_label_max_width_world(territory_width: f32, padding_world: f32) -> f32 {
@@ -676,52 +551,6 @@ fn derive_sequoia_ornament_gold(
     ]
 }
 
-#[inline]
-fn full_mip_level_count(width: u32, height: u32) -> u32 {
-    if width == 0 || height == 0 {
-        return 0;
-    }
-    u32::BITS - width.max(height).leading_zeros()
-}
-
-/// Uploads `image` to `texture`, `size` from the origin, straight from the browser's buffer
-/// through the canvas's WebGL2 context `gl`. With `premultiplied_alpha`, the texture holds
-/// colour multiplied by alpha, as filtering needs: averaging straight colour with transparent
-/// texels darkens it.
-pub(super) fn upload_external_image(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    image: wgpu::ExternalImageSource,
-    size: wgpu::Extent3d,
-    gl: &web_sys::WebGl2RenderingContext,
-    premultiplied_alpha: bool,
-) {
-    // WebGL2 has image uploads ignore the row length and image height that buffer uploads
-    // set, and wgpu leaves both at the last buffer upload's. Ladybird applies them anyway and
-    // refuses the upload, which left its terrain blank. wgpu runs queued uploads first at the
-    // next submit, so the ones queued so far run now, and this one runs with both back at
-    // their defaults.
-    queue.submit(None);
-    gl.pixel_storei(web_sys::WebGl2RenderingContext::UNPACK_ROW_LENGTH, 0);
-    gl.pixel_storei(web_sys::WebGl2RenderingContext::UNPACK_IMAGE_HEIGHT, 0);
-    queue.copy_external_image_to_texture(
-        &wgpu::CopyExternalImageSourceInfo {
-            source: image,
-            origin: wgpu::Origin2d::ZERO,
-            flip_y: false,
-        },
-        wgpu::CopyExternalImageDestInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-            color_space: wgpu::PredefinedColorSpace::Srgb,
-            premultiplied_alpha,
-        },
-        size,
-    );
-}
-
 fn name_color_rgba(name_color: NameColor, guild_rgb: (u8, u8, u8)) -> [f32; 4] {
     match name_color {
         NameColor::White => [220.0 / 255.0, 218.0 / 255.0, 210.0 / 255.0, 0.95],
@@ -752,71 +581,21 @@ fn font_loaded(font: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// Logs an uncaptured wgpu error. A broken pipeline would repeat every frame, so only the
-/// first few are logged in full.
-fn report_uncaptured_error(error: wgpu::Error) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    const LOGGED: u32 = 8;
-    static SEEN: AtomicU32 = AtomicU32::new(0);
-    let seen = SEEN.fetch_add(1, Ordering::Relaxed);
-    if seen < LOGGED {
-        web_sys::console::error_1(&format!("wgpu error: {error}").into());
-    } else if seen == LOGGED {
-        web_sys::console::error_1(&"wgpu error: further errors are not logged".into());
-    }
-}
-
-/// The errors a start reports as its own failure rather than only logging them.
-const SETUP_ERRORS: [wgpu::ErrorFilter; 3] = [
-    wgpu::ErrorFilter::Validation,
-    wgpu::ErrorFilter::OutOfMemory,
-    wgpu::ErrorFilter::Internal,
-];
-
-fn watch_setup_errors(device: &wgpu::Device) {
-    for filter in SETUP_ERRORS {
-        device.push_error_scope(filter);
-    }
-}
-
-/// The first error since [`watch_setup_errors`], closing its scopes.
-async fn setup_error(device: &wgpu::Device) -> Option<wgpu::Error> {
-    let mut first = None;
-    for _ in SETUP_ERRORS {
-        let error = device.pop_error_scope().await;
-        first = first.or(error);
-    }
-    first
-}
-
-/// What a start that is no longer wanted returns; the lifecycle drops it as stale.
-fn superseded() -> InitError {
-    InitError::new(InitStage::Device, "superseded before it finished")
-}
-
-fn get_2d_context(
-    canvas: &HtmlCanvasElement,
-    will_read_frequently: bool,
-) -> Option<CanvasRenderingContext2d> {
-    if will_read_frequently {
-        let options = js_sys::Object::new();
-        let _ = js_sys::Reflect::set(
-            options.as_ref(),
-            &wasm_bindgen::JsValue::from_str("willReadFrequently"),
-            &wasm_bindgen::JsValue::from_bool(true),
-        );
-        if let Ok(Some(ctx)) = canvas.get_context_with_context_options("2d", options.as_ref())
-            && let Ok(ctx2d) = ctx.dyn_into::<CanvasRenderingContext2d>()
-        {
-            return Some(ctx2d);
-        }
-    }
-    canvas
-        .get_context("2d")
-        .ok()
-        .flatten()?
-        .dyn_into::<CanvasRenderingContext2d>()
-        .ok()
+fn atlas_canvas() -> Option<(HtmlCanvasElement, CanvasRenderingContext2d)> {
+    let canvas = web_sys::window()?
+        .document()?
+        .create_element("canvas")
+        .ok()?
+        .dyn_into::<HtmlCanvasElement>()
+        .ok()?;
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"willReadFrequently".into(), &true.into());
+    let ctx = canvas
+        .get_context_with_context_options("2d", &options)
+        .ok()??
+        .dyn_into()
+        .ok()?;
+    Some((canvas, ctx))
 }
 
 /// `text`, or as much of it as fits before an ellipsis; borrowed when it fits whole.
@@ -929,1209 +708,121 @@ fn push_text_line(
 struct MinimapTerrain {
     layout: MinimapLayout,
     tiles_revision: u64,
-    bind_group: wgpu::BindGroup,
+    texture: Texture,
 }
 
-// --- GpuRenderer ---
-
 pub struct GpuRenderer {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    /// Kept with the context wgpu adapted to; never configured.
-    _surface: wgpu::Surface<'static>,
-    /// Render target format of every pipeline that draws into the canvas.
-    format: wgpu::TextureFormat,
-    canvas_target: Option<CanvasTarget>,
-
-    // Shared geometry
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-
-    // Viewport uniform (shared by all pipelines)
-    viewport_buffer: wgpu::Buffer,
-    viewport_bind_group_layout: wgpu::BindGroupLayout,
-    viewport_bind_group: wgpu::BindGroup,
-    minimap_viewport_buffer: wgpu::Buffer,
-    minimap_viewport_bind_group: wgpu::BindGroup,
-
-    // Territory fill+border pipeline (instanced)
-    territory_pipeline: wgpu::RenderPipeline,
-    instance_buffer: wgpu::Buffer,
-    instance_count: u32,
-    instance_capacity: u32,
-
-    // Glow pipeline (1-2 quads for selection/hover)
-    glow_pipeline: wgpu::RenderPipeline,
-    glow_buffer_sel: wgpu::Buffer,
-    glow_bind_group_sel: wgpu::BindGroup,
-    glow_buffer_hov: wgpu::Buffer,
-    glow_bind_group_hov: wgpu::BindGroup,
-
-    // Tile pipelines: whole RGBA mip chains, and palette indices (see `terrain`).
-    tile_pipeline: wgpu::RenderPipeline,
-    tile_palette_pipeline: wgpu::RenderPipeline,
-    terrain_atlas_pipeline: wgpu::RenderPipeline,
+    device: Device,
+    viewport: Buffer,
     terrain: terrain::Terrain,
-    /// The WebGL2 context image uploads go through (see `upload_external_image`).
-    webgl_context: web_sys::WebGl2RenderingContext,
-
-    // Connection line pipeline (full GPU mode only)
-    connection_pipeline: wgpu::RenderPipeline,
-    connection_fill_pipeline: wgpu::RenderPipeline,
-    /// Spread and fade of the connection mesh at the main camera's scale, and the value
-    /// last written to it.
-    connection_projection_buffer: wgpu::Buffer,
-    connection_projection_bind_group: wgpu::BindGroup,
-    connection_projection: Option<ConnectionProjectionUniform>,
-    /// For non-connection vertices drawn with the connection pipelines.
-    neutral_projection_bind_group: wgpu::BindGroup,
-    /// Classic hairlines (line list) and solid strips (triangle list).
+    territory: Program,
+    territories: Mesh,
+    instances_buf: Vec<TerritoryInstance>,
+    instance_index: InstanceIndex,
+    connection: Program,
+    projection: Buffer,
+    neutral: Buffer,
     connection_mesh: ConnectionMesh,
-    connection_lines: ConnectionBuffer,
-    connection_triangles: ConnectionBuffer,
-    minimap_indicator_buffer: wgpu::Buffer,
-    minimap_indicator_capacity: u32,
-
-    // Minimap terrain cache: background and tiles rendered offscreen, composited per frame.
-    minimap_terrain_viewport_buffer: wgpu::Buffer,
-    minimap_terrain_viewport_bind_group: wgpu::BindGroup,
-    minimap_bg_buffer: wgpu::Buffer,
-    minimap_blit_pipeline: wgpu::RenderPipeline,
-    minimap_blit_bind_group_layout: wgpu::BindGroupLayout,
-    minimap_blit_buffer: wgpu::Buffer,
-    minimap_terrain: Option<MinimapTerrain>,
-
-    // Text pipelines (static + dynamic)
-    text_renderer: Option<GpuTextRenderer>,
-    /// Draws the glyph atlases' mip levels.
-    atlas_mips: mipmaps::MipChain,
-    /// Font the glyph atlas was built with.
-    text_readable_font: bool,
-    /// The atlas font, when it had not loaded yet as the atlas was drawn (fallback glyphs).
-    text_font_pending: Option<String>,
-    territory_name_cache: HashMap<String, (String, String)>,
-    /// Zoomed-out guild-name clusters for one territory revision; they depend on nothing else.
+    lines: Mesh,
+    triangles: Mesh,
+    glow: Program,
+    glow_params: Buffer,
+    minimap: Option<MinimapTerrain>,
+    blit: Program,
+    minimap_rect: Mesh,
+    text: GlyphAtlas,
+    font_dirty: bool,
+    static_labels: Mesh,
+    dynamic_labels: Mesh,
+    glyph_instances: Vec<TextInstance>,
+    abbreviations: HashMap<String, String>,
     claim_clusters: Option<(u64, Vec<ClaimCluster>)>,
-
-    // Resource icon pipeline
+    icon: Program,
     icon_renderer: Option<GpuIconRenderer>,
-    supports_gpu_icons: bool,
-
-    /// Map Intel markers, created when the host first shows some.
-    marker_renderer: Option<GpuMarkerRenderer>,
-    /// Map Intel site names and teammates, created with the first of them.
-    overlay_renderer: Option<GpuOverlayRenderer>,
-
-    // Track current dimensions
+    markers: GpuMarkerRenderer,
+    overlay: GpuOverlayRenderer,
     width: u32,
     height: u32,
     dpr: f32,
-
-    // Cached max animation end time (epoch ms) — avoids scanning all
-    // territories every frame just to check if animations are active.
     max_anim_end_ms: f64,
-    /// When the territories' cooldowns end, for the final-seconds pulse.
     cooldown_ends: CooldownEndsCache,
-
-    // Relative timing: epoch ms at init, for f32-safe shader time
     start_time_ms: f64,
-
-    // Persistent instance buffer to avoid per-rebuild allocation
-    instances_buf: Vec<TerritoryInstance>,
-    /// Where each territory sits in `instances_buf`, for the hover and selection uniform.
-    instance_index: InstanceIndex,
-
     last_render_time_ms: f64,
     frame_metrics: FrameMetrics,
 }
 
 impl GpuRenderer {
-    #[inline]
-    fn quad_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &QUAD_VERTEX_ATTRIBUTES,
-        }
-    }
-
-    /// Starts a renderer on `canvas`'s WebGL2 context.
-    ///
-    /// The browser's own steps cannot be cancelled, so a start runs until each one settles,
-    /// asking `wanted` after every step: once it is no longer wanted, it stops.
-    pub async fn init(
-        canvas: HtmlCanvasElement,
-        wanted: impl Fn() -> bool,
-    ) -> Result<Self, InitError> {
-        let width = canvas.width().max(1);
-        let height = canvas.height().max(1);
-        let rect = canvas.get_bounding_client_rect();
-        let css_width = rect.width() as f32;
-        let dpr = if css_width > 0.0 {
-            (width as f32 / css_width).max(0.5)
-        } else {
-            web_sys::window()
-                .map(|w| w.device_pixel_ratio() as f32)
-                .unwrap_or(1.0)
-        };
-
-        // The canvas's context is made here, before wgpu asks for one, so that it gets these
-        // attributes; wgpu is handed the same context. Nothing draws with depth or stencil,
-        // so the canvas has neither (a depth buffer is 20 MB at 3440x1440). The canvas keeps
-        // its alpha channel: Firefox presents an alpha-less WebGL canvas measurably slower.
-        let attributes = js_sys::Object::new();
-        for (name, value) in [
-            ("antialias", false),
-            ("depth", false),
-            ("stencil", false),
-            ("preserveDrawingBuffer", false),
-        ] {
-            let _ = js_sys::Reflect::set(&attributes, &name.into(), &value.into());
-        }
-        let _ = canvas.get_context_with_context_options("webgl2", &attributes);
-
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::GL,
-            ..Default::default()
-        });
-        // The WebGL2 adapter comes from the canvas's context.
-        let surface = instance
-            .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
-            .map_err(|e| InitError::new(InitStage::Surface, format!("wgpu: {e}")))?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .ok_or_else(|| InitError::new(InitStage::Adapter, "wgpu: no suitable GPU adapter"))?;
-        if !wanted() {
-            return Err(superseded());
-        }
-
-        // WebGL2 adapters expose zero compute limits, so requesting the plain default limits
-        // (which include compute) fails validation. Some (automation, headless) also expose
-        // fewer colour attachments than the downlevel profile.
-        let mut required_limits =
-            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
-        required_limits.max_color_attachments = required_limits
-            .max_color_attachments
-            .min(adapter.limits().max_color_attachments);
-
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("sequoia-device"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits,
-                    ..Default::default()
-                },
-                None,
-            )
-            .await
-            .map_err(|e| InitError::new(InitStage::Device, format!("wgpu: {e}")))?;
-        if !wanted() {
-            return Err(superseded());
-        }
-        // wgpu's default handler panics, and a panic mid-frame leaves the whole map wedged.
-        // Validation and lost-context errors are reported instead; the frame they spoil is
-        // redrawn, and a lost context is rebuilt by the canvas.
-        device.on_uncaptured_error(Box::new(report_uncaptured_error));
-        // The context wgpu made the surface on; asking again returns it.
-        let webgl_context = canvas
-            .get_context("webgl2")
-            .ok()
-            .flatten()
-            .and_then(|context| context.dyn_into::<web_sys::WebGl2RenderingContext>().ok())
-            .ok_or_else(|| InitError::new(InitStage::Surface, "wgpu made no WebGL2 context"))?;
-
-        // Frames are drawn straight into the canvas's framebuffer (see `canvas_view`), so the
-        // surface is never configured: wgpu would draw into a texture of its own the size of
-        // the canvas and copy it onto the canvas every frame.
-        let format = CANVAS_FORMAT;
-        if !wanted() {
-            return Err(superseded());
-        }
-        // Without this, a pipeline that failed to build would only be logged, and the map
-        // would count as running while drawing nothing.
-        watch_setup_errors(&device);
-
-        // --- Shared geometry ---
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("quad-verts"),
-            contents: bytemuck::cast_slice(QUAD_VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("quad-indices"),
-            contents: bytemuck::cast_slice(QUAD_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        // --- Viewport uniform ---
-        let viewport_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("viewport-bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-
-        let viewport_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("viewport-ubo"),
-            contents: bytemuck::cast_slice(&[ViewportUniform {
-                offset: [0.0, 0.0],
-                scale: 1.0,
-                time: 0.0,
-                resolution: [width as f32 / dpr, height as f32 / dpr],
-                cooldown: [0.0, 0.0],
-                interaction: NO_INTERACTION,
-                territory: FULL_TERRITORY,
-                dpr,
-                y_flip: CANVAS_Y_FLIP,
-            }]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let viewport_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("viewport-bg"),
-            layout: &viewport_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: viewport_buffer.as_entire_binding(),
-            }],
-        });
-        let minimap_viewport_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("minimap-viewport-ubo"),
-                contents: bytemuck::cast_slice(&[ViewportUniform {
-                    offset: [0.0, 0.0],
-                    scale: 1.0,
-                    time: 0.0,
-                    resolution: [width as f32 / dpr, height as f32 / dpr],
-                    cooldown: [0.0, 0.0],
-                    interaction: NO_INTERACTION,
-                    territory: FULL_TERRITORY,
-                    dpr,
-                    y_flip: CANVAS_Y_FLIP,
-                }]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-        let minimap_viewport_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("minimap-viewport-bg"),
-            layout: &viewport_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: minimap_viewport_buffer.as_entire_binding(),
-            }],
-        });
-
-        // --- Territory pipeline ---
-        let territory_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("territory-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("territory.wgsl").into()),
-        });
-
-        let vertex_layout = Self::quad_vertex_layout();
-
-        let instance_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<TerritoryInstance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x4, // rect
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4, // color
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4, // state
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4, // cooldown
-                },
-                wgpu::VertexAttribute {
-                    offset: 64,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x4, // anim_color
-                },
-                wgpu::VertexAttribute {
-                    offset: 80,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x4, // anim_time
-                },
-                wgpu::VertexAttribute {
-                    offset: 96,
-                    shader_location: 7,
-                    format: wgpu::VertexFormat::Float32x4, // resource_data
-                },
-            ],
-        };
-
-        let territory_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("territory-pl"),
-                bind_group_layouts: &[&viewport_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-
-        let territory_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("territory-pipeline"),
-            layout: Some(&territory_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &territory_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[vertex_layout.clone(), instance_layout],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &territory_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        let initial_capacity = 256u32;
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instance-buf"),
-            size: (initial_capacity as u64) * std::mem::size_of::<TerritoryInstance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        // --- Glow pipeline ---
-        let glow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("glow-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("glow.wgsl").into()),
-        });
-
-        let glow_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("glow-bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-
-        let glow_buffer_sel = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("glow-ubo-sel"),
-            size: std::mem::size_of::<GlowUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let glow_bind_group_sel = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("glow-bg-sel"),
-            layout: &glow_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: glow_buffer_sel.as_entire_binding(),
-            }],
-        });
-
-        let glow_buffer_hov = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("glow-ubo-hov"),
-            size: std::mem::size_of::<GlowUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let glow_bind_group_hov = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("glow-bg-hov"),
-            layout: &glow_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: glow_buffer_hov.as_entire_binding(),
-            }],
-        });
-
-        let glow_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("glow-pl"),
-            bind_group_layouts: &[&viewport_bind_group_layout, &glow_bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        let glow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("glow-pipeline"),
-            layout: Some(&glow_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &glow_shader,
-                entry_point: Some("vs_main"),
-                buffers: std::slice::from_ref(&vertex_layout),
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &glow_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        // --- Tile pipeline ---
-        let tile_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("tile-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("tile.wgsl").into()),
-        });
-
-        let tile_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("tile-bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-
-        // Every pixel shows one texel, unblended. Minified tiles take it from the mip level
-        // nearest their size, so a pan does not change which few of many texels a pixel shows.
-        let tile_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("tile-sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-
-        let atlas_mips = mipmaps::MipChain::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let terrain = terrain::Terrain::new(
-            &device,
-            tile_bind_group_layout,
-            tile_sampler,
-            atlas_mips.clone(),
-        );
-
-        let tile_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("tile-pl"),
-            bind_group_layouts: &[&viewport_bind_group_layout, terrain.bind_group_layout()],
-            push_constant_ranges: &[],
-        });
-
-        let tile_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("tile-pipeline"),
-            layout: Some(&tile_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &tile_shader,
-                entry_point: Some("vs_main"),
-                buffers: std::slice::from_ref(&vertex_layout),
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &tile_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    // Tile textures hold premultiplied colour (see `terrain`).
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        // Tiles kept as palette indices (see `terrain`): the same texels, from other textures.
-        let tile_palette_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("tile-palette-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("tile_palette.wgsl").into()),
-        });
-        let tile_palette_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("tile-palette-pl"),
-                bind_group_layouts: &[
-                    &viewport_bind_group_layout,
-                    terrain.palette_bind_group_layout(),
-                ],
-                push_constant_ranges: &[],
-            });
-        let tile_palette_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("tile-palette-pipeline"),
-                layout: Some(&tile_palette_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &tile_palette_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: std::slice::from_ref(&vertex_layout),
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &tile_palette_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        // Tile textures hold premultiplied colour (see `terrain`).
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
-
-        // The terrain atlas (see `terrain`): the main tiles in one draw.
-        let terrain_atlas_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("terrain-atlas-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("terrain_atlas.wgsl").into()),
-        });
-        let terrain_atlas_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("terrain-atlas-pl"),
-                bind_group_layouts: &[
-                    &viewport_bind_group_layout,
-                    terrain.atlas_bind_group_layout(),
-                ],
-                push_constant_ranges: &[],
-            });
-        let terrain_atlas_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("terrain-atlas-pipeline"),
-                layout: Some(&terrain_atlas_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &terrain_atlas_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: std::slice::from_ref(&vertex_layout),
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &terrain_atlas_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        // Tile textures hold premultiplied colour (see `terrain`).
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
-
-        // --- Connection pipeline ---
-        let connection_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("connection-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("connection.wgsl").into()),
-        });
-        let connection_vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<ConnectionVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &CONNECTION_VERTEX_ATTRIBUTES,
-        };
-        let connection_projection_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("connection-projection-bgl"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-        let projection_bind_group = |label, contents: ConnectionProjectionUniform| {
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents: bytemuck::bytes_of(&contents),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &connection_projection_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
-            });
-            (buffer, bind_group)
-        };
-        let (connection_projection_buffer, connection_projection_bind_group) =
-            projection_bind_group(
-                "connection-projection",
-                ConnectionProjectionUniform::NEUTRAL,
-            );
-        let (_, neutral_projection_bind_group) =
-            projection_bind_group("neutral-projection", ConnectionProjectionUniform::NEUTRAL);
-        let connection_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("connection-pl"),
-                bind_group_layouts: &[&viewport_bind_group_layout, &connection_projection_layout],
-                push_constant_ranges: &[],
-            });
-        let connection_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("connection-pipeline"),
-            layout: Some(&connection_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &connection_shader,
-                entry_point: Some("vs_main"),
-                buffers: std::slice::from_ref(&connection_vertex_layout),
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &connection_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::LineList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let connection_fill_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("connection-fill-pipeline"),
-                layout: Some(&connection_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &connection_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: &[connection_vertex_layout],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &connection_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
-        let connection_lines = ConnectionBuffer::new(&device, "connection-line-buf");
-        let connection_triangles = ConnectionBuffer::new(&device, "connection-strip-buf");
-        let minimap_indicator_capacity = 16u32;
-        let minimap_indicator_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("minimap-indicator-vertex-buf"),
-            size: (minimap_indicator_capacity as u64)
-                * std::mem::size_of::<ConnectionVertex>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let minimap_bg_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("minimap-bg-vertex-buf"),
-            size: 6 * std::mem::size_of::<ConnectionVertex>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let minimap_terrain_viewport_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("minimap-terrain-viewport-ubo"),
-            size: std::mem::size_of::<ViewportUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let minimap_terrain_viewport_bind_group =
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("minimap-terrain-viewport-bg"),
-                layout: &viewport_bind_group_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: minimap_terrain_viewport_buffer.as_entire_binding(),
-                }],
-            });
-        let minimap_blit_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("minimap-blit-ubo"),
-            size: std::mem::size_of::<[f32; 4]>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let minimap_blit_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("minimap-blit-bgl"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-        let minimap_blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("minimap-blit-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("minimap_blit.wgsl").into()),
-        });
-        let minimap_blit_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("minimap-blit-pl"),
-                bind_group_layouts: &[&minimap_blit_bind_group_layout],
-                push_constant_ranges: &[],
-            });
-        let minimap_blit_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("minimap-blit-pipeline"),
-                layout: Some(&minimap_blit_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &minimap_blit_shader,
-                    entry_point: Some("vs_main"),
-                    buffers: std::slice::from_ref(&vertex_layout),
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &minimap_blit_shader,
-                    entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        // The terrain image holds premultiplied colour (see `ensure_minimap_terrain`).
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            });
-
-        let mut renderer = Self {
-            device,
-            queue,
-            _surface: surface,
-            format,
-            canvas_target: None,
-            vertex_buffer,
-            index_buffer,
-            viewport_buffer,
-            viewport_bind_group_layout,
-            viewport_bind_group,
-            minimap_viewport_buffer,
-            minimap_viewport_bind_group,
-            territory_pipeline,
-            instance_buffer,
-            instance_count: 0,
-            instance_capacity: initial_capacity,
-            glow_pipeline,
-            glow_buffer_sel,
-            glow_bind_group_sel,
-            glow_buffer_hov,
-            glow_bind_group_hov,
-            tile_pipeline,
-            tile_palette_pipeline,
-            terrain_atlas_pipeline,
-            terrain,
-            webgl_context,
-            connection_pipeline,
-            connection_fill_pipeline,
-            connection_projection_buffer,
-            connection_projection_bind_group,
-            connection_projection: None,
-            neutral_projection_bind_group,
+    pub fn init(canvas: HtmlCanvasElement) -> Result<Self, InitError> {
+        let device = Device::new(&canvas)?;
+        let gl = &device.gl;
+        let connections = || Mesh::vertices(gl, &[Float(2), Float(2), Float(2), Float(4)]);
+        let renderer = Self {
+            viewport: Buffer::uniform(gl, &[0f32; 16])?,
+            terrain: terrain::Terrain::new(&device)?,
+            territory: Program::new(gl, gl::TERRITORY_VS_MAIN, gl::TERRITORY_FS_MAIN)?,
+            territories: device.instances(&[Float(4); 7])?,
+            instances_buf: Vec::new(),
+            instance_index: InstanceIndex::default(),
+            connection: Program::new(gl, gl::CONNECTION_VS_MAIN, gl::CONNECTION_FS_MAIN)?,
+            projection: Buffer::uniform(gl, &ConnectionProjectionUniform::NEUTRAL)?,
+            neutral: Buffer::uniform(gl, &ConnectionProjectionUniform::NEUTRAL)?,
             connection_mesh: ConnectionMesh::default(),
-            connection_lines,
-            connection_triangles,
-            minimap_indicator_buffer,
-            minimap_indicator_capacity,
-            minimap_terrain_viewport_buffer,
-            minimap_terrain_viewport_bind_group,
-            minimap_bg_buffer,
-            minimap_blit_pipeline,
-            minimap_blit_bind_group_layout,
-            minimap_blit_buffer,
-            minimap_terrain: None,
-            text_renderer: None,
-            atlas_mips,
-            text_readable_font: false,
-            text_font_pending: None,
-            territory_name_cache: HashMap::new(),
+            lines: connections()?,
+            triangles: connections()?,
+            glow: Program::new(gl, gl::GLOW_VS_MAIN, gl::GLOW_FS_MAIN)?,
+            glow_params: Buffer::uniform(gl, &[0f32; 16])?,
+            minimap: None,
+            blit: Program::new(gl, gl::MINIMAP_BLIT_VS_MAIN, gl::MINIMAP_BLIT_FS_MAIN)?,
+            minimap_rect: connections()?,
+            text: Self::build_glyph_atlas(gl, false).ok_or_else(|| {
+                InitError::new(InitStage::TextRenderer, "Could not build glyph atlas")
+            })?,
+            font_dirty: false,
+            static_labels: device.instances(&[Float(4); 4])?,
+            dynamic_labels: device.instances(&[Float(4); 4])?,
+            glyph_instances: Vec::new(),
+            abbreviations: HashMap::new(),
             claim_clusters: None,
+            icon: Program::new(gl, gl::ICON_VS_MAIN, gl::ICON_FS_MAIN)?,
             icon_renderer: None,
-            supports_gpu_icons: true,
-            marker_renderer: None,
-            overlay_renderer: None,
-            width,
-            height,
-            dpr,
+            markers: GpuMarkerRenderer::new(&device)?,
+            overlay: GpuOverlayRenderer::new(&device)?,
+            width: canvas.width(),
+            height: canvas.height(),
+            dpr: 1.0,
             max_anim_end_ms: 0.0,
             cooldown_ends: CooldownEndsCache::default(),
             start_time_ms: js_sys::Date::now(),
-            instances_buf: Vec::new(),
-            instance_index: InstanceIndex::default(),
             last_render_time_ms: 0.0,
             frame_metrics: FrameMetrics::default(),
+            device,
         };
-
-        if !renderer.ensure_text_renderer() {
-            return Err(InitError::new(
-                InitStage::TextRenderer,
-                "wgpu: failed to initialize GPU text renderer",
-            ));
-        }
-        if let Some(error) = setup_error(&renderer.device).await {
+        let error = renderer.device.gl.get_error();
+        if error != Gl::NO_ERROR {
             return Err(InitError::new(
                 InitStage::Resources,
-                format!("wgpu: {error}"),
+                format!("WebGL error {error:#x}"),
             ));
         }
-        if !wanted() {
-            return Err(superseded());
-        }
-
         Ok(renderer)
     }
 
-    fn ensure_text_renderer(&mut self) -> bool {
-        if self.text_renderer.is_some() {
-            return true;
-        }
-        let vertex_layout = Self::quad_vertex_layout();
-        let font = glyph_atlas_font(self.text_readable_font);
-        self.text_font_pending = (!font_loaded(&font)).then_some(font);
-        self.text_renderer = Self::init_text_renderer(
-            &self.device,
-            &self.queue,
-            &self.webgl_context,
-            &self.atlas_mips,
-            self.format,
-            &self.viewport_bind_group_layout,
-            &vertex_layout,
-            self.text_readable_font,
-        );
-        self.text_renderer.is_some()
-    }
-
-    /// A font an atlas was drawn in before it loaded, the map labels' first; the host calls
-    /// [`Self::text_font_loaded`] once it has.
     pub fn pending_text_font(&self) -> Option<String> {
-        self.text_font_pending.clone().or_else(|| {
-            self.overlay_renderer
-                .as_ref()
-                .and_then(GpuOverlayRenderer::pending_font)
-                .map(str::to_string)
-        })
+        self.text
+            .pending
+            .clone()
+            .or_else(|| self.overlay.pending_font().map(str::to_string))
     }
 
-    /// Redraws every atlas drawn in `font`, and with it their labels, now that it has loaded.
     pub fn text_font_loaded(&mut self, font: &str) {
-        if self.text_font_pending.as_deref() == Some(font) {
-            self.text_font_pending = None;
-            self.text_renderer = None;
+        if self.text.pending.as_deref() == Some(font) {
+            self.font_dirty = true;
         }
-        if let Some(overlay) = self.overlay_renderer.as_mut() {
-            overlay.font_loaded(font);
-        }
+        self.overlay.font_loaded(font);
     }
 
-    fn ensure_icon_renderer(&mut self, icons: &ResourceAtlas) -> bool {
-        if !self.supports_gpu_icons {
-            return false;
-        }
-        if self.icon_renderer.is_some() {
-            return true;
-        }
-        let vertex_layout = Self::quad_vertex_layout();
-        self.icon_renderer = Self::init_icon_renderer(
-            &self.device,
-            &self.queue,
-            self.format,
-            &self.viewport_bind_group_layout,
-            &vertex_layout,
-            icons,
-        );
-        if self.icon_renderer.is_none() {
-            self.supports_gpu_icons = false;
-            web_sys::console::warn_1(
-                &"GPU icon overlays disabled: failed to initialize the icon renderer".into(),
-            );
-        }
-        self.icon_renderer.is_some()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn init_text_renderer(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        gl: &web_sys::WebGl2RenderingContext,
-        mips: &mipmaps::MipChain,
-        format: wgpu::TextureFormat,
-        viewport_bind_group_layout: &wgpu::BindGroupLayout,
-        vertex_layout: &wgpu::VertexBufferLayout<'_>,
-        readable_font: bool,
-    ) -> Option<GpuTextRenderer> {
-        let Some(GlyphAtlas {
-            bind_group_layout: text_bind_group_layout,
-            fill_bind_group,
-            halo_bind_group,
-            glyphs,
-            line_height,
-        }) = Self::build_glyph_atlas(device, queue, gl, mips, readable_font)
-        else {
-            web_sys::console::warn_1(
-                &"GPU text labels disabled: failed to build dual glyph atlases".into(),
-            );
-            return None;
-        };
-
-        // The pixel font sharpens coverage around one threshold (`fs_main`), which keeps its
-        // block strokes crisp; the readable font's thin strokes need their coverage kept
-        // (`text_readable.wgsl`). The pixel font's module is `text.wgsl` alone, as it was.
-        let (text_source, fragment_entry_point) = if readable_font {
-            (
-                concat!(
-                    include_str!("text.wgsl"),
-                    include_str!("text_readable.wgsl")
-                ),
-                "fs_readable_font",
-            )
-        } else {
-            (include_str!("text.wgsl"), "fs_main")
-        };
-        let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("text-shader"),
-            source: wgpu::ShaderSource::Wgsl(text_source.into()),
-        });
-
-        let text_instance_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<TextInstance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
-
-        let text_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("text-pl"),
-            bind_group_layouts: &[viewport_bind_group_layout, &text_bind_group_layout],
-            push_constant_ranges: &[],
-        });
-
-        // The same glyphs twice: halos, then fills, each from its own atlas and colour.
-        let pipeline = |entry_point: &'static str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(entry_point),
-                layout: Some(&text_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &text_shader,
-                    entry_point: Some(entry_point),
-                    buffers: &[vertex_layout.clone(), text_instance_layout.clone()],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &text_shader,
-                    entry_point: Some(fragment_entry_point),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview: None,
-                cache: None,
-            })
-        };
-
-        Some(GpuTextRenderer {
-            halo_pipeline: pipeline("vs_halo"),
-            fill_pipeline: pipeline("vs_fill"),
-            fill_bind_group,
-            halo_bind_group,
-            static_layer: TextLayer::new(device, "text-static"),
-            dynamic_layer: TextLayer::new(device, "text-dynamic"),
-            glyphs,
-            line_height,
-        })
-    }
-
-    fn init_icon_renderer(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        format: wgpu::TextureFormat,
-        viewport_bind_group_layout: &wgpu::BindGroupLayout,
-        vertex_layout: &wgpu::VertexBufferLayout<'_>,
-        icons: &ResourceAtlas,
-    ) -> Option<GpuIconRenderer> {
-        let document = web_sys::window()?.document()?;
-        let canvas = document
-            .create_element("canvas")
-            .ok()?
-            .dyn_into::<HtmlCanvasElement>()
-            .ok()?;
-        let ctx = get_2d_context(&canvas, true)?;
+    fn init_icon_renderer(device: &Device, icons: &ResourceAtlas) -> Option<GpuIconRenderer> {
+        let (canvas, ctx) = atlas_canvas()?;
         let resource_atlas_w = icons.resource_image.natural_width().max(1);
         let resource_atlas_h = icons.resource_image.natural_height().max(1);
         let crown_w = icons.hq_crown_image.natural_width().max(1);
@@ -2322,158 +1013,11 @@ impl GpuRenderer {
             ],
         );
 
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("icon-atlas-tex"),
-            size: wgpu::Extent3d {
-                width: atlas_w,
-                height: atlas_h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * atlas_w),
-                rows_per_image: Some(atlas_h),
-            },
-            wgpu::Extent3d {
-                width: atlas_w,
-                height: atlas_h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("icon-atlas-sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("icon-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("icon-bg"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-
-        let icon_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("icon-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("icon.wgsl").into()),
-        });
-        let icon_instance_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<IconInstance>() as u64,
-            step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
-        };
-        let icon_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("icon-pl"),
-            bind_group_layouts: &[viewport_bind_group_layout, &bind_group_layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("icon-pipeline"),
-            layout: Some(&icon_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &icon_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[vertex_layout.clone(), icon_instance_layout],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &icon_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let initial_capacity = 2048u32;
-        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("icon-instance-buf"),
-            size: (initial_capacity as u64) * std::mem::size_of::<IconInstance>() as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let texture = Texture::new(&device.gl, (atlas_w, atlas_h), Gl::RGBA8, 1)?;
+        texture.write((0, 0), (atlas_w, atlas_h), Gl::RGBA, &pixels)?;
         Some(GpuIconRenderer {
-            pipeline,
-            bind_group,
-            instance_buffer,
-            instance_count: 0,
-            instance_capacity: initial_capacity,
+            texture,
+            mesh: device.instances(&[Float(4); 3]).ok()?,
             instances_buf: Vec::new(),
             uv_by_kind,
             default_ornament_uv,
@@ -2486,109 +1030,49 @@ impl GpuRenderer {
     /// Draws the glyphs on a 2D canvas, twice (fills, then halo strokes), and uploads each
     /// drawing straight from the canvas, with mip levels drawn on the GPU: no pixels pass
     /// through WebAssembly memory, which would keep the largest copy's size for good.
-    fn build_glyph_atlas(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        gl: &web_sys::WebGl2RenderingContext,
-        mips: &mipmaps::MipChain,
-        readable_font: bool,
-    ) -> Option<GlyphAtlas> {
-        let document = web_sys::window()?.document()?;
-        let canvas = document
-            .create_element("canvas")
-            .ok()?
-            .dyn_into::<HtmlCanvasElement>()
-            .ok()?;
-        let ctx = get_2d_context(&canvas, true)?;
-
+    fn build_glyph_atlas(gl: &Gl, readable: bool) -> Option<GlyphAtlas> {
+        let (canvas, ctx) = atlas_canvas()?;
         let chars: Vec<char> = GLYPH_ATLAS_CHARS.chars().collect();
-        if chars.is_empty() {
-            return None;
-        }
-        let font = glyph_atlas_font(readable_font);
+        let font = glyph_atlas_font(readable);
+        let pending = (!font_loaded(&font)).then(|| font.clone());
         ctx.set_font(&font);
-        ctx.set_text_align("left");
-        ctx.set_text_baseline("alphabetic");
-
         let mut max_advance = 0.0f64;
         let mut max_left = 0.0f64;
         let mut max_right = 0.0f64;
         let mut max_ascent = 0.0f64;
         let mut max_descent = 0.0f64;
-        let mut advances: HashMap<char, f32> = HashMap::with_capacity(chars.len());
-        let mut ink_bounds_x: HashMap<char, (f32, f32)> = HashMap::with_capacity(chars.len());
-        let mut ink_bounds_y: HashMap<char, (f32, f32)> = HashMap::with_capacity(chars.len());
-        for &ch in &chars {
-            let text = ch.to_string();
-            let metrics = ctx.measure_text(&text).ok();
-            let adv = metrics
-                .as_ref()
-                .map(|m| m.width())
-                .unwrap_or(GLYPH_ATLAS_FONT_PX * 0.55)
-                .max(1.0);
-            let measured_left = metrics
-                .as_ref()
-                .map(|m| m.actual_bounding_box_left())
-                .unwrap_or(0.0)
-                .max(0.0);
-            let measured_right = metrics
-                .as_ref()
-                .map(|m| m.actual_bounding_box_right())
-                .unwrap_or(adv)
-                .max(1.0);
-            let measured_ascent = metrics
-                .as_ref()
-                .map(|m| m.actual_bounding_box_ascent())
-                .unwrap_or(GLYPH_ATLAS_FONT_PX * 0.78)
-                .max(1.0);
-            let measured_descent = metrics
-                .as_ref()
-                .map(|m| m.actual_bounding_box_descent())
-                .unwrap_or(GLYPH_ATLAS_FONT_PX * 0.22)
-                .max(0.0);
-            let left = measured_left as f32;
-            let right = measured_right.max(adv - measured_left) as f32;
-            let ascent = measured_ascent as f32;
-            let descent = measured_descent as f32;
-            max_advance = max_advance.max(adv);
-            max_left = max_left.max(measured_left);
-            max_right = max_right.max(measured_right);
-            max_ascent = max_ascent.max(measured_ascent);
-            max_descent = max_descent.max(measured_descent);
-            advances.insert(ch, adv as f32);
-            ink_bounds_x.insert(ch, (left, right));
-            ink_bounds_y.insert(ch, (ascent, descent));
+        let mut metrics = Vec::with_capacity(chars.len());
+        for ch in &chars {
+            let m = ctx.measure_text(&ch.to_string()).ok()?;
+            let advance = m.width().max(1.0);
+            let left = m.actual_bounding_box_left().max(0.0);
+            let right = m.actual_bounding_box_right().max(1.0);
+            let ascent = m.actual_bounding_box_ascent().max(1.0);
+            let descent = m.actual_bounding_box_descent().max(0.0);
+            max_advance = max_advance.max(advance);
+            max_left = max_left.max(left);
+            max_right = max_right.max(right);
+            max_ascent = max_ascent.max(ascent);
+            max_descent = max_descent.max(descent);
+            metrics.push(
+                [advance, left, right.max(advance - left), ascent, descent].map(|v| v as f32),
+            );
         }
-
-        // Row-major over atlas positions; a repeated character copies its first row and
-        // column instead of being measured again.
         let n = chars.len();
-        let first: Vec<usize> = chars
-            .iter()
-            .map(|&ch| chars.iter().position(|&known| known == ch).unwrap_or(0))
-            .collect();
         let mut kerning = vec![0.0f32; n * n];
         let mut pair = String::with_capacity(8);
         for (i, &a) in chars.iter().enumerate() {
             for (j, &b) in chars.iter().enumerate() {
-                let (fa, fb) = (first[i], first[j]);
-                if (fa, fb) != (i, j) {
-                    kerning[i * n + j] = kerning[fa * n + fb];
-                    continue;
-                }
                 pair.clear();
                 pair.push(a);
                 pair.push(b);
-                let pair_w = ctx.measure_text(&pair).map(|m| m.width()).unwrap_or(0.0) as f32;
-                let aw = advances.get(&a).copied().unwrap_or(0.0);
-                let bw = advances.get(&b).copied().unwrap_or(0.0);
-                let kern = pair_w - (aw + bw);
+                let width = ctx.measure_text(&pair).ok()?.width() as f32;
+                let kern = width - (metrics[i][0] + metrics[j][0]);
                 if kern.abs() > 0.01 {
                     kerning[i * n + j] = kern;
                 }
             }
         }
-
         let line_height_px = (max_ascent + max_descent).max(GLYPH_ATLAS_FONT_PX);
         let stroke_px = ((GLYPH_ATLAS_FONT_PX * GLYPH_ATLAS_STROKE_FACTOR)
             .max(GLYPH_ATLAS_STROKE_MIN_PX)) as f32;
@@ -2610,23 +1094,12 @@ impl GpuRenderer {
         let mut metas = Vec::with_capacity(chars.len());
         let atlas_wf = atlas_w as f32;
         let atlas_hf = atlas_h as f32;
-        for (i, ch) in chars.iter().copied().enumerate() {
+
+        for (i, [raw_advance, left, right, ascent, descent]) in metrics.into_iter().enumerate() {
             let col = (i % cols) as f64;
             let row = (i / cols) as f64;
             let x = col * cell_w;
             let y = row * cell_h;
-            let raw_advance = advances
-                .get(&ch)
-                .copied()
-                .unwrap_or((cell_w - GLYPH_ATLAS_PADDING_PX * 2.0).max(1.0) as f32);
-            let (left, right) = ink_bounds_x
-                .get(&ch)
-                .copied()
-                .unwrap_or((0.0, raw_advance.max(1.0)));
-            let (ascent, descent) = ink_bounds_y
-                .get(&ch)
-                .copied()
-                .unwrap_or((line_height_px as f32 * 0.78, line_height_px as f32 * 0.22));
             let draw_offset_x = -left - ink_bleed_px;
             let draw_width = (left + right + ink_bleed_px * 2.0)
                 .max(raw_advance)
@@ -2661,214 +1134,45 @@ impl GpuRenderer {
             });
         }
 
-        let mip_levels = full_mip_level_count(atlas_w, atlas_h);
-        let size = wgpu::Extent3d {
-            width: atlas_w,
-            height: atlas_h,
-            depth_or_array_layers: 1,
-        };
-        // Canvas uploads and drawing the mip levels need a render-attachment destination.
-        let make_texture = |label: &'static str| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size,
-                mip_level_count: mip_levels,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-        };
-        let fill_texture = make_texture("glyph-atlas-fill-tex");
-        let halo_texture = make_texture("glyph-atlas-halo-tex");
-        // The shader reads only coverage (alpha), which an upload keeps exactly as drawn. A
-        // copy runs at the next submit, so each is submitted before the canvas is redrawn.
-        let upload = |texture: &wgpu::Texture| {
-            upload_external_image(
-                queue,
-                texture,
-                wgpu::ExternalImageSource::HTMLCanvasElement(canvas.clone()),
-                size,
-                gl,
-                false,
-            );
-            queue.submit(None);
-        };
-
-        ctx.clear_rect(0.0, 0.0, atlas_w as f64, atlas_h as f64);
-        ctx.set_fill_style_str("rgba(255,255,255,1.0)");
-        for (i, ch) in chars.iter().copied().enumerate() {
-            let col = (i % cols) as f64;
-            let row = (i / cols) as f64;
-            let x = col * cell_w;
-            let y = row * cell_h;
-            let baseline_y = y + GLYPH_ATLAS_PADDING_PX + max_ascent;
-            ctx.fill_text(&ch.to_string(), x + GLYPH_ATLAS_PADDING_PX, baseline_y)
-                .ok()?;
-        }
-        upload(&fill_texture);
-
-        ctx.clear_rect(0.0, 0.0, atlas_w as f64, atlas_h as f64);
-        ctx.set_stroke_style_str("rgba(255,255,255,1.0)");
+        ctx.set_fill_style_str("white");
+        ctx.set_stroke_style_str("white");
         ctx.set_line_join("round");
         ctx.set_line_cap("round");
         ctx.set_line_width(stroke_px as f64);
-        for (i, ch) in chars.iter().copied().enumerate() {
-            let col = (i % cols) as f64;
-            let row = (i / cols) as f64;
-            let x = col * cell_w;
-            let y = row * cell_h;
-            let baseline_y = y + GLYPH_ATLAS_PADDING_PX + max_ascent;
-            ctx.stroke_text(&ch.to_string(), x + GLYPH_ATLAS_PADDING_PX, baseline_y)
+        let mask = |halo| {
+            ctx.clear_rect(0.0, 0.0, atlas_w as f64, atlas_h as f64);
+            for (i, ch) in chars.iter().enumerate() {
+                let x = (i % cols) as f64 * cell_w + GLYPH_ATLAS_PADDING_PX;
+                let y = (i / cols) as f64 * cell_h + GLYPH_ATLAS_PADDING_PX + max_ascent;
+                if halo {
+                    ctx.stroke_text(&ch.to_string(), x, y)
+                } else {
+                    ctx.fill_text(&ch.to_string(), x, y)
+                }
                 .ok()?;
-        }
-        upload(&halo_texture);
-        mips.generate(device, queue, &fill_texture);
-        mips.generate(device, queue, &halo_texture);
-
-        let fill_view = fill_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let halo_view = halo_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("glyph-atlas-sampler"),
-            // Linear filtering reduces shimmer/aliasing when zooming text at non-integer scales.
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            lod_max_clamp: (mip_levels.saturating_sub(1)) as f32,
-            ..Default::default()
-        });
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("text-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let fill_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("text-fill-bg"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&fill_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-        let halo_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("text-halo-bg"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&halo_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+            }
+            let vs = if halo {
+                gl::TEXT_VS_HALO
+            } else {
+                gl::TEXT_VS_FILL
+            };
+            let fs = if readable {
+                gl::TEXT_FS_READABLE_FONT
+            } else {
+                gl::TEXT_FS_MAIN
+            };
+            Some((
+                Program::new(gl, vs, fs).ok()?,
+                Texture::glyphs(gl, &canvas)?,
+            ))
+        };
         Some(GlyphAtlas {
-            bind_group_layout,
-            fill_bind_group,
-            halo_bind_group,
+            masks: [mask(true)?, mask(false)?],
             glyphs: GlyphSet::new(&chars, metas, kerning),
             line_height: line_height_px as f32,
+            readable,
+            pending,
         })
-    }
-
-    /// The canvas's own framebuffer as a render target, for the canvas's current size.
-    ///
-    /// wgpu draws a WebGL surface into a texture of its own and copies that onto the canvas
-    /// when presenting: at 3440x1440 a 20 MB texture, and a full-window read and write every
-    /// frame. Drawing into the framebuffer the browser shows avoids both. wgpu's WebGL backend
-    /// renders into a framebuffer object handed to it from outside; handed none, it binds the
-    /// canvas's own, and it sets no draw buffers for it, which WebGL forbids there. Every
-    /// pipeline drawing into it turns its output with [`CANVAS_Y_FLIP`].
-    fn canvas_view(&mut self) -> wgpu::TextureView {
-        let size = (self.width.max(1), self.height.max(1));
-        if let Some(target) = self.canvas_target.as_ref()
-            && target.size == size
-        {
-            return target.view.clone();
-        }
-        let hal_texture = wgpu::hal::gles::Texture {
-            inner: wgpu::hal::gles::TextureInner::ExternalFramebuffer {
-                inner: wasm_bindgen::JsValue::NULL.unchecked_into(),
-            },
-            drop_guard: None,
-            mip_level_count: 1,
-            array_layer_count: 1,
-            format: CANVAS_FORMAT,
-            format_desc: wgpu::hal::gles::TextureFormatDesc {
-                internal: 0,
-                external: 0,
-                data_type: 0,
-            },
-            copy_size: wgpu::hal::CopyExtent {
-                width: size.0,
-                height: size.1,
-                depth: 1,
-            },
-        };
-        // SAFETY: the texture is the canvas's framebuffer on this device's own context, the
-        // descriptor matches it, and it is cleared at the start of every frame drawn into it.
-        let texture = unsafe {
-            self.device.create_texture_from_hal::<wgpu::hal::api::Gles>(
-                hal_texture,
-                &wgpu::TextureDescriptor {
-                    label: Some("canvas-framebuffer"),
-                    size: wgpu::Extent3d {
-                        width: size.0,
-                        height: size.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: CANVAS_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                },
-            )
-        };
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.canvas_target = Some(CanvasTarget {
-            size,
-            view: view.clone(),
-        });
-        view
-    }
-
-    fn tile_pipeline_for(&self, pipeline: TilePipeline) -> &wgpu::RenderPipeline {
-        match pipeline {
-            TilePipeline::Rgba => &self.tile_pipeline,
-            TilePipeline::Palette => &self.tile_palette_pipeline,
-            TilePipeline::Atlas => &self.terrain_atlas_pipeline,
-        }
     }
 
     pub fn frame_metrics(&self) -> FrameMetrics {
@@ -2877,7 +1181,7 @@ impl GpuRenderer {
 
     /// The largest surface side the device accepts, in physical pixels.
     pub fn max_surface_side(&self) -> u32 {
-        self.device.limits().max_texture_dimension_2d
+        self.device.max_side
     }
 
     /// Resize the surface when the canvas size changes.
@@ -2885,7 +1189,6 @@ impl GpuRenderer {
         if width == 0 || height == 0 {
             return;
         }
-        // The canvas's framebuffer follows the canvas's size; `canvas_view` follows it.
         self.width = width;
         self.height = height;
         self.dpr = dpr;
@@ -2902,6 +1205,8 @@ impl GpuRenderer {
         let start_ms = self.start_time_ms;
         let start_secs = start_ms / 1000.0;
 
+        self.abbreviations
+            .retain(|name, _| frame.territories.contains_key(name));
         self.instances_buf.clear();
         self.instances_buf
             .extend(frame.territories.iter().map(|(name, ct)| {
@@ -2935,12 +1240,7 @@ impl GpuRenderer {
                     GUILD_FILL_ALPHA
                 };
 
-                let is_headquarters = ct
-                    .territory
-                    .runtime
-                    .as_ref()
-                    .and_then(|runtime| runtime.headquarters)
-                    .unwrap_or(false);
+                let is_headquarters = headquarters(ct);
                 let mark = frame.war_marks.and_then(|marks| marks.get(name));
                 let outline = settings.war_outline.clamped();
                 let war_flag = mark.map_or(0, |mark| {
@@ -3020,7 +1320,6 @@ impl GpuRenderer {
                 }
             }));
 
-        self.instance_count = self.instances_buf.len() as u32;
         self.instance_index.rebuild(frame.territories.keys());
 
         // Cache the latest animation end time so render() can check
@@ -3032,57 +1331,7 @@ impl GpuRenderer {
             .map(|a| a.start_time + a.duration)
             .fold(0.0f64, f64::max);
 
-        if self.instance_count > self.instance_capacity {
-            self.instance_capacity = self.instance_count.next_power_of_two();
-            self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instance-buf"),
-                size: (self.instance_capacity as u64)
-                    * std::mem::size_of::<TerritoryInstance>() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-
-        if !self.instances_buf.is_empty() {
-            self.queue.write_buffer(
-                &self.instance_buffer,
-                0,
-                bytemuck::cast_slice(&self.instances_buf),
-            );
-        }
-    }
-
-    fn upload_icon_buffer(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        instances: &[IconInstance],
-        instance_buffer: &mut wgpu::Buffer,
-        instance_count: &mut u32,
-        instance_capacity: &mut u32,
-    ) {
-        *instance_count = instances.len() as u32;
-        if *instance_count > *instance_capacity {
-            *instance_capacity = (*instance_count).next_power_of_two();
-            *instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("icon-instance-buf"),
-                size: (*instance_capacity as u64) * std::mem::size_of::<IconInstance>() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        if !instances.is_empty() {
-            queue.write_buffer(instance_buffer, 0, bytemuck::cast_slice(instances));
-        }
-    }
-
-    fn sync_territory_name_cache(&mut self, territories: &ClientTerritoryMap) {
-        self.territory_name_cache
-            .retain(|name, _| territories.contains_key(name));
-        for name in territories.keys() {
-            self.territory_name_cache
-                .entry(name.clone())
-                .or_insert_with(|| (abbreviate_name(name), name.clone()));
-        }
+        self.territories.upload(&self.instances_buf);
     }
 
     /// Build static text glyph instances (guild tag + optional territory name).
@@ -3094,7 +1343,6 @@ impl GpuRenderer {
         coverage: &WorldRect,
         settings: &RenderSettings,
     ) {
-        self.sync_territory_name_cache(territories);
         // Clusters follow the territories only, not the camera: build them once per revision.
         if settings.show_claim_labels
             && claim_label_zoom_active(vp.scale)
@@ -3115,23 +1363,17 @@ impl GpuRenderer {
         let static_tag_scale = settings.label_scales.static_tag();
         let static_name_scale = settings.label_scales.static_name();
         let hq = HqCrown::from_settings(settings);
-        let Some(text_renderer) = self.text_renderer.as_mut() else {
-            return;
-        };
 
-        let mut instances = std::mem::take(&mut text_renderer.static_layer.instances);
+        let instances = &mut self.glyph_instances;
         instances.clear();
-
         if vp.scale < LABEL_VISIBILITY_MIN_SCALE {
-            text_renderer.static_layer.instances = instances;
-            text_renderer.static_layer.upload(&self.device, &self.queue);
+            self.static_labels.count = 0;
             return;
         }
-
         let scale = vp.scale as f32;
         {
-            let glyphs = &text_renderer.glyphs;
-            let line_height = text_renderer.line_height;
+            let glyphs = &self.text.glyphs;
+            let line_height = self.text.line_height;
             let tag_tracking_units = line_height * STATIC_TAG_LETTER_SPACING_EM;
             let name_tracking_units = line_height * STATIC_NAME_LETTER_SPACING_EM;
             let claim_label_zoom = claim_label_zoom_active(vp.scale);
@@ -3166,7 +1408,7 @@ impl GpuRenderer {
                         1.8,
                     );
                     push_text_line(
-                        &mut instances,
+                        instances,
                         glyphs,
                         line_height,
                         &claim.text,
@@ -3187,12 +1429,7 @@ impl GpuRenderer {
                     let hh = loc.height() as f32;
                     let sw = ww * scale;
                     let sh = hh * scale;
-                    let is_hq = ct
-                        .territory
-                        .runtime
-                        .as_ref()
-                        .and_then(|runtime| runtime.headquarters)
-                        .unwrap_or(false);
+                    let is_hq = headquarters(ct);
                     if is_hq && hq.fills(scale) {
                         continue;
                     }
@@ -3262,7 +1499,7 @@ impl GpuRenderer {
                         tag_color[3] = 0.92 * sizing.alpha;
                         let tag_halo_alpha = 0.68 * sizing.alpha;
                         push_text_line(
-                            &mut instances,
+                            instances,
                             glyphs,
                             line_height,
                             &fitted,
@@ -3351,7 +1588,7 @@ impl GpuRenderer {
                             tag_max_w
                         };
                         push_text_line(
-                            &mut instances,
+                            instances,
                             glyphs,
                             line_height,
                             tag,
@@ -3366,18 +1603,12 @@ impl GpuRenderer {
                     }
 
                     if settings.show_names && detail_layout_alpha > 0.02 {
-                        let fallback_abbrev;
-                        let base_name = if let Some((abbreviated, full)) =
-                            self.territory_name_cache.get(name.as_str())
-                        {
-                            if settings.abbreviate_names {
-                                abbreviated.as_str()
-                            } else {
-                                full.as_str()
+                        let base_name = if settings.abbreviate_names {
+                            if !self.abbreviations.contains_key(name) {
+                                self.abbreviations
+                                    .insert(name.clone(), abbreviate_name(name));
                             }
-                        } else if settings.abbreviate_names {
-                            fallback_abbrev = abbreviate_name(name);
-                            fallback_abbrev.as_str()
+                            self.abbreviations[name].as_str()
                         } else {
                             name.as_str()
                         };
@@ -3409,7 +1640,7 @@ impl GpuRenderer {
                             * detail_layout_alpha.clamp(0.0, 1.0))
                         .clamp(0.0, 0.74);
                         push_text_line(
-                            &mut instances,
+                            instances,
                             glyphs,
                             line_height,
                             &fitted,
@@ -3426,8 +1657,7 @@ impl GpuRenderer {
             }
         }
 
-        text_renderer.static_layer.instances = instances;
-        text_renderer.static_layer.upload(&self.device, &self.queue);
+        self.static_labels.upload(instances);
     }
 
     /// Build timer glyph instances. Returns the clock second at which the text next changes.
@@ -3439,44 +1669,32 @@ impl GpuRenderer {
         settings: &RenderSettings,
         reference_time_secs: i64,
     ) -> i64 {
-        let static_tag_scale = settings.label_scales.static_tag();
-        let static_name_scale = settings.label_scales.static_name();
         let dynamic_label_scale = settings.label_scales.dynamic();
         let hq = HqCrown::from_settings(settings);
-        let Some(text_renderer) = self.text_renderer.as_mut() else {
-            return i64::MAX;
-        };
 
-        let mut instances = std::mem::take(&mut text_renderer.dynamic_layer.instances);
+        let instances = &mut self.glyph_instances;
         instances.clear();
-
-        // Hidden timers never change on their own; zooming back in rebuilds them.
-        if vp.scale < LABEL_VISIBILITY_MIN_SCALE {
-            text_renderer.dynamic_layer.instances = instances;
-            text_renderer
-                .dynamic_layer
-                .upload(&self.device, &self.queue);
+        if vp.scale < TIMER_VISIBILITY_MIN_SCALE
+            || !(settings.show_countdown
+                || settings.granular_map_time
+                || settings.compound_map_time)
+        {
+            self.dynamic_labels.count = 0;
             return i64::MAX;
         }
-
         let scale = vp.scale as f32;
         let mut next_update_secs = i64::MAX;
         let mut text_buf = String::with_capacity(16);
         {
-            let glyphs = &text_renderer.glyphs;
-            let line_height = text_renderer.line_height;
+            let glyphs = &self.text.glyphs;
+            let line_height = self.text.line_height;
             for ct in territories.values().filter(|ct| in_area(coverage, ct)) {
                 let loc = &ct.territory.location;
                 let ww = loc.width() as f32;
                 let hh = loc.height() as f32;
                 let sw = ww * scale;
                 let sh = hh * scale;
-                let is_hq = ct
-                    .territory
-                    .runtime
-                    .as_ref()
-                    .and_then(|runtime| runtime.headquarters)
-                    .unwrap_or(false);
+                let is_hq = headquarters(ct);
                 if is_hq && hq.fills(scale) {
                     continue;
                 }
@@ -3504,19 +1722,9 @@ impl GpuRenderer {
                     continue;
                 };
                 let px_per_world = scale.max(0.0001);
-                let small_timer_factor = sizing.small_timer_factor;
-                let tag_size = sizing.tag_size;
-                let detail_size = sizing.detail_size;
                 let time_size = sizing.time_size;
                 let cooldown_size = sizing.cooldown_size;
-                let line_gap = sizing.line_gap;
                 let time_tracking_units = line_height * DYNAMIC_TIME_LETTER_SPACING_EM;
-                let cooldown_tracking_units = line_height
-                    * lerp_f32(
-                        DYNAMIC_TIME_LETTER_SPACING_EM,
-                        DYNAMIC_COOLDOWN_LETTER_SPACING_EM_MIN,
-                        small_timer_factor,
-                    );
                 let time_max_width = if is_hq {
                     hq_label_max_width_world(ww, 8.0)
                 } else {
@@ -3531,20 +1739,6 @@ impl GpuRenderer {
                 let cooldown_px = cooldown_size * px_per_world;
 
                 let cx = loc.midpoint_x() as f32;
-                let cy = loc.midpoint_y() as f32;
-                let timer_visible_at_zoom = vp.scale >= TIMER_VISIBILITY_MIN_SCALE;
-                let show_dynamic_cooldown = timer_visible_at_zoom
-                    && settings.show_countdown
-                    && state.is_fresh
-                    && cooldown_px >= DYNAMIC_COOLDOWN_MIN_RENDERED_PX;
-                let any_time_format = settings.show_countdown
-                    || settings.granular_map_time
-                    || settings.compound_map_time;
-                let show_dynamic_time = timer_visible_at_zoom
-                    && any_time_format
-                    && !show_dynamic_cooldown
-                    && time_px >= DYNAMIC_TIME_MIN_RENDERED_PX;
-                let has_timer_line = show_dynamic_time || show_dynamic_cooldown;
                 let resource_icons_visible = resource_icons_visible_for_territory(
                     settings,
                     sw,
@@ -3552,56 +1746,16 @@ impl GpuRenderer {
                     detail_layout_alpha,
                     &ct.territory.resources,
                 );
-                let label_lift = compute_resource_icon_label_lift_world(
-                    hh,
+                let layout = timer_layout(
+                    ct,
+                    settings,
+                    vp.scale,
+                    sizing,
+                    state.is_fresh,
                     detail_layout_alpha,
                     resource_icons_visible,
                 );
-                let mut static_name_bottom = static_name_bottom_bound(
-                    true,
-                    settings.show_names,
-                    ww,
-                    hh,
-                    cy,
-                    px_per_world,
-                    static_tag_scale,
-                    static_name_scale,
-                    resource_icons_visible,
-                );
-                if is_hq
-                    && let Some(hq_label_bottom) =
-                        hq_static_label_bottom(ct, settings, hq, px_per_world)
-                {
-                    static_name_bottom = Some(
-                        static_name_bottom
-                            .map_or(hq_label_bottom, |bottom| bottom.max(hq_label_bottom)),
-                    );
-                }
-                let compact_bottom_y = cy + tag_size / 2.0 - label_lift;
-                let mut time_y = compact_bottom_y;
-                let mut content_bottom_y = compact_bottom_y;
-                if has_timer_line {
-                    let stacked_total_h = tag_size + detail_size + time_size + line_gap * 2.0;
-                    let stacked_top_y = cy - stacked_total_h / 2.0 - label_lift;
-                    time_y = stacked_top_y
-                        + tag_size
-                        + line_gap
-                        + detail_size
-                        + line_gap
-                        + time_size / 2.0;
-                    if let Some(name_bottom_y) = static_name_bottom {
-                        let min_time_y = name_bottom_y + time_size * 0.5 + line_gap * 0.8;
-                        time_y = time_y.max(min_time_y);
-                    }
-                    let stacked_bottom_y = time_y + time_size / 2.0;
-                    content_bottom_y =
-                        lerp_f32(compact_bottom_y, stacked_bottom_y, detail_layout_alpha);
-                }
-                if let Some(name_bottom_y) = static_name_bottom {
-                    content_bottom_y = content_bottom_y.max(name_bottom_y + line_gap * 0.6);
-                }
-
-                if show_dynamic_time {
+                if let Some(time_y) = layout.time_y {
                     if settings.granular_map_time {
                         write_hms(&mut text_buf, state.age_secs);
                     } else if settings.compound_map_time {
@@ -3628,7 +1782,7 @@ impl GpuRenderer {
                         ]
                     };
                     push_text_line(
-                        &mut instances,
+                        instances,
                         glyphs,
                         line_height,
                         &text_buf,
@@ -3648,16 +1802,13 @@ impl GpuRenderer {
                     );
                 }
 
-                if show_dynamic_cooldown {
+                if let Some(cd_y) = layout.cooldown_y {
                     let remaining = COOLDOWN_SECS - state.age_secs;
                     text_buf.clear();
                     let _ = write!(&mut text_buf, "{}:{:02}", remaining / 60, remaining % 60);
-                    let cooldown_gap = 3.5 + line_gap * 0.35;
-                    let cd_y = content_bottom_y + cooldown_size / 2.0 + cooldown_gap;
                     let (cr, cg, cb) = COOLDOWN_RGB;
-                    let cd_alpha = (0.92 + small_timer_factor * 0.02).clamp(0.0, 1.0);
                     push_text_line(
-                        &mut instances,
+                        instances,
                         glyphs,
                         line_height,
                         &text_buf,
@@ -3665,12 +1816,12 @@ impl GpuRenderer {
                         cd_y,
                         cooldown_size,
                         cooldown_max_width,
-                        cooldown_tracking_units,
+                        time_tracking_units,
                         [
                             cr as f32 / 255.0,
                             cg as f32 / 255.0,
                             cb as f32 / 255.0,
-                            cd_alpha,
+                            0.92,
                         ],
                         [
                             0.0,
@@ -3684,16 +1835,8 @@ impl GpuRenderer {
             }
         }
 
-        text_renderer.dynamic_layer.instances = instances;
-        text_renderer
-            .dynamic_layer
-            .upload(&self.device, &self.queue);
-
-        if next_update_secs == i64::MAX {
-            reference_time_secs + 1
-        } else {
-            next_update_secs
-        }
+        self.dynamic_labels.upload(instances);
+        next_update_secs
     }
 
     /// Build icon instances. Returns the clock second at which their layout next changes:
@@ -3707,8 +1850,6 @@ impl GpuRenderer {
         settings: &RenderSettings,
         reference_time_secs: i64,
     ) -> i64 {
-        let static_tag_scale = settings.label_scales.static_tag();
-        let static_name_scale = settings.label_scales.static_name();
         let dynamic_label_scale = settings.label_scales.dynamic();
         let icon_scale = settings.label_scales.icons();
         let hq = HqCrown::from_settings(settings);
@@ -3721,7 +1862,7 @@ impl GpuRenderer {
         let sequoia_ornament_aspect = renderer.sequoia_ornament_aspect.max(0.2);
         renderer.instances_buf.clear();
         if vp.scale < LABEL_VISIBILITY_MIN_SCALE {
-            renderer.instance_count = 0;
+            renderer.mesh.count = 0;
             return i64::MAX;
         }
         let mut next_change_secs = i64::MAX;
@@ -3733,15 +1874,9 @@ impl GpuRenderer {
             let hh = loc.height() as f32;
             let sw = ww * scale;
             let sh = hh * scale;
-            let is_hq = ct
-                .territory
-                .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.headquarters)
-                .unwrap_or(false);
+            let is_hq = headquarters(ct);
             let px_per_world = scale.max(0.0001);
             let cx = loc.midpoint_x() as f32;
-            let cy = loc.midpoint_y() as f32;
             let expanded_hq_crown = is_hq && hq.fills(scale);
             let resource_icon_detail_layout_alpha =
                 compute_label_layout_metrics(sw as f64, sh as f64, false).detail_layout_alpha;
@@ -3855,12 +1990,6 @@ impl GpuRenderer {
                 next_change_secs = next_change_secs.min(acquired_secs + COOLDOWN_SECS);
             }
             let detail_layout_alpha = resource_icon_detail_layout_alpha;
-            let label_lift = compute_resource_icon_label_lift_world(
-                hh,
-                detail_layout_alpha,
-                resource_icons_visible,
-            );
-
             let overflowing = settings.show_overflowing_tags_and_icons;
             let sizing = match compute_dynamic_label_sizing(
                 ww,
@@ -3875,76 +2004,27 @@ impl GpuRenderer {
                 }
                 None => continue,
             };
-            let tag_size = sizing.tag_size;
-            let detail_size = sizing.detail_size;
-            let time_size = sizing.time_size;
-            let cooldown_size = sizing.cooldown_size;
-            let line_gap = sizing.line_gap;
-            let time_px = time_size * px_per_world;
-            let cooldown_px = cooldown_size * px_per_world;
-            let timer_visible_at_zoom = vp.scale >= TIMER_VISIBILITY_MIN_SCALE;
-            let cooldown_timer_visible = timer_visible_at_zoom
-                && state.is_fresh
-                && settings.show_countdown
-                && cooldown_px >= DYNAMIC_COOLDOWN_MIN_RENDERED_PX;
-            let any_time_format =
-                settings.show_countdown || settings.granular_map_time || settings.compound_map_time;
-            let show_dynamic_time = timer_visible_at_zoom
-                && any_time_format
-                && !cooldown_timer_visible
-                && time_px >= DYNAMIC_TIME_MIN_RENDERED_PX;
-            let has_timer_line = cooldown_timer_visible || show_dynamic_time;
-
-            let mut static_name_bottom = static_name_bottom_bound(
-                true,
-                settings.show_names,
-                ww,
-                hh,
-                cy,
-                px_per_world,
-                static_tag_scale,
-                static_name_scale,
+            let layout = timer_layout(
+                ct,
+                settings,
+                vp.scale,
+                sizing,
+                state.is_fresh,
+                detail_layout_alpha,
                 resource_icons_visible,
             );
-            if is_hq
-                && let Some(hq_label_bottom) =
-                    hq_static_label_bottom(ct, settings, hq, px_per_world)
-            {
-                static_name_bottom = Some(
-                    static_name_bottom
-                        .map_or(hq_label_bottom, |bottom| bottom.max(hq_label_bottom)),
-                );
-            }
-            let compact_bottom_y = cy + tag_size / 2.0 - label_lift;
-            let mut content_bottom_y = compact_bottom_y;
-            if has_timer_line {
-                let stacked_total_h = tag_size + detail_size + time_size + line_gap * 2.0;
-                let stacked_top_y = cy - stacked_total_h / 2.0 - label_lift;
-                let mut time_y =
-                    stacked_top_y + tag_size + line_gap + detail_size + line_gap + time_size / 2.0;
-                if let Some(name_bottom_y) = static_name_bottom {
-                    let min_time_y = name_bottom_y + time_size * 0.5 + line_gap * 0.8;
-                    time_y = time_y.max(min_time_y);
-                }
-                let stacked_bottom_y = time_y + time_size / 2.0;
-                content_bottom_y =
-                    lerp_f32(compact_bottom_y, stacked_bottom_y, detail_layout_alpha);
-            }
-            if let Some(name_bottom_y) = static_name_bottom {
-                content_bottom_y = content_bottom_y.max(name_bottom_y + line_gap * 0.6);
-            }
-            let cooldown_anchor_y =
-                content_bottom_y + cooldown_size / 2.0 + lerp_f32(3.0, 4.0, detail_layout_alpha);
 
             // Keep resource icons on the same world-space sizing model as the text overlays.
             let icon_size_world = compute_resource_icon_size_world(icon_scale);
             let icon_gap_world = icon_size_world * 1.3;
             let icon_offset_world = lerp_f32(3.0, 4.0, detail_layout_alpha).max(0.0);
-            let base_icon_y = if cooldown_timer_visible {
-                cooldown_anchor_y + cooldown_size / 2.0 + icon_size_world / 2.0 + icon_offset_world
+            let cooldown_height = if layout.cooldown_y.is_some() {
+                sizing.cooldown_size + icon_offset_world
             } else {
-                content_bottom_y + icon_size_world / 2.0 + icon_offset_world
+                0.0
             };
+            let base_icon_y =
+                layout.bottom + cooldown_height + icon_size_world * 0.5 + icon_offset_world;
             let icon_y = match compute_resource_icon_center_y_world(
                 loc.top() as f32,
                 hh,
@@ -3995,46 +2075,8 @@ impl GpuRenderer {
             }
         }
 
-        let instances = renderer.instances_buf.as_slice();
-        Self::upload_icon_buffer(
-            &self.device,
-            &self.queue,
-            instances,
-            &mut renderer.instance_buffer,
-            &mut renderer.instance_count,
-            &mut renderer.instance_capacity,
-        );
+        renderer.mesh.upload(&renderer.instances_buf);
         next_change_secs
-    }
-
-    fn update_connection_vertices(
-        &mut self,
-        territories: &ClientTerritoryMap,
-        settings: &RenderSettings,
-    ) -> u64 {
-        self.connection_mesh.rebuild(territories, settings);
-        self.connection_lines
-            .upload(&self.device, &self.queue, &self.connection_mesh.lines)
-            + self.connection_triangles.upload(
-                &self.device,
-                &self.queue,
-                &self.connection_mesh.triangles,
-            )
-    }
-
-    fn draw_icons(&self, pass: &mut wgpu::RenderPass<'_>, stats: &mut DrawStats) {
-        if let Some(icon_renderer) = self.icon_renderer.as_ref()
-            && icon_renderer.instance_count > 0
-        {
-            pass.set_pipeline(&icon_renderer.pipeline);
-            pass.set_bind_group(0, &self.viewport_bind_group, &[]);
-            pass.set_bind_group(1, &icon_renderer.bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, icon_renderer.instance_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..6, 0, 0..icon_renderer.instance_count);
-            stats.draw();
-        }
     }
 
     /// Draws a frame, first rebuilding the cached layers named in `rebuild`.
@@ -4047,38 +2089,25 @@ impl GpuRenderer {
         let w = self.width as f32 / self.dpr;
         let h = self.height as f32 / self.dpr;
 
-        let tiles_pending =
-            self.terrain
-                .sync(&self.device, &self.queue, &self.webgl_context, frame.tiles);
-        let Some(next_refresh) = self.rebuild_layers(frame, rebuild, &mut stats) else {
-            // Fail closed: map rendering requires the GPU text pipeline.
-            return FrameOutcome::default();
+        let tiles_pending = self.terrain.sync(&self.device, frame.tiles);
+        let next_refresh = self.rebuild_layers(frame, rebuild, &mut stats);
+        let viewport = ViewportUniform {
+            offset: [vp.offset_x as f32, vp.offset_y as f32],
+            scale: vp.scale as f32,
+            time: self.shader_time(now),
+            resolution: [w, h],
+            cooldown: self.cooldown_uniform(frame),
+            interaction: self.interaction(frame),
+            territory: {
+                let (fade, solid) = frame.settings.territory_fill();
+                [fade, solid]
+            },
+            dpr: self.dpr,
+            y_flip: CANVAS_Y_FLIP,
         };
-
-        // After the rebuild: the hover and selection indices must point into the instances
-        // this frame draws, which new territory data may have reordered.
-        self.queue.write_buffer(
-            &self.viewport_buffer,
-            0,
-            bytemuck::cast_slice(&[ViewportUniform {
-                offset: [vp.offset_x as f32, vp.offset_y as f32],
-                scale: vp.scale as f32,
-                time: self.shader_time(now),
-                resolution: [w, h],
-                cooldown: self.cooldown_uniform(frame),
-                interaction: self.interaction(frame),
-                territory: {
-                    let (fade, solid) = frame.settings.territory_fill();
-                    [fade, solid]
-                },
-                dpr: self.dpr,
-                y_flip: CANVAS_Y_FLIP,
-            }]),
-        );
-        stats.bytes_uploaded += std::mem::size_of::<ViewportUniform>() as u64;
         // A pulse asks for frames only while some cooldown is in its final seconds. The ends
         // are looked at, and built, only when a pulse is possible at all.
-        let pulsing = self.cooldown_uniform(frame)[1] as u32 & COOLDOWN_PULSE != 0
+        let pulsing = viewport.cooldown[1] as u32 & COOLDOWN_PULSE != 0
             && self
                 .cooldown_ends
                 .get(
@@ -4097,246 +2126,79 @@ impl GpuRenderer {
             next_refresh,
         };
 
-        // Pre-compute glow uniforms and write buffers BEFORE the render pass
-        // to avoid pipeline stalls from mid-pass buffer writes on WebGL2/glow.
-        let (draw_sel_glow, draw_hov_glow) = self.write_glow_uniforms(frame, &mut stats);
-        let draw_markers = self.prepare_markers(frame, &mut stats);
-        let draw_overlay = self.prepare_overlay(frame, &mut stats);
-        let draw_connections = self.write_connection_projection(frame, &mut stats);
-
-        let view = self.canvas_view();
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("render-encoder"),
+        let projection = ConnectionProjection::new(frame.settings, vp.scale);
+        if projection.visible() && (self.lines.count > 0 || self.triangles.count > 0) {
+            stats.bytes_uploaded += self.projection.write(&ConnectionProjectionUniform {
+                world_per_px: projection.world_per_px,
+                fade: projection.fade,
+                _pad: [0.; 2],
             });
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.047,
-                            g: 0.055,
-                            b: 0.090,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-
-            // Draw tiles
-            if !frame.tiles.is_empty() {
-                pass.set_pipeline(&self.tile_pipeline);
-                pass.set_bind_group(0, &self.viewport_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                let mut bound = TilePipeline::Rgba;
-                let mut atlas_drawn = false;
-
-                for tile in frame.tiles {
-                    // The atlas's tiles go in one draw, at the first of them in draw order.
-                    if self.terrain.in_atlas(tile.id) {
-                        if !atlas_drawn && let Some(bind_group) = self.terrain.atlas_bind_group() {
-                            atlas_drawn = true;
-                            bound = TilePipeline::Atlas;
-                            pass.set_pipeline(&self.terrain_atlas_pipeline);
-                            pass.set_bind_group(1, bind_group, &[]);
-                            pass.draw_indexed(0..6, 0, 0..1);
-                            stats.tile_draw();
-                        }
-                        continue;
+        }
+        let device = &self.device;
+        let gl = &device.gl;
+        device.canvas(self.width, self.height);
+        gl.enable(Gl::BLEND);
+        gl.clear_color(0.047, 0.055, 0.090, 1.);
+        gl.clear(Gl::COLOR_BUFFER_BIT);
+        stats.bytes_uploaded += self.viewport.write(&viewport);
+        self.viewport.bind(0);
+        self.terrain.draw(
+            device,
+            frame.tiles,
+            |[x, y, tw, th]| {
+                if let Some((x1, y1, x2, y2)) = frame.territory_bounds {
+                    let margin = 300.;
+                    if f64::from(x + tw) < x1 - margin
+                        || f64::from(y + th) < y1 - margin
+                        || f64::from(x) > x2 + margin
+                        || f64::from(y) > y2 + margin
+                    {
+                        return false;
                     }
-                    let Some(tile_tex) = self.terrain.texture(tile.id) else {
-                        continue;
-                    };
-
-                    let [x1, z1, tw, th] = tile_tex.rect;
-                    let x2 = x1 + tw;
-                    let z2 = z1 + th;
-
-                    // World bounds culling
-                    if let Some((bx1, by1, bx2, by2)) = frame.territory_bounds {
-                        let margin = 300.0;
-                        if (x2 as f64) < bx1 - margin
-                            || (x1 as f64) > bx2 + margin
-                            || (z2 as f64) < by1 - margin
-                            || (z1 as f64) > by2 + margin
-                        {
-                            continue;
-                        }
-                    }
-
-                    // Frustum cull + screen-size cull (skip tiles smaller than 4px)
-                    let sx = x1 * vp.scale as f32 + vp.offset_x as f32;
-                    let sy = z1 * vp.scale as f32 + vp.offset_y as f32;
-                    let sw = tw * vp.scale as f32;
-                    let sh = th * vp.scale as f32;
-                    if sx + sw < 0.0 || sy + sh < 0.0 || sx > w || sy > h {
-                        continue;
-                    }
-                    // Skip tiles smaller than 4px on screen — saves draw calls
-                    // and texture bandwidth at extreme zoom-out
-                    if sw < 4.0 || sh < 4.0 {
-                        continue;
-                    }
-
-                    let wanted = TilePipeline::of(tile_tex);
-                    if wanted != bound {
-                        bound = wanted;
-                        pass.set_pipeline(self.tile_pipeline_for(wanted));
-                    }
-                    pass.set_bind_group(1, &tile_tex.bind_group, &[]);
-                    pass.draw_indexed(0..6, 0, 0..1);
-                    stats.tile_draw();
                 }
+                let sx = x * viewport.scale + viewport.offset[0];
+                let sy = y * viewport.scale + viewport.offset[1];
+                let sw = tw * viewport.scale;
+                let sh = th * viewport.scale;
+                sx + sw >= 0. && sy + sh >= 0. && sx <= w && sy <= h && sw >= 4. && sh >= 4.
+            },
+            &mut stats,
+        );
+        self.draw_world(projection.visible(), &mut stats);
+        self.draw_glows(frame, &mut stats);
+        let claims = frame.settings.show_claim_labels && claim_label_zoom_active(vp.scale);
+        if claims {
+            self.draw_icons(&mut stats);
+        }
+        for layer in [&self.static_labels, &self.dynamic_labels] {
+            if layer.count == 0 {
+                continue;
             }
-
-            // Draw territory fills + borders (instanced)
-            if self.instance_count > 0 {
-                pass.set_pipeline(&self.territory_pipeline);
-                pass.set_bind_group(0, &self.viewport_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..6, 0, 0..self.instance_count);
+            for (program, mask) in &self.text.masks {
+                program.bind();
+                mask.bind(0);
+                layer.draw_instances();
                 stats.draw();
             }
-
-            if draw_connections && self.connection_lines.count > 0 {
-                pass.set_pipeline(&self.connection_pipeline);
-                pass.set_bind_group(0, &self.viewport_bind_group, &[]);
-                pass.set_bind_group(1, &self.connection_projection_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.connection_lines.buffer.slice(..));
-                pass.draw(0..self.connection_lines.count, 0..1);
-                stats.draw();
-            }
-            if draw_connections && self.connection_triangles.count > 0 {
-                pass.set_pipeline(&self.connection_fill_pipeline);
-                pass.set_bind_group(0, &self.viewport_bind_group, &[]);
-                pass.set_bind_group(1, &self.connection_projection_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.connection_triangles.buffer.slice(..));
-                pass.draw(0..self.connection_triangles.count, 0..1);
-                stats.draw();
-            }
-
-            // Glow draws — uniforms already written before pass to avoid
-            // pipeline stalls from mid-pass buffer writes on WebGL2/glow
-            if draw_sel_glow || draw_hov_glow {
-                pass.set_pipeline(&self.glow_pipeline);
-                pass.set_bind_group(0, &self.viewport_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-
-                if draw_sel_glow {
-                    pass.set_bind_group(1, &self.glow_bind_group_sel, &[]);
-                    pass.draw_indexed(0..6, 0, 0..1);
-                    stats.draw();
-                }
-
-                if draw_hov_glow {
-                    pass.set_bind_group(1, &self.glow_bind_group_hov, &[]);
-                    pass.draw_indexed(0..6, 0, 0..1);
-                    stats.draw();
-                }
-            }
-
-            // A claim spans several territories. Keep the letters and their outline
-            // above resource icons wherever the two cross.
-            let claim_labels =
-                frame.settings.show_claim_labels && claim_label_zoom_active(vp.scale);
-            if claim_labels {
-                self.draw_icons(&mut pass, &mut stats);
-            }
-
-            if let Some(text_renderer) = self.text_renderer.as_ref() {
-                pass.set_bind_group(0, &self.viewport_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-
-                // Each layer's halos under all of its fills.
-                for layer in [&text_renderer.static_layer, &text_renderer.dynamic_layer] {
-                    if layer.count == 0 {
-                        continue;
-                    }
-                    pass.set_vertex_buffer(1, layer.buffer.slice(..));
-                    for (pipeline, bind_group) in [
-                        (&text_renderer.halo_pipeline, &text_renderer.halo_bind_group),
-                        (&text_renderer.fill_pipeline, &text_renderer.fill_bind_group),
-                    ] {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(1, bind_group, &[]);
-                        pass.draw_indexed(0..6, 0, 0..layer.count);
-                        stats.draw();
-                    }
-                }
-            }
-
-            if !claim_labels {
-                self.draw_icons(&mut pass, &mut stats);
-            }
+        }
+        if !claims {
+            self.draw_icons(&mut stats);
         }
 
         if let Some(layout) = frame.minimap {
-            self.ensure_minimap_terrain(&mut encoder, layout, frame.tiles, &mut stats);
-            self.draw_minimap(
-                &mut encoder,
-                &view,
-                layout,
-                frame,
-                draw_connections,
-                &mut stats,
-            );
+            self.draw_minimap(layout, frame, viewport, projection.visible(), &mut stats);
         } else {
-            // A hidden minimap keeps no terrain image; showing it again bakes a fresh one.
-            self.minimap_terrain = None;
+            self.minimap = None;
         }
-
-        // Map Intel symbols, their names and teammates sit above the map and the minimap,
-        // in that order, with the main projection and without the minimap's scissor.
-        if draw_markers || draw_overlay {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("overlay-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            let mut draws = 0;
-            if draw_markers && let Some(markers) = self.marker_renderer.as_ref() {
-                draws += markers.draw(
-                    &mut pass,
-                    &self.viewport_bind_group,
-                    &self.vertex_buffer,
-                    &self.index_buffer,
-                );
-            }
-            if draw_overlay && let Some(overlay) = self.overlay_renderer.as_ref() {
-                draws += overlay.draw(
-                    &mut pass,
-                    &self.viewport_bind_group,
-                    &self.vertex_buffer,
-                    &self.index_buffer,
-                );
-            }
-            for _ in 0..draws {
-                stats.draw();
-            }
+        stats.bytes_uploaded += self.markers.sync(frame.markers);
+        if self
+            .markers
+            .prepare(vp, (f64::from(w), f64::from(h)), self.dpr)
+        {
+            stats.draw_calls += self.markers.draw();
         }
-
-        // The browser shows the canvas's framebuffer once this frame's callback returns.
-        self.queue.submit(std::iter::once(encoder.finish()));
+        stats.bytes_uploaded += self.overlay.sync(&self.device, frame, self.dpr);
+        stats.draw_calls += self.overlay.draw();
         let frame_cpu_ms = (js_sys::Date::now() - now).max(0.0);
         let fps_estimate = if self.last_render_time_ms > 0.0 {
             let dt = (now - self.last_render_time_ms).max(0.0001);
@@ -4345,18 +2207,15 @@ impl GpuRenderer {
             0.0
         };
         self.last_render_time_ms = now;
-        let text_instances = self
-            .text_renderer
-            .as_ref()
-            .map(|text| text.static_layer.count + text.dynamic_layer.count)
-            .unwrap_or(0);
+
+        let text_instances = self.static_labels.count + self.dynamic_labels.count;
         self.frame_metrics = FrameMetrics {
             frame_cpu_ms,
             draw_calls: stats.draw_calls,
             tile_draw_calls: stats.tile_draw_calls,
             bytes_uploaded: stats.bytes_uploaded,
             resolution_scale: self.dpr,
-            territory_instances: self.instance_count,
+            territory_instances: self.territories.count,
             text_instances,
             fps_estimate,
         };
@@ -4364,70 +2223,63 @@ impl GpuRenderer {
         outcome
     }
 
-    /// Writes the connection spread and fade for this frame's main camera scale, when they
-    /// changed; returns whether connections show at all.
-    fn write_connection_projection(&mut self, frame: &Frame, stats: &mut DrawStats) -> bool {
-        let projection = ConnectionProjection::new(frame.settings, frame.camera.scale);
-        let uniform = ConnectionProjectionUniform {
-            world_per_px: projection.world_per_px,
-            fade: projection.fade,
-            _pad: [0.0; 2],
-        };
-        if self.connection_projection != Some(uniform) {
-            self.queue.write_buffer(
-                &self.connection_projection_buffer,
-                0,
-                bytemuck::bytes_of(&uniform),
-            );
-            stats.bytes_uploaded += std::mem::size_of::<ConnectionProjectionUniform>() as u64;
-            self.connection_projection = Some(uniform);
+    fn draw_world(&self, connections: bool, stats: &mut DrawStats) {
+        if self.territories.count > 0 {
+            self.territory.bind();
+            self.territories.draw_instances();
+            stats.draw();
         }
-        projection.visible()
+        if connections {
+            self.connection.bind();
+            self.projection.bind(1);
+            for (mesh, mode) in [(&self.lines, Gl::LINES), (&self.triangles, Gl::TRIANGLES)] {
+                if mesh.count > 0 {
+                    mesh.draw(mode);
+                    stats.draw();
+                }
+            }
+        }
     }
 
-    /// Uploads a new marker set and this frame's marker sizes, before the render pass.
-    /// Returns whether any marker shows.
-    fn prepare_markers(&mut self, frame: &Frame, stats: &mut DrawStats) -> bool {
-        if frame.markers.is_none() && self.marker_renderer.is_none() {
-            return false;
+    fn draw_icons(&self, stats: &mut DrawStats) {
+        if let Some(icons) = self.icon_renderer.as_ref().filter(|i| i.mesh.count > 0) {
+            self.icon.bind();
+            icons.texture.bind(0);
+            icons.mesh.draw_instances();
+            stats.draw();
         }
-        let markers = self.marker_renderer.get_or_insert_with(|| {
-            GpuMarkerRenderer::new(
-                &self.device,
-                self.format,
-                &self.viewport_bind_group_layout,
-                &Self::quad_vertex_layout(),
-            )
-        });
-        stats.bytes_uploaded += markers.sync(&self.device, &self.queue, frame.markers);
-        let css_size = (
-            f64::from(self.width) / f64::from(self.dpr),
-            f64::from(self.height) / f64::from(self.dpr),
-        );
-        markers.prepare(&self.queue, frame.camera, css_size, self.dpr)
     }
 
-    /// Brings the host overlays up to date, before the render pass. Returns whether any of
-    /// them draws.
-    fn prepare_overlay(&mut self, frame: &Frame, stats: &mut DrawStats) -> bool {
-        if frame.site_labels.is_none()
-            && frame.war_plates.is_none()
-            && frame.teammates.is_none()
-            && self.overlay_renderer.is_none()
-        {
-            return false;
+    fn draw_glows(&self, frame: &Frame, stats: &mut DrawStats) {
+        let hovered = frame.hovered.filter(|name| frame.selected != Some(*name));
+        for (name, selected) in [(frame.selected, true), (hovered, false)] {
+            let Some(ct) = name.and_then(|name| frame.territories.get(name)) else {
+                continue;
+            };
+            let loc = &ct.territory.location;
+            let (r, g, b) = ct.guild_color;
+            let [r, g, b] = [r, g, b].map(|v| f32::from(v) / 255.);
+            let pad = (if selected { 8.0 } else { 5.0 }) / frame.camera.scale as f32;
+            self.glow.bind();
+            stats.bytes_uploaded += self.glow_params.write(&GlowUniform {
+                rect: [
+                    loc.left() as f32 - pad,
+                    loc.top() as f32 - pad,
+                    loc.width() as f32 + 2. * pad,
+                    loc.height() as f32 + 2. * pad,
+                ],
+                glow_color: [r, g, b, if selected { 0.35 } else { 0.25 }],
+                expand: if selected { 6. } else { 5. },
+                falloff: if selected { 0.03 } else { 0.035 },
+                ring_width: if selected { 1.5 } else { 1. },
+                fill_tint_alpha: if selected { 0.02 } else { 0. },
+                fill_tint_rgb: [r, g, b],
+                _pad: 0.,
+            });
+            self.glow_params.bind(1);
+            self.device.quad();
+            stats.draw();
         }
-        let overlay = self.overlay_renderer.get_or_insert_with(|| {
-            GpuOverlayRenderer::new(
-                &self.device,
-                self.webgl_context.clone(),
-                self.format,
-                &self.viewport_bind_group_layout,
-                &Self::quad_vertex_layout(),
-            )
-        });
-        stats.bytes_uploaded += overlay.sync(&self.device, &self.queue, frame, self.dpr);
-        overlay.has_instances()
     }
 
     /// Seconds since init, as the shaders' animation clock.
@@ -4464,482 +2316,176 @@ impl GpuRenderer {
         [self.shader_reference_time(frame.clock_secs), flags as f32]
     }
 
-    /// Rebuilds the requested cached layers, plus any whose GPU resources had to be
-    /// recreated. `None` when the text pipeline cannot be created.
     fn rebuild_layers(
         &mut self,
         frame: &Frame,
         mut rebuild: Rebuild,
         stats: &mut DrawStats,
-    ) -> Option<NextRefresh> {
+    ) -> NextRefresh {
         let settings = frame.settings;
-        let vp = frame.camera;
-
-        // A glyph atlas for another font invalidates every text layout built from it.
-        if self.text_renderer.is_none() || self.text_readable_font != settings.readable_font {
-            self.text_readable_font = settings.readable_font;
-            self.text_renderer = None;
-            if !self.ensure_text_renderer() {
-                return None;
-            }
+        let camera = frame.camera;
+        let coverage = &frame.label_coverage;
+        if (self.font_dirty || self.text.readable != settings.readable_font)
+            && let Some(text) = Self::build_glyph_atlas(&self.device.gl, settings.readable_font)
+        {
+            self.text = text;
+            self.font_dirty = false;
             rebuild.static_labels = true;
             rebuild.dynamic_labels = true;
         }
-        if self.supports_gpu_icons
-            && self.icon_renderer.is_none()
+        if self.icon_renderer.is_none()
             && let Some(icons) = frame.icons
-            && self.ensure_icon_renderer(icons)
         {
+            self.icon_renderer = Self::init_icon_renderer(&self.device, icons);
             rebuild.icons = true;
         }
-
-        // Animation colour interpolation is GPU-side; instances only change with the data.
         if rebuild.territories {
             self.update_instances(frame);
-            stats.bytes_uploaded +=
-                (self.instance_count as u64) * std::mem::size_of::<TerritoryInstance>() as u64;
+            stats.bytes_uploaded += size_of_val(self.instances_buf.as_slice()) as u64;
         }
         if rebuild.connections {
-            stats.bytes_uploaded += self.update_connection_vertices(frame.territories, settings);
+            self.connection_mesh.rebuild(frame.territories, settings);
+            stats.bytes_uploaded += self.lines.upload(&self.connection_mesh.lines);
+            stats.bytes_uploaded += self.triangles.upload(&self.connection_mesh.triangles);
         }
-        let text_bytes = |text: Option<&GpuTextRenderer>, dynamic: bool| {
-            text.map_or(0, |text| {
-                let layer = if dynamic {
-                    &text.dynamic_layer
-                } else {
-                    &text.static_layer
-                };
-                u64::from(layer.count) * std::mem::size_of::<TextInstance>() as u64
-            })
-        };
         if rebuild.static_labels {
             self.update_static_text_instances(
                 frame.territories,
                 frame.territory_revision,
-                vp,
-                &frame.label_coverage,
+                camera,
+                coverage,
                 settings,
             );
-            stats.bytes_uploaded += text_bytes(self.text_renderer.as_ref(), false);
+            stats.bytes_uploaded += size_of_val(self.glyph_instances.as_slice()) as u64;
         }
-        let mut next_refresh = NextRefresh::default();
+        let mut next = NextRefresh::default();
         if rebuild.dynamic_labels {
-            next_refresh.dynamic_labels = Some(self.update_dynamic_text_instances(
+            next.dynamic_labels = Some(self.update_dynamic_text_instances(
                 frame.territories,
-                vp,
-                &frame.label_coverage,
+                camera,
+                coverage,
                 settings,
                 frame.clock_secs,
             ));
-            stats.bytes_uploaded += text_bytes(self.text_renderer.as_ref(), true);
+            stats.bytes_uploaded += size_of_val(self.glyph_instances.as_slice()) as u64;
         }
-        let rebuilt_icons = rebuild.icons && self.icon_renderer.is_some();
-        if rebuilt_icons {
-            next_refresh.icons = Some(self.update_icon_instances(
+        if rebuild.icons && self.icon_renderer.is_some() {
+            next.icons = Some(self.update_icon_instances(
                 frame.territories,
-                vp,
-                &frame.label_coverage,
+                camera,
+                coverage,
                 settings,
                 frame.clock_secs,
             ));
-            if let Some(icon_renderer) = self.icon_renderer.as_ref() {
-                stats.bytes_uploaded += (icon_renderer.instance_count as u64)
-                    * std::mem::size_of::<IconInstance>() as u64;
+            if let Some(icons) = &self.icon_renderer {
+                stats.bytes_uploaded += size_of_val(icons.instances_buf.as_slice()) as u64;
             }
         }
-        Some(next_refresh)
+        next
     }
 
-    /// Writes the selection and hover glow uniforms; returns which glows to draw.
-    fn write_glow_uniforms(&mut self, frame: &Frame, stats: &mut DrawStats) -> (bool, bool) {
-        let vp = frame.camera;
-        let mut draw_sel_glow = false;
-        let mut draw_hov_glow = false;
-
-        if let Some(ct) = frame.selected.and_then(|name| frame.territories.get(name)) {
-            let loc = &ct.territory.location;
-            let (r, g, b) = ct.guild_color;
-            let expand_world = 8.0 / vp.scale as f32;
-            self.queue.write_buffer(
-                &self.glow_buffer_sel,
-                0,
-                bytemuck::cast_slice(&[GlowUniform {
-                    rect: [
-                        loc.left() as f32 - expand_world,
-                        loc.top() as f32 - expand_world,
-                        loc.width() as f32 + expand_world * 2.0,
-                        loc.height() as f32 + expand_world * 2.0,
-                    ],
-                    glow_color: [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 0.35],
-                    expand: 6.0,
-                    falloff: 0.03,
-                    ring_width: 1.5,
-                    fill_tint_alpha: 0.02,
-                    fill_tint_rgb: [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0],
-                    _pad: 0.0,
-                }]),
-            );
-            stats.bytes_uploaded += std::mem::size_of::<GlowUniform>() as u64;
-            draw_sel_glow = true;
-        }
-
-        if let Some(ct) = frame
-            .hovered
-            .filter(|hovered| frame.selected != Some(*hovered))
-            .and_then(|name| frame.territories.get(name))
-        {
-            let loc = &ct.territory.location;
-            let (r, g, b) = ct.guild_color;
-            let expand_world = 5.0 / vp.scale as f32;
-            self.queue.write_buffer(
-                &self.glow_buffer_hov,
-                0,
-                bytemuck::cast_slice(&[GlowUniform {
-                    rect: [
-                        loc.left() as f32 - expand_world,
-                        loc.top() as f32 - expand_world,
-                        loc.width() as f32 + expand_world * 2.0,
-                        loc.height() as f32 + expand_world * 2.0,
-                    ],
-                    glow_color: [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 0.25],
-                    expand: 5.0,
-                    falloff: 0.035,
-                    ring_width: 1.0,
-                    fill_tint_alpha: 0.0,
-                    fill_tint_rgb: [0.0, 0.0, 0.0],
-                    _pad: 0.0,
-                }]),
-            );
-            stats.bytes_uploaded += std::mem::size_of::<GlowUniform>() as u64;
-            draw_hov_glow = true;
-        }
-
-        (draw_sel_glow, draw_hov_glow)
-    }
-
-    /// Renders the minimap background and tiles into an image the size of the minimap,
-    /// unless the cached one still matches the layout and tile set.
-    ///
-    /// The image is drawn onto transparent black with the pipelines' usual blending, so it
-    /// holds premultiplied colour; compositing it with premultiplied blending gives the same
-    /// result as drawing the background and tiles straight onto the frame.
-    fn ensure_minimap_terrain(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        layout: MinimapLayout,
-        tiles: &[LoadedTile],
-        stats: &mut DrawStats,
-    ) {
-        if self.minimap_terrain.as_ref().is_some_and(|terrain| {
-            terrain.layout == layout && terrain.tiles_revision == self.terrain.revision()
-        }) {
-            return;
-        }
-
-        let [scissor_x, scissor_y, width, height] = layout.scissor;
-        let dpr = layout.device_pixel_ratio;
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("minimap-terrain-tex"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // The on-screen minimap projection, with the minimap's top-left pixel as origin.
-        self.queue.write_buffer(
-            &self.minimap_terrain_viewport_buffer,
-            0,
-            bytemuck::cast_slice(&[ViewportUniform {
-                offset: [
-                    layout.offset[0] - scissor_x as f32 / dpr,
-                    layout.offset[1] - scissor_y as f32 / dpr,
-                ],
-                scale: layout.scale,
-                time: 0.0,
-                resolution: [width as f32 / dpr, height as f32 / dpr],
-                cooldown: [0.0, 0.0],
-                interaction: NO_INTERACTION,
-                territory: FULL_TERRITORY,
-                dpr,
-                y_flip: TEXTURE_Y_FLIP,
-            }]),
-        );
-        let bg_color = [19.0 / 255.0, 22.0 / 255.0, 31.0 / 255.0, 0.88_f32];
-        let (wmx, wmy, wmxx, wmxy) = layout.world;
-        let pad = 200.0_f32;
-        let corner = |x: f64, y: f64, pad_x: f32, pad_y: f32| ConnectionVertex {
-            world_pos: [x as f32 + pad_x, y as f32 + pad_y],
-            color: bg_color,
-            offset_px: [0.0, 0.0],
-            spread_px: [0.0, 0.0],
-        };
-        let bg_vertices = [
-            corner(wmx, wmy, -pad, -pad),
-            corner(wmxx, wmy, pad, -pad),
-            corner(wmxx, wmxy, pad, pad),
-            corner(wmx, wmy, -pad, -pad),
-            corner(wmxx, wmxy, pad, pad),
-            corner(wmx, wmxy, -pad, pad),
-        ];
-        self.queue.write_buffer(
-            &self.minimap_bg_buffer,
-            0,
-            bytemuck::cast_slice(&bg_vertices),
-        );
-        stats.bytes_uploaded +=
-            (std::mem::size_of::<ViewportUniform>() + std::mem::size_of_val(&bg_vertices)) as u64;
-
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("minimap-terrain-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.connection_fill_pipeline);
-            pass.set_bind_group(0, &self.minimap_terrain_viewport_bind_group, &[]);
-            pass.set_bind_group(1, &self.neutral_projection_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.minimap_bg_buffer.slice(..));
-            pass.draw(0..6, 0..1);
-            stats.draw();
-
-            if !tiles.is_empty() {
-                pass.set_pipeline(&self.tile_pipeline);
-                pass.set_bind_group(0, &self.minimap_terrain_viewport_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                let mut bound = TilePipeline::Rgba;
-                let mut atlas_drawn = false;
-                for tile in tiles {
-                    if self.terrain.in_atlas(tile.id) {
-                        if !atlas_drawn && let Some(bind_group) = self.terrain.atlas_bind_group() {
-                            atlas_drawn = true;
-                            bound = TilePipeline::Atlas;
-                            pass.set_pipeline(&self.terrain_atlas_pipeline);
-                            pass.set_bind_group(1, bind_group, &[]);
-                            pass.draw_indexed(0..6, 0, 0..1);
-                            stats.tile_draw();
-                        }
-                        continue;
-                    }
-                    let Some(tile_tex) = self.terrain.texture(tile.id) else {
-                        continue;
-                    };
-                    let wanted = TilePipeline::of(tile_tex);
-                    if wanted != bound {
-                        bound = wanted;
-                        pass.set_pipeline(self.tile_pipeline_for(wanted));
-                    }
-                    pass.set_bind_group(1, &tile_tex.bind_group, &[]);
-                    pass.draw_indexed(0..6, 0, 0..1);
-                    stats.tile_draw();
-                }
-            }
-        }
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("minimap-blit-bg"),
-            layout: &self.minimap_blit_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.minimap_blit_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(self.terrain.sampler()),
-                },
-            ],
-        });
-        self.minimap_terrain = Some(MinimapTerrain {
-            layout,
-            tiles_revision: self.terrain.revision(),
-            bind_group,
-        });
-    }
-
-    /// Draws the minimap: cached terrain, then the live territories, connections and the
-    /// main view's outline.
     fn draw_minimap(
         &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
         layout: MinimapLayout,
         frame: &Frame,
-        draw_connections: bool,
+        main: ViewportUniform,
+        connections: bool,
         stats: &mut DrawStats,
     ) {
-        let Some(terrain) = self.minimap_terrain.as_ref() else {
-            return;
+        let [x, y, w, h] = layout.scissor;
+        let dpr = layout.device_pixel_ratio;
+        let device = &self.device;
+        let gl = &device.gl;
+        let mini = ViewportUniform {
+            offset: layout.offset,
+            scale: layout.scale,
+            territory: FULL_TERRITORY,
+            ..main
         };
-        let vp = frame.camera;
-        let w = self.width as f32 / self.dpr;
-        let h = self.height as f32 / self.dpr;
-        let [scissor_x, scissor_y, scissor_w, scissor_h] = layout.scissor;
-
-        self.queue.write_buffer(
-            &self.minimap_viewport_buffer,
-            0,
-            bytemuck::cast_slice(&[ViewportUniform {
-                offset: layout.offset,
-                scale: layout.scale,
-                time: self.shader_time(frame.now_ms),
-                resolution: [w, h],
-                cooldown: self.cooldown_uniform(frame),
-                interaction: self.interaction(frame),
-                territory: FULL_TERRITORY,
-                dpr: self.dpr,
-                y_flip: CANVAS_Y_FLIP,
-            }]),
-        );
-        // Clip-space rectangle of the minimap for the terrain blit, turned for the canvas as
-        // the other shaders turn their output (see `CANVAS_Y_FLIP`).
-        let (surface_w, surface_h) = (self.width as f32, self.height as f32);
-        let blit_rect = [
-            scissor_x as f32 / surface_w * 2.0 - 1.0,
-            (1.0 - scissor_y as f32 / surface_h * 2.0) * CANVAS_Y_FLIP,
-            (scissor_x + scissor_w) as f32 / surface_w * 2.0 - 1.0,
-            (1.0 - (scissor_y + scissor_h) as f32 / surface_h * 2.0) * CANVAS_Y_FLIP,
-        ];
-        self.queue.write_buffer(
-            &self.minimap_blit_buffer,
-            0,
-            bytemuck::cast_slice(&blit_rect),
-        );
-        stats.bytes_uploaded +=
-            (std::mem::size_of::<ViewportUniform>() + std::mem::size_of_val(&blit_rect)) as u64;
-
-        let (tl_wx, tl_wy) = vp.screen_to_world(0.0, 0.0);
-        let (br_wx, br_wy) = vp.screen_to_world(w as f64, h as f64);
-        let (world_min_x, world_min_y, world_max_x, world_max_y) = layout.world;
-        let world_min_x_f = world_min_x as f32;
-        let world_min_y_f = world_min_y as f32;
-        let world_max_x_f = world_max_x as f32;
-        let world_max_y_f = world_max_y as f32;
-        let left = (tl_wx.min(br_wx) as f32).clamp(world_min_x_f, world_max_x_f);
-        let right = (tl_wx.max(br_wx) as f32).clamp(world_min_x_f, world_max_x_f);
-        let top = (tl_wy.min(br_wy) as f32).clamp(world_min_y_f, world_max_y_f);
-        let bottom = (tl_wy.max(br_wy) as f32).clamp(world_min_y_f, world_max_y_f);
-        let color = [245.0 / 255.0, 197.0 / 255.0, 66.0 / 255.0, 0.95];
-        let corner = |x: f32, y: f32| ConnectionVertex {
-            world_pos: [x, y],
-            color,
-            offset_px: [0.0, 0.0],
-            spread_px: [0.0, 0.0],
+        let (x1, y1, x2, y2) = layout.world;
+        let quad = |x1: f32, y1: f32, x2: f32, y2: f32, color| {
+            [[x1, y1], [x2, y1], [x2, y2], [x1, y2]].map(|world| ConnectionVertex {
+                world,
+                color,
+                offset: [0.; 2],
+                spread: [0.; 2],
+            })
         };
-        let indicator_vertices = [
-            corner(left, top),
-            corner(right, top),
-            corner(right, top),
-            corner(right, bottom),
-            corner(right, bottom),
-            corner(left, bottom),
-            corner(left, bottom),
-            corner(left, top),
-        ];
-        let indicator_count = if right > left && bottom > top {
-            8u32
-        } else {
-            0u32
-        };
-        if indicator_count > self.minimap_indicator_capacity {
-            self.minimap_indicator_capacity = indicator_count.next_power_of_two();
-            self.minimap_indicator_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("minimap-indicator-vertex-buf"),
-                size: (self.minimap_indicator_capacity as u64)
-                    * std::mem::size_of::<ConnectionVertex>() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+        if self
+            .minimap
+            .as_ref()
+            .is_none_or(|m| m.layout != layout || m.tiles_revision != self.terrain.revision)
+        {
+            let Some(texture) = Texture::new(gl, (w, h), Gl::RGBA8, 1) else {
+                return;
+            };
+            device.target(&texture, 0);
+            gl.viewport(0, 0, w as i32, h as i32);
+            gl.clear_color(0., 0., 0., 0.);
+            gl.clear(Gl::COLOR_BUFFER_BIT);
+            stats.bytes_uploaded += self.viewport.write(&ViewportUniform {
+                offset: [
+                    layout.offset[0] - x as f32 / dpr,
+                    layout.offset[1] - y as f32 / dpr,
+                ],
+                resolution: [w as f32 / dpr, h as f32 / dpr],
+                y_flip: TEXTURE_Y_FLIP,
+                ..mini
+            });
+            self.connection.bind();
+            self.neutral.bind(1);
+            stats.bytes_uploaded += self.minimap_rect.upload(&quad(
+                x1 as f32 - 200.,
+                y1 as f32 - 200.,
+                x2 as f32 + 200.,
+                y2 as f32 + 200.,
+                [19. / 255., 22. / 255., 31. / 255., 0.88],
+            ));
+            self.minimap_rect.draw(Gl::TRIANGLE_FAN);
+            stats.draw();
+            self.terrain.draw(device, frame.tiles, |_| true, stats);
+            self.minimap = Some(MinimapTerrain {
+                layout,
+                tiles_revision: self.terrain.revision,
+                texture,
             });
         }
-        if indicator_count > 0 {
-            self.queue.write_buffer(
-                &self.minimap_indicator_buffer,
-                0,
-                bytemuck::cast_slice(&indicator_vertices),
-            );
-            stats.bytes_uploaded +=
-                (indicator_count as u64) * std::mem::size_of::<ConnectionVertex>() as u64;
-        }
-
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("minimap-pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        // The canvas's framebuffer counts rows from the bottom.
-        let scissor_bottom = self
-            .height
-            .saturating_sub(scissor_y.saturating_add(scissor_h));
-        pass.set_scissor_rect(scissor_x, scissor_bottom, scissor_w, scissor_h);
-
-        pass.set_pipeline(&self.minimap_blit_pipeline);
-        pass.set_bind_group(0, &terrain.bind_group, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..6, 0, 0..1);
+        let Some(terrain) = &self.minimap else { return };
+        let bottom = self.height.saturating_sub(y + h) as i32;
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+        gl.viewport(x as i32, bottom, w as i32, h as i32);
+        gl.enable(Gl::SCISSOR_TEST);
+        gl.scissor(x as i32, bottom, w as i32, h as i32);
+        self.blit.bind();
+        terrain.texture.bind(0);
+        device.blend(Gl::ONE);
+        device.quad();
         stats.draw();
-
-        if self.instance_count > 0 {
-            pass.set_pipeline(&self.territory_pipeline);
-            pass.set_bind_group(0, &self.minimap_viewport_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..6, 0, 0..self.instance_count);
+        device.blend(Gl::SRC_ALPHA);
+        device.canvas(self.width, self.height);
+        stats.bytes_uploaded += self.viewport.write(&mini);
+        self.draw_world(connections, stats);
+        let [width, height] = main.resolution;
+        let visible = frame.camera.visible(f64::from(width), f64::from(height));
+        let left = visible.left.max(x1);
+        let top = visible.top.max(y1);
+        let right = visible.right.min(x2);
+        let bottom = visible.bottom.min(y2);
+        if right > left && bottom > top {
+            self.connection.bind();
+            self.neutral.bind(1);
+            stats.bytes_uploaded += self.minimap_rect.upload(&quad(
+                left as f32,
+                top as f32,
+                right as f32,
+                bottom as f32,
+                [245. / 255., 197. / 255., 66. / 255., 0.95],
+            ));
+            self.minimap_rect.draw(Gl::LINE_LOOP);
             stats.draw();
         }
-
-        // The same mesh as the main map, spread and faded for the main camera's scale.
-        if draw_connections && self.connection_lines.count > 0 {
-            pass.set_pipeline(&self.connection_pipeline);
-            pass.set_bind_group(0, &self.minimap_viewport_bind_group, &[]);
-            pass.set_bind_group(1, &self.connection_projection_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.connection_lines.buffer.slice(..));
-            pass.draw(0..self.connection_lines.count, 0..1);
-            stats.draw();
-        }
-        if draw_connections && self.connection_triangles.count > 0 {
-            pass.set_pipeline(&self.connection_fill_pipeline);
-            pass.set_bind_group(0, &self.minimap_viewport_bind_group, &[]);
-            pass.set_bind_group(1, &self.connection_projection_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.connection_triangles.buffer.slice(..));
-            pass.draw(0..self.connection_triangles.count, 0..1);
-            stats.draw();
-        }
-
-        pass.set_pipeline(&self.connection_pipeline);
-        pass.set_bind_group(0, &self.minimap_viewport_bind_group, &[]);
-        pass.set_bind_group(1, &self.neutral_projection_bind_group, &[]);
-        pass.set_vertex_buffer(0, self.minimap_indicator_buffer.slice(..));
-        pass.draw(0..indicator_count, 0..1);
-        stats.draw();
+        gl.disable(Gl::SCISSOR_TEST);
+        stats.bytes_uploaded += self.viewport.write(&main);
     }
 }
 

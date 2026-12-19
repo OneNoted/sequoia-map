@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;

@@ -13,12 +13,14 @@
 
 use std::sync::Arc;
 
+use super::font_loaded;
+use super::gl::{self, Attribute::*, Device, Gl, Mesh, Program, Texture};
+use crate::frame::Frame;
+use crate::frame::InitError;
 use sequoia_map_engine::overlay_sizing::teammate_head_px;
 use sequoia_shared::war_board::{Ending, StageKind};
-use wasm_bindgen::JsCast;
-use web_sys::{HtmlCanvasElement, HtmlImageElement};
+use web_sys::HtmlImageElement;
 
-use crate::frame::Frame;
 use crate::overlay::{PlateLabel, Prepared, SiteLabels, Teammates, WarPlates, atlas_extent};
 
 /// The canvas overlays' font, which is kept: 10 CSS pixels of the monospace UI face.
@@ -115,11 +117,6 @@ struct OverlayInstance {
     kind: u32,
 }
 
-const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
-    1 => Float32x2, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4, 5 => Unorm8x4,
-    6 => Float32x2, 7 => Uint32
-];
-
 /// What one sprite is drawn from.
 enum SpriteSource<'a> {
     Text {
@@ -146,55 +143,34 @@ struct Sprite {
 
 /// One drawn layer: its atlas and instances.
 struct Layer {
-    bind_group: Option<wgpu::BindGroup>,
-    /// Kept alive for the bind group.
-    _atlas: Option<wgpu::Texture>,
+    atlas: Option<Texture>,
     sprites: Vec<Sprite>,
-    buffer: wgpu::Buffer,
-    capacity: u32,
-    count: u32,
+    mesh: Mesh,
 }
 
 impl Layer {
-    fn new(device: &wgpu::Device) -> Self {
-        Self {
-            bind_group: None,
-            _atlas: None,
+    fn new(device: &Device) -> Result<Self, InitError> {
+        Ok(Self {
+            atlas: None,
             sprites: Vec::new(),
-            buffer: allocate(device, 64),
-            capacity: 64,
-            count: 0,
-        }
+            mesh: device.instances(&[
+                Float(2),
+                Float(2),
+                Float(2),
+                Float(4),
+                Color,
+                Float(2),
+                Uint,
+            ])?,
+        })
     }
-
-    fn upload(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        instances: &[OverlayInstance],
-    ) -> u64 {
-        self.count = instances.len() as u32;
-        if instances.is_empty() {
-            return 0;
-        }
-        if self.count > self.capacity {
-            self.capacity = self.count.next_power_of_two();
-            self.buffer = allocate(device, self.capacity);
-        }
-        let bytes: &[u8] = bytemuck::cast_slice(instances);
-        queue.write_buffer(&self.buffer, 0, bytes);
-        bytes.len() as u64
-    }
-
     fn clear(&mut self) {
-        self.bind_group = None;
-        self._atlas = None;
+        self.atlas = None;
         self.sprites.clear();
-        self.count = 0;
+        self.mesh.count = 0;
     }
 }
 
-/// What a teammates atlas was baked from; positions do not change it.
 #[derive(Clone, PartialEq)]
 struct TeammateAtlasKey {
     faces: Vec<Option<HtmlImageElement>>,
@@ -211,12 +187,7 @@ fn teammate_edge(team: &Teammates, scale: f32, dpr: f32) -> u32 {
 }
 
 pub(super) struct GpuOverlayRenderer {
-    /// The WebGL2 context atlases upload through; see [`super::upload_external_image`].
-    webgl: web_sys::WebGl2RenderingContext,
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    params: wgpu::Buffer,
+    program: Program,
     sites: Layer,
     plates: Layer,
     teammates: Layer,
@@ -263,114 +234,12 @@ impl PlateGlyphs {
 }
 
 impl GpuOverlayRenderer {
-    pub(super) fn new(
-        device: &wgpu::Device,
-        webgl: web_sys::WebGl2RenderingContext,
-        format: wgpu::TextureFormat,
-        viewport_bind_group_layout: &wgpu::BindGroupLayout,
-        vertex_layout: &wgpu::VertexBufferLayout<'static>,
-    ) -> Self {
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("overlay-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        // Sprites are placed texel for pixel and faces are pixel art: no filtering, as the
-        // canvas overlays drew faces with image smoothing off.
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("overlay-sampler"),
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("overlay-params"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("overlay-shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("overlay.wgsl").into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("overlay-pl"),
-            bind_group_layouts: &[viewport_bind_group_layout, &bind_group_layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("overlay-pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[
-                    vertex_layout.clone(),
-                    wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<OverlayInstance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &INSTANCE_ATTRIBUTES,
-                    },
-                ],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        Self {
-            webgl,
-            pipeline,
-            bind_group_layout,
-            sampler,
-            params,
-            sites: Layer::new(device),
-            plates: Layer::new(device),
-            teammates: Layer::new(device),
+    pub fn new(device: &Device) -> Result<Self, InitError> {
+        Ok(Self {
+            program: Program::new(&device.gl, gl::OVERLAY_VS_MAIN, gl::OVERLAY_FS_MAIN)?,
+            sites: Layer::new(device)?,
+            plates: Layer::new(device)?,
+            teammates: Layer::new(device)?,
             sites_from: Prepared::new(),
             plates_from: Prepared::new(),
             teammates_from: Prepared::new(),
@@ -380,33 +249,25 @@ impl GpuOverlayRenderer {
             plate_glyphs: None,
             dpr: 0.0,
             pending_fonts: Vec::new(),
-        }
+        })
     }
 
     /// Brings every layer up to date with the frame's overlays and camera and the surface ratio;
     /// returns the bytes uploaded. Does nothing when nothing changed.
-    pub(super) fn sync(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        frame: &Frame,
-        dpr: f32,
-    ) -> u64 {
+    pub(super) fn sync(&mut self, device: &Device, frame: &Frame, dpr: f32) -> u64 {
         let (sites, plates, teammates) = (frame.site_labels, frame.war_plates, frame.teammates);
         let scale = frame.camera.scale as f32;
         let mut bytes = 0;
         if self.dpr != dpr {
             self.dpr = dpr;
-            queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&[dpr, 0.0, 0.0, 0.0]));
-            bytes += 16;
             // Sprites are baked for one ratio.
             self.invalidate_atlases();
         }
         if let Some(sites) = self.sites_from.update(sites) {
-            bytes += self.sync_sites(device, queue, sites);
+            bytes += self.sync_sites(device, sites);
         }
         if let Some(plates) = self.plates_from.update(plates) {
-            bytes += self.sync_plates(device, queue, plates);
+            bytes += self.sync_plates(device, plates);
         }
         // Heads keep their size on the map, so a zoom that changes it by a device pixel lays
         // the few teammates out again.
@@ -414,7 +275,7 @@ impl GpuOverlayRenderer {
             self.teammates_from.invalidate();
         }
         if let Some(teammates) = self.teammates_from.update(teammates) {
-            bytes += self.sync_teammates(device, queue, teammates, scale);
+            bytes += self.sync_teammates(device, teammates, scale);
         }
         bytes
     }
@@ -427,30 +288,25 @@ impl GpuOverlayRenderer {
         self.plate_glyphs = None;
     }
 
-    fn sync_plates(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        plates: Option<Arc<WarPlates>>,
-    ) -> u64 {
+    fn sync_plates(&mut self, device: &Device, plates: Option<Arc<WarPlates>>) -> u64 {
         let Some(plates) = plates.filter(|plates| !plates.plates.is_empty()) else {
             // The glyph atlas stays: it does not depend on which plates are shown.
-            self.plates.count = 0;
+            self.plates.mesh.count = 0;
             return 0;
         };
         let mut bytes = 0;
         if self.plate_glyphs.is_none() {
-            bytes += self.bake_plate_glyphs(device, queue);
+            bytes += self.bake_plate_glyphs(device);
         }
         let Some(glyphs) = self.plate_glyphs.as_ref() else {
-            self.plates.count = 0;
+            self.plates.mesh.count = 0;
             return bytes;
         };
         let instances = plate_instances(&plates, glyphs, f64::from(self.dpr));
-        bytes + self.plates.upload(device, queue, &instances)
+        bytes + self.plates.mesh.upload(&instances)
     }
 
-    fn bake_plate_glyphs(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> u64 {
+    fn bake_plate_glyphs(&mut self, device: &Device) -> u64 {
         let mut chars: Vec<char> = PlateLabel::WORDS
             .concat()
             .chars()
@@ -463,7 +319,7 @@ impl GpuOverlayRenderer {
         for art in [&HOURGLASS, &SWORDS, &CHECK, &CROSS, &STOP] {
             sources.push(SpriteSource::Pixels(art));
         }
-        let bytes = self.bake(device, queue, &sources, Which::Plates, PLATE_FONT_PX);
+        let bytes = self.bake(device, &sources, Which::Plates, PLATE_FONT_PX);
         let sprites = &self.plates.sprites;
         let [glyph_sprites @ .., hourglass, swords, check, cross, stop] = sprites.as_slice() else {
             return bytes;
@@ -496,12 +352,7 @@ impl GpuOverlayRenderer {
         bytes
     }
 
-    fn sync_sites(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        sites: Option<Arc<SiteLabels>>,
-    ) -> u64 {
+    fn sync_sites(&mut self, device: &Device, sites: Option<Arc<SiteLabels>>) -> u64 {
         let Some(sites) = sites else {
             self.sites.clear();
             return 0;
@@ -514,7 +365,7 @@ impl GpuOverlayRenderer {
                 rgb: label.rgb,
             })
             .collect();
-        let mut bytes = self.bake(device, queue, &sources, Which::Sites, FONT_PX);
+        let mut bytes = self.bake(device, &sources, Which::Sites, FONT_PX);
         let dpr = f64::from(self.dpr);
         let offset = (
             (SITE_LABEL_OFFSET.0 * dpr).round() as f32,
@@ -534,17 +385,11 @@ impl GpuOverlayRenderer {
                 kind: OverlayKind::Sprite as u32,
             })
             .collect();
-        bytes += self.sites.upload(device, queue, &instances);
+        bytes += self.sites.mesh.upload(&instances);
         bytes
     }
 
-    fn sync_teammates(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        team: Option<Arc<Teammates>>,
-        scale: f32,
-    ) -> u64 {
+    fn sync_teammates(&mut self, device: &Device, team: Option<Arc<Teammates>>, scale: f32) -> u64 {
         let Some(team) = team else {
             self.teammates.clear();
             self.teammate_atlas = None;
@@ -602,7 +447,7 @@ impl GpuOverlayRenderer {
                     }));
                 }
                 let font_px = names_px.map_or(FONT_PX, |px| f64::from(px) / dpr);
-                bytes += self.bake(device, queue, &sources, Which::Teammates, font_px);
+                bytes += self.bake(device, &sources, Which::Teammates, font_px);
                 if self.teammates.sprites.len() == sources.len() {
                     self.teammate_names_px = names_px;
                     break;
@@ -688,7 +533,7 @@ impl GpuOverlayRenderer {
                 });
             }
         }
-        bytes += self.teammates.upload(device, queue, &instances);
+        bytes += self.teammates.mesh.upload(&instances);
         bytes
     }
 
@@ -697,8 +542,7 @@ impl GpuOverlayRenderer {
     /// size by a CSS pixel; never otherwise per frame.
     fn bake(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        device: &Device,
         sources: &[SpriteSource],
         which: Which,
         font_px: f64,
@@ -710,7 +554,7 @@ impl GpuOverlayRenderer {
         if !font_loaded(font_css) && !self.pending_fonts.contains(&font_css) {
             self.pending_fonts.push(font_css);
         }
-        let max_side = device.limits().max_texture_dimension_2d;
+        let max_side = device.max_side;
         let baked = bake_atlas(
             sources,
             (font_px, font_family),
@@ -734,54 +578,27 @@ impl GpuOverlayRenderer {
             layer.clear();
             return 0;
         };
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("overlay-atlas"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            // External image copies require a render-attachment destination.
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
+
+        let gl = &device.gl;
+        let texture = Texture::new(gl, (width, height), Gl::RGBA8, 1).filter(|_| {
+            gl.tex_sub_image_2d_with_u32_and_u32_and_image_data(
+                Gl::TEXTURE_2D,
+                0,
+                0,
+                0,
+                Gl::RGBA,
+                Gl::UNSIGNED_BYTE,
+                &image,
+            )
+            .is_ok()
         });
-        super::upload_external_image(
-            queue,
-            &texture,
-            wgpu::ExternalImageSource::ImageData(image),
-            size,
-            &self.webgl,
-            false,
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        layer.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("overlay-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.params.as_entire_binding(),
-                },
-            ],
-        }));
-        layer._atlas = Some(texture);
+        if texture.is_none() {
+            layer.clear();
+            return 0;
+        }
+        layer.atlas = texture;
         layer.sprites = sprites;
-        4 * u64::from(size.width) * u64::from(size.height)
+        4 * u64::from(width) * u64::from(height)
     }
 
     /// A font an atlas was baked in before it loaded.
@@ -798,34 +615,17 @@ impl GpuOverlayRenderer {
         }
     }
 
-    /// Whether any layer has anything to draw this frame.
-    pub(super) fn has_instances(&self) -> bool {
-        self.sites.count > 0 || self.plates.count > 0 || self.teammates.count > 0
-    }
-
-    /// Draws site names, war plates, then teammates; returns the draw calls made.
-    pub(super) fn draw(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        viewport_bind_group: &wgpu::BindGroup,
-        quad_vertices: &wgpu::Buffer,
-        quad_indices: &wgpu::Buffer,
-    ) -> u32 {
+    pub fn draw(&self) -> u32 {
         let mut draws = 0;
         for layer in [&self.sites, &self.plates, &self.teammates] {
-            let Some(bind_group) = layer.bind_group.as_ref().filter(|_| layer.count > 0) else {
-                continue;
-            };
-            if draws == 0 {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, viewport_bind_group, &[]);
-                pass.set_vertex_buffer(0, quad_vertices.slice(..));
-                pass.set_index_buffer(quad_indices.slice(..), wgpu::IndexFormat::Uint16);
+            if let Some(texture) = layer.atlas.as_ref().filter(|_| layer.mesh.count > 0) {
+                if draws == 0 {
+                    self.program.bind();
+                }
+                texture.bind(0);
+                layer.mesh.draw_instances();
+                draws += 1;
             }
-            pass.set_bind_group(1, bind_group, &[]);
-            pass.set_vertex_buffer(1, layer.buffer.slice(..));
-            pass.draw_indexed(0..6, 0, 0..layer.count);
-            draws += 1;
         }
         draws
     }
@@ -1118,22 +918,6 @@ impl PlateMetrics {
     }
 }
 
-fn allocate(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
-    device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("overlay-instances"),
-        size: u64::from(capacity) * std::mem::size_of::<OverlayInstance>() as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
-}
-
-fn font_loaded(font: &str) -> bool {
-    web_sys::window()
-        .and_then(|window| window.document())
-        .and_then(|document| document.fonts().check(font).ok())
-        .unwrap_or(true)
-}
-
 /// Lays `sources` out in rows and draws them on a scratch canvas: text with the canvas
 /// overlays' fill and shadow, faces at their own size without smoothing. Returns the pixels
 /// and each source's sprite, or `None` when the document cannot provide a 2D canvas or a
@@ -1147,13 +931,7 @@ fn bake_atlas(
     if !(dpr.is_finite() && dpr > 0.0) {
         return None;
     }
-    let canvas = web_sys::window()?
-        .document()?
-        .create_element("canvas")
-        .ok()?
-        .dyn_into::<HtmlCanvasElement>()
-        .ok()?;
-    let ctx = super::get_2d_context(&canvas, true)?;
+    let (canvas, ctx) = super::atlas_canvas()?;
     let font = format!("{}px {font_family}", font_px * dpr);
     ctx.set_font(&font);
     // Device pixels per pixel-art cell: whole, so the art stays crisp.

@@ -64,12 +64,9 @@ pub struct FrameOutcome {
 
 /// The step of renderer initialization that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub enum InitStage {
     /// The canvas refused a graphics context.
     Surface,
-    Adapter,
-    Device,
     /// Buffers, textures and pipelines.
     Resources,
     TextRenderer,
@@ -79,8 +76,6 @@ impl InitStage {
     pub fn name(self) -> &'static str {
         match self {
             Self::Surface => "surface",
-            Self::Adapter => "adapter",
-            Self::Device => "device",
             Self::Resources => "resources",
             Self::TextRenderer => "text-renderer",
         }

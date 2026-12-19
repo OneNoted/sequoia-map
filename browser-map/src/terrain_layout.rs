@@ -8,8 +8,6 @@
 //! whole cells of [`CELL`] blocks, so each of its mip levels up to [`CELL_LEVEL`] holds every
 //! tile on whole texels, exactly as the tile's own mip chain would.
 
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-
 use sequoia_shared::MapTile;
 
 /// Blocks (and full-resolution texels) along a side of an atlas cell.

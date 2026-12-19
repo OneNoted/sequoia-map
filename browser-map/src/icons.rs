@@ -7,7 +7,6 @@ use web_sys::HtmlImageElement;
 use crate::assets::versioned_app_asset_url;
 
 #[derive(Clone)]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub struct ResourceAtlas {
     pub resource_image: HtmlImageElement,
     pub hq_crown_image: HtmlImageElement,

@@ -10,8 +10,6 @@
 //! by) and padded by repeating the last one. A test checks it against the tile images; run it
 //! with `SEQUOIA_WRITE_TILE_PALETTES=1` to rewrite it after the tiles change.
 
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-
 /// Colours in a palette.
 pub(crate) const PALETTE_LEN: usize = 256;
 const ENTRY_BYTES: usize = 2 + PALETTE_LEN * 4;

@@ -4,25 +4,6 @@
 // Per-instance data provides rect position/size, color, state flags, and animation params.
 // Color transition animations are computed GPU-side from encoded timing data.
 
-struct Viewport {
-    offset: vec2<f32>,
-    scale: f32,
-    time: f32,
-    resolution: vec2<f32>,
-    // The timer clock relative to init, and flags: 1 cooldowns show the fill, 2 it pulses.
-    cooldown: vec2<f32>,
-    // Instance indices of the hovered and selected territories, -1 for none.
-    interaction: vec4<i32>,
-    // The territory opacity: x fades the resting fill and border, y firms them toward opaque.
-    territory: vec2<f32>,
-    _dpr: f32,
-    // -1 when drawing into the canvas, 1 into a texture (see `ViewportUniform::y_flip`).
-    y_flip: f32,
-};
-
-@group(0) @binding(0)
-var<uniform> vp: Viewport;
-
 struct VertexInput {
     @location(0) quad_pos: vec2<f32>,
 };
@@ -54,12 +35,6 @@ struct VertexOutput {
     // 1.0 when this territory is hovered (x) or selected (y).
     @location(10) @interpolate(flat) highlight: vec2<f32>,
 };
-
-fn world_to_ndc(world_pos: vec2<f32>) -> vec4<f32> {
-    let screen = world_pos * vp.scale + vp.offset;
-    let ndc = screen / vp.resolution * 2.0 - 1.0;
-    return vec4<f32>(ndc.x, -ndc.y * vp.y_flip, 0.0, 1.0);
-}
 
 @vertex
 fn vs_main(

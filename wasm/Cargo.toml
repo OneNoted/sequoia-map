@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [dependencies]
+bytemuck = { version = "1", features = ["derive"] }
 sequoia-shared = { path = "../shared" }
 serde = { workspace = true }
 chrono = { workspace = true }

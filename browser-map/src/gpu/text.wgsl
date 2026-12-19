@@ -1,22 +1,6 @@
 // Dual-atlas text shader. Each glyph is drawn twice from one instance: `vs_halo` with the halo
 // atlas and colour, then `vs_fill` with the fill atlas and colour.
 
-struct Viewport {
-    offset: vec2<f32>,
-    scale: f32,
-    _time: f32,
-    resolution: vec2<f32>,
-    _cooldown: vec2<f32>,
-    _interaction: vec4<i32>,
-    _territory: vec2<f32>,
-    dpr: f32,
-    // -1 when drawing into the canvas, 1 into a texture (see `ViewportUniform::y_flip`).
-    y_flip: f32,
-};
-
-@group(0) @binding(0)
-var<uniform> vp: Viewport;
-
 @group(1) @binding(0)
 var glyph_texture: texture_2d<f32>;
 
@@ -54,8 +38,7 @@ fn glyph(in: VertexInput, color: vec4<f32>) -> VertexOutput {
     // slide with the map and keep one rasterization.
     let glyph_origin = (in.rect.xy * vp.scale + vp.offset) * vp.dpr;
     let screen = floor(glyph_origin + vec2<f32>(0.5, 0.5)) / vp.dpr + (world_pos - in.rect.xy) * vp.scale;
-    let ndc = screen / vp.resolution * 2.0 - 1.0;
-    out.clip_position = vec4<f32>(ndc.x, -ndc.y * vp.y_flip, 0.0, 1.0);
+    out.clip_position = screen_to_ndc(screen);
     out.uv = mix(in.uv_rect.xy, in.uv_rect.zw, in.quad_pos);
     out.color = color;
     return out;
@@ -70,4 +53,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let softness = clamp(base_softness + adaptive, 0.10, 0.22);
     let alpha = smoothstep(0.44 - softness, 0.44 + softness, sampled_alpha) * in.color.a;
     return vec4<f32>(in.color.rgb, alpha);
+}
+
+@fragment
+fn fs_readable_font(in: VertexOutput) -> @location(0) vec4<f32> {
+    let coverage = textureSample(glyph_texture, glyph_sampler, in.uv).a;
+    return vec4<f32>(in.color.rgb, smoothstep(0.0, 0.5, coverage) * in.color.a);
 }

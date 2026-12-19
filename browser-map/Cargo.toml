@@ -36,10 +36,17 @@ web-sys = { version = "0.3", features = [
     "Response",
     "TextMetrics",
     "WebGl2RenderingContext",
+    "WebGlBuffer",
+    "WebGlFramebuffer",
+    "WebGlProgram",
+    "WebGlShader",
+    "WebGlTexture",
+    "WebGlUniformLocation",
+    "WebGlVertexArrayObject",
+    "console",
     "WheelEvent",
     "Window",
 ] }
-wgpu = { version = "24.0", default-features = false, features = ["wgsl", "webgl"] }
 bytemuck = { version = "1", features = ["derive"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -48,6 +55,9 @@ js-sys = "0.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 gloo-net = "0.6"
+
+[build-dependencies]
+naga = { version = "24.0", features = ["wgsl-in", "glsl-out"] }
 
 [dev-dependencies]
 # Reads the tile images to check the palettes made from them.

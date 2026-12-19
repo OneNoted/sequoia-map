@@ -2,7 +2,7 @@
 
 A [Wynncraft](https://wynncraft.com/) guild territory map with live ownership,
 war overlays, historical playback and a claims editor. The API uses Axum and
-PostgreSQL; the browser apps use Leptos, WebAssembly and wgpu.
+PostgreSQL; the browser apps use Leptos, WebAssembly and WebGL2.
 
 Inspired by [Wynnmap](http://wynnmap.zatzou.com/) and
 [Avicia's map](https://www.avicia.info/map).
@@ -41,7 +41,7 @@ mise run verify      # every check: Clippy, all tests, CI lint and the release c
 - `client/`: live and history map UI.
 - `claims-client/`: claims editor.
 - `browser-map/`: the interactive map both clients mount: camera input, tiles,
-  live feed and the wgpu renderer.
+  live feed and the WebGL2 renderer.
 - `shared/`: types and calculations shared by the API, clients and gateway.
 - `wasm/`: UI-independent map engine (camera gestures, scene invalidation,
   layout math) shared by both clients and tested natively.

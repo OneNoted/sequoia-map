@@ -15,6 +15,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::BitOrAssign;
 
+use crate::claim_labels::{CLAIM_LABEL_FULL_NAME_MIN_SCALE, claim_label_zoom_active};
 use crate::settings::{ConnectionStyle, RenderSettings};
 use crate::territory::ClientTerritoryMap;
 use crate::viewport::{Viewport, WorldRect};
@@ -327,6 +328,9 @@ fn scale_change(previous: f64, scale: f64) -> Rebuild {
         // spacing and fade for the exact scale when it draws them.
         connections: false,
         static_labels: timers_toggled
+            || claim_label_zoom_active(previous) != claim_label_zoom_active(scale)
+            || (previous >= CLAIM_LABEL_FULL_NAME_MIN_SCALE)
+                != (scale >= CLAIM_LABEL_FULL_NAME_MIN_SCALE)
             || static_label_bucket(previous) != static_label_bucket(scale),
         // Timer text and icons honour on-screen pixel minimums at the exact scale.
         dynamic_labels: true,
@@ -502,6 +506,25 @@ mod tests {
             true,
         );
         assert!(crossed.static_labels && crossed.dynamic_labels && crossed.icons);
+    }
+
+    #[test]
+    fn crossing_claim_thresholds_refits_labels_even_on_a_tiny_zoom() {
+        let maximum = crate::claim_labels::CLAIM_LABEL_MAX_SCALE;
+        for (a, b) in [
+            (maximum, maximum + 0.0001),
+            (
+                CLAIM_LABEL_FULL_NAME_MIN_SCALE - 0.0001,
+                CLAIM_LABEL_FULL_NAME_MIN_SCALE,
+            ),
+        ] {
+            let mut planner = settled(a, 100, 200);
+            for scale in [b, a] {
+                let change = planner.plan(&at(scale), VIEW, &settings(), 100, true);
+                assert!(change.static_labels);
+                assert!(!change.territories && !change.connections);
+            }
+        }
     }
 
     #[test]

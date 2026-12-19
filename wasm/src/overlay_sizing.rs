@@ -60,7 +60,6 @@ pub struct FarZoomTagSizing {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DynamicLabelSizing {
-    pub small_timer_factor: f32,
     pub tag_size: f32,
     pub detail_size: f32,
     pub time_size: f32,
@@ -101,13 +100,7 @@ fn static_label_visible(ww: f32, hh: f32) -> bool {
 
 #[inline]
 fn dynamic_label_visible(sw: f32, sh: f32) -> bool {
-    if sw < 10.0 || sh < 8.0 {
-        return false;
-    }
-    if sw < 28.0 || sh < 18.0 {
-        return false;
-    }
-    true
+    sw >= 28.0 && sh >= 18.0
 }
 
 #[inline]
@@ -255,7 +248,6 @@ pub fn dynamic_label_sizing(
     dynamic_label_scale: f32,
     is_fresh: bool,
 ) -> DynamicLabelSizing {
-    let small_timer_factor = 0.0;
     let tag_size = DYNAMIC_TAG_SIZE_WORLD * dynamic_label_scale;
     let detail_size = DYNAMIC_DETAIL_SIZE_WORLD * dynamic_label_scale;
     let time_size_base = DYNAMIC_TIME_SIZE_WORLD * dynamic_label_scale;
@@ -268,7 +260,6 @@ pub fn dynamic_label_sizing(
     let line_gap = DYNAMIC_LINE_GAP_WORLD * dynamic_label_scale;
 
     DynamicLabelSizing {
-        small_timer_factor,
         tag_size,
         detail_size,
         time_size,

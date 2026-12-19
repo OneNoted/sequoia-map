@@ -1,32 +1,11 @@
 // Host overlays (Map Intel site names, war plates, teammates): instanced quads placed in
 // device pixels around world anchors, so prepared sprites land texel for pixel at any camera.
 
-struct Viewport {
-    offset: vec2<f32>,
-    scale: f32,
-    _time: f32,
-    resolution: vec2<f32>,
-    // Padding up to `y_flip`: the uniform's other fields, read only by other shaders.
-    _cooldown: vec2<f32>,
-    _interaction: vec4<i32>,
-    _territory: vec2<f32>,
-    _dpr: f32,
-    // -1 when drawing into the canvas, 1 into a texture (see `ViewportUniform::y_flip`).
-    y_flip: f32,
-};
-
-@group(0) @binding(0)
-var<uniform> vp: Viewport;
-
 @group(1) @binding(0)
 var atlas: texture_2d<f32>;
 
 @group(1) @binding(1)
 var atlas_sampler: sampler;
-
-// x: device pixels per CSS pixel.
-@group(1) @binding(2)
-var<uniform> params: vec4<f32>;
 
 // `OverlayKind` in overlay.rs.
 const SPRITE: u32 = 0u;
@@ -73,7 +52,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
         out.clip_position = vec4<f32>(-2.0, -2.0, 0.0, 1.0);
         return out;
     }
-    let dpr = params.x;
+    let dpr = vp.dpr;
     let anchor = floor((in.world * vp.scale + vp.offset) * dpr + vec2<f32>(0.5));
     let device = anchor + in.offset + in.quad_pos * in.size;
     let ndc = device / (vp.resolution * dpr) * 2.0 - 1.0;
@@ -96,7 +75,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(in.color.rgb * texel.rgb, texel.a * in.color.a);
     }
     // Canvas arc + fill + stroke: one device pixel of antialiasing on each edge.
-    let dpr = params.x;
+    let dpr = vp.dpr;
     let aa = 1.0 / dpr;
     let d = length(in.local) / dpr - DOT_RADIUS;
     let fill = clamp(0.5 - d / aa, 0.0, 1.0);

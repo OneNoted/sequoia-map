@@ -8,7 +8,7 @@ check to the change with the table in [docs/development.md](docs/development.md#
 
 The ingest gateway and `tools/xtask` (client builds, the dev watcher, releases) each have
 their own Cargo workspace and lockfile. Root-level Cargo commands alone do not check them.
-Both browser clients and `browser-map` also need WASM-target checks; native builds use a GPU stand-in, not the real renderer.
+Both browser clients and `browser-map` also need WASM-target checks; native tests can't exercise a browser's WebGL2 context.
 
 Both browser clients mount the map from the `browser-map` crate (canvas, camera
 input, tiles, live feed and the GPU renderer in `browser-map/src/gpu`); changes

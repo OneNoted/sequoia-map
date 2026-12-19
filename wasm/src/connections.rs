@@ -45,7 +45,8 @@ pub const SOLID_BOLD_FACTOR: f32 = 2.0;
 const MIN_THICKNESS_SCALE: f32 = 0.2;
 const MAX_THICKNESS_SCALE: f32 = 4.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ConnectionVertex {
     pub world: [f32; 2],
     /// CSS pixels added after projecting `world`: a solid strip's half-width, zero for

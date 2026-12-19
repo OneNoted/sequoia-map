@@ -9,10 +9,6 @@ mod assets;
 mod camera;
 mod canvas;
 mod frame;
-#[cfg(target_arch = "wasm32")]
-mod gpu;
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "gpu/native.rs"]
 mod gpu;
 mod highlight;
 mod icons;

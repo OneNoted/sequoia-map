@@ -70,7 +70,6 @@ pub enum PlateLabel {
     Ending(Ending),
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 impl PlateLabel {
     /// The words a plate can show besides a clock; the renderer prepares exactly these glyphs.
     pub(crate) const WORDS: [&'static str; 4] = ["Due", "Queued", "Entered", "War"];
@@ -122,13 +121,11 @@ pub struct WarPlates {
 ///
 /// Staleness is its own flag rather than a forgotten input: forgetting would make a layer the
 /// host has just hidden look unchanged (`None` then `None`) and keep drawing the old one.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) struct Prepared<T> {
     held: Option<std::sync::Arc<T>>,
     stale: bool,
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 impl<T> Prepared<T> {
     pub(crate) fn new() -> Self {
         Self {
@@ -165,7 +162,6 @@ impl<T> Prepared<T> {
 /// The whole-pixel size of an atlas measured at `width` by `height` device pixels, or `None`
 /// unless both sides are finite, at least one pixel and within `max_side`, the device's largest
 /// texture side. Checked before the scratch canvas or the texture is sized.
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn atlas_extent(width: f64, height: f64, max_side: u32) -> Option<(u32, u32)> {
     let side = |length: f64| {
         (length.is_finite() && (1.0..=f64::from(max_side)).contains(&length))
