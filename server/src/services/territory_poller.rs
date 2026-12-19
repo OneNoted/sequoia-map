@@ -934,6 +934,8 @@ mod tests {
     };
     use sqlx::postgres::PgPoolOptions;
 
+    use crate::handoff::Service;
+    use crate::history::ticks;
     use crate::state::{AppState, PreSerializedEvent};
 
     fn poll() -> super::Poll {
@@ -977,6 +979,125 @@ mod tests {
             territory(guild_uuid, guild_name, guild_prefix),
         );
         map
+    }
+
+    #[tokio::test]
+    async fn previous_release_handoff_round_trips_without_clock_fields() {
+        let previous = serde_json::json!({
+            "live": {"seq": 41, "timestamp": "2026-12-19T13:00:00Z",
+                     "territories": single_territory_map("g", "Guild", "G")},
+            "writer": {
+                "last_seq": 41, "reserved_through": 4097, "last_recorded": null,
+                "facts_since_capture": 1, "state_bytes_since_capture": 20,
+                "last_capture_at": null, "territories": {"Alpha": 1},
+                "api_states": {"Alpha": [1000, sequoia_shared::TerritoryState::default()]},
+                "pending_facts": 0, "pending_reports": 0, "pending_items": 0
+            },
+            "overrides": {}, "extra": {}, "colors": {}, "wars": null,
+            "next_poll": 1797685210000_u64, "access": []
+        });
+        let candidate = AppState::new(None);
+        candidate
+            .load(serde_json::to_vec(&previous).unwrap())
+            .await
+            .unwrap();
+        let rollback: serde_json::Value =
+            serde_json::from_slice(&candidate.save().await.unwrap()).unwrap();
+        assert_eq!(rollback, previous);
+    }
+
+    #[tokio::test]
+    async fn clock_resumes_across_a_warm_swap_and_cold_return_to_a_previous_writer() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let mut lock = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(73019001)")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        crate::db_migrations::run(&pool).await.unwrap();
+        crate::test_support::reset_history(&pool).await;
+
+        async fn record(state: &AppState, second: i64, lag: i64) {
+            let published = DateTime::from_timestamp(1_790_000_000 + second, 0).unwrap();
+            let producer = serde_json::json!({
+                "guild": {"uuid": "g", "name": "Guild", "prefix": "G"},
+                "acquired": "2026-01-01T00:00:00Z",
+                "location": {"start": [0, 0], "end": [1, 1]},
+                "resources": [{
+                    "type": "EMERALD", "generation": 3600, "stored": second % 60, "limit": 1000
+                }]
+            });
+            let fields: serde_json::Map<_, _> = (0..8)
+                .map(|i| (format!("Field {i}"), producer.clone()))
+                .collect();
+            let data =
+                parse_wynncraft_territory_payload(&serde_json::to_vec(&fields).unwrap()).unwrap();
+            let poll = ticks::Poll {
+                observed_at: published + chrono::TimeDelta::seconds(lag),
+                restarted: state.next_poll.swap(10000, Relaxed) == 0,
+                headers: Some(ticks::Headers {
+                    last_tick: Some(published),
+                    ..Default::default()
+                }),
+            };
+            process_polled_map(state, data.map, &data.states, poll, false).await;
+        }
+
+        let first = AppState::new(Some(pool.clone()));
+        let second = AppState::new(Some(pool.clone()));
+        first.recover().await.unwrap();
+        for i in 0..=6 {
+            record(&first, i * 10, 1).await;
+        }
+        assert_eq!(
+            ticks::catch_up(&pool, &first.resource_metrics)
+                .await
+                .unwrap(),
+            7
+        );
+        record(&first, 70, 1).await;
+        first.history.lock().await.stage_poll(ticks::Poll {
+            observed_at: DateTime::from_timestamp(1_790_000_075, 0).unwrap(),
+            ..poll()
+        });
+        let frozen = first.writer_gate.write().await;
+        second.load(first.save().await.unwrap()).await.unwrap();
+        assert_eq!(second.next_poll.load(Relaxed), 10000);
+        for i in 8..=12 {
+            record(&second, i * 10, 1).await;
+        }
+        assert_eq!(
+            ticks::catch_up(&pool, &second.resource_metrics)
+                .await
+                .unwrap(),
+            6
+        );
+        record(&second, 130, 1).await;
+        let other_seq = second.next_seq.load(Relaxed);
+        first.recover().await.unwrap();
+        assert!(first.next_seq.load(Relaxed) > other_seq);
+        assert_eq!(first.next_poll.load(Relaxed), 0);
+        drop(frozen);
+        record(&first, 130, 5).await;
+        for i in 14..=18 {
+            record(&first, i * 10, 1).await;
+        }
+        assert_eq!(
+            ticks::catch_up(&pool, &first.resource_metrics)
+                .await
+                .unwrap(),
+            6
+        );
+        let totals: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM history_resource_poll), count(*), count(DISTINCT tick_id), \
+                    count(*) FILTER (WHERE predicted_at = measured_at) FROM resource_samples",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(totals, (21, 19, 4, 2));
     }
 
     fn lazy_test_pool() -> sqlx::PgPool {
