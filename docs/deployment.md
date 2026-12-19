@@ -102,6 +102,8 @@ times out at 40 seconds. An already dead writer, a host failure or a database
 outage has a separate recovery time, including the timer interval and container
 startup. On a transport error the router can wait up to 8 seconds for a
 replacement and retry a bodyless GET or HEAD once. It never retries a POST.
+If the replacement for a dead instance stalls before taking ownership, a read
+held past those 8 seconds gets a 502.
 
 Sync checks the local release before contacting the registry. Only a missing,
 exited, dead or restarting container qualifies for automatic replacement.
@@ -109,6 +111,12 @@ If a running service misses a probe, sync reports the instance and exits.
 Inspect its logs or use rollback for a cooperative handoff. A cold start uses
 durable storage and skips the unused sequence reservation. Only a cooperative
 handoff can preserve an in-memory queue.
+
+A publication that fails after a service has switched is returned to the
+committed release, recorded in `failed.json` and skipped on later ticks. Sync
+prints the publication and the reason each time. A newer publication deploys
+normally: push a fix, or re-run that Deploy Images run if the failure was
+transient. A failure before any switch is retried on the next tick.
 
 The controller records the committed release, previous release, last publication
 and names together in `current.json`. Both that file and the per-service `active`
@@ -249,7 +257,8 @@ an incompatible legacy migration and tries undo after a later release.
 The probe checks both leases, HTTP responses, cleanup and the largest gap
 between polls and public owner changes against 13 seconds with its one-second
 feed. The deliberately incompatible legacy startup gets a separate 75-second
-bound. Failed reads during router restarts are counted separately. The
+bound. Failed reads during router restarts, and while a dead instance's
+replacement stalls before taking ownership, are counted separately. The
 probe removes test containers, registry images and volumes on exit.
 
 ## Client releases

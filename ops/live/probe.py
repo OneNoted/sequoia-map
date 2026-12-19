@@ -1071,10 +1071,11 @@ def writers():
 
 gaps = {}
 restart_reads = collections.Counter()
+stalled_reads = collections.Counter()
 ordinary_reads = collections.Counter()
 
 
-def observe(label, inject, *, restart=False, bound=13):
+def observe(label, inject, *, restart=False, stalled=False, bound=13):
     end = threading.Event()
     samples = collections.Counter()
     polls = len(docker("logs", "map-proof-feed").splitlines())
@@ -1120,6 +1121,8 @@ def observe(label, inject, *, restart=False, bound=13):
     del reads["frames"], reads["reconnects"]
     if restart:
         restart_reads.update(reads)
+    elif stalled:
+        stalled_reads.update(reads)
     else:
         ordinary_reads.update(reads)
     consistent()
@@ -1223,6 +1226,9 @@ def matrix():
                         label,
                         functools.partial(fault_case, kind, cold, step, mode),
                         restart=mode in ("router", "both"),
+                        stalled=cold
+                        and mode == "timeout"
+                        and step in ("take", "cancel"),
                     )
                     cases[kind, cold, mode] += 1
         print("matrix", sum(cases.values()), cases, flush=True)
@@ -1589,7 +1595,14 @@ after_faults = identities()
 assert all(before_faults[key] == after_faults[key] for key in ("db", "backup"))
 
 observe("undo after later release", lambda: failed_undo("later"))
-print("ordinary reads", ordinary_reads, "router restart reads", restart_reads)
+print(
+    "ordinary reads",
+    ordinary_reads,
+    "router restart reads",
+    restart_reads,
+    "dead instance with a stalled replacement",
+    stalled_reads,
+)
 assert set(ordinary_reads) == {200}, ordinary_reads
 print(
     "total", len(gaps), "largest gap", max(gaps.items(), key=lambda p: p[1]), flush=True
