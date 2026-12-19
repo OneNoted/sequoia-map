@@ -42,6 +42,7 @@ pub async fn run(state: AppState) {
                     continue;
                 }
 
+                let _active = state.writer_gate.read().await;
                 let loaded_count = colors.len();
                 if let Some(pool) = state.db.as_ref()
                     && let Err(e) = persist_guild_colors(pool, &colors).await

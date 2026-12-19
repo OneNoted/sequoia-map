@@ -42,5 +42,4 @@ Read the whole plan before applying it.
    applies, and plan again. Only an in-place change of `docker_compose_location` should
    appear.
 
-Apply changes only the stored setting. The next deployment, from Deploy Images, reads the new
-path.
+Apply changes only the stored setting. Keep deploys disabled after [live cutover](../../docs/deployment.md#one-time-production-cutover). Deploy Images now publishes to the registry and the host timer consumes that release.

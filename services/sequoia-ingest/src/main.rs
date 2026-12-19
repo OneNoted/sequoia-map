@@ -1,3 +1,6 @@
+mod deploy;
+#[path = "../../../shared/handoff.rs"]
+mod handoff;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -377,7 +380,7 @@ const fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReporterRecord {
     token_hash: String,
     token_expires_at: DateTime<Utc>,
@@ -392,21 +395,23 @@ struct ReporterRecord {
     last_attested_at: DateTime<Utc>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ForwardJob {
-    route: &'static str,
+    route: String,
     payload: serde_json::Value,
     attempts: u32,
+    #[serde(with = "deploy")]
     next_attempt_at: Instant,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PendingTerritoryClaim {
     reporter_id: String,
     device_identity: String,
     origin_ip: IpAddr,
     claim_hash: String,
     update: CanonicalTerritoryUpdate,
+    #[serde(with = "deploy")]
     received_at: Instant,
 }
 
@@ -422,7 +427,7 @@ struct WorldAttestation {
     packet_hint: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct IdentityRecord {
     reporter_id: String,
     device_pubkey_hash: String,
@@ -432,7 +437,7 @@ struct IdentityRecord {
     last_seen: DateTime<Utc>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct AttestationChallengeRecord {
     challenge_id: String,
     nonce: String,
@@ -443,15 +448,17 @@ struct AttestationChallengeRecord {
     used_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ProvisionalOwnershipClaim {
     territory: String,
     claimed_guild_uuid: Option<String>,
+    #[serde(with = "deploy")]
     expires_at: Instant,
 }
 
 #[derive(Clone)]
 struct AppState {
+    writer_gate: handoff::Gate,
     cfg: Config,
     db: SqlitePool,
     http: Client,
@@ -597,11 +604,18 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = Config::from_env()?;
+    let _writer = if std::env::var_os("MAP_INSTANCE").is_none() {
+        Some(deploy::writer(&cfg.db_url)?)
+    } else {
+        None
+    };
     let db = SqlitePoolOptions::new()
         .max_connections(5)
         .connect(&cfg.db_url)
         .await?;
-    initialize_db(&db).await?;
+    if _writer.is_some() {
+        initialize_db(&db, false).await?;
+    }
 
     let state = AppState {
         cfg: cfg.clone(),
@@ -622,10 +636,14 @@ async fn main() -> anyhow::Result<()> {
         session_verifier_fail_open_until: Arc::new(RwLock::new(None)),
         forward_queue: Arc::new(RwLock::new(VecDeque::new())),
         metrics: Arc::new(Metrics::default()),
+        writer_gate: Default::default(),
     };
 
-    bootstrap_reporters(&state).await?;
+    if _writer.is_some() {
+        bootstrap_reporters(&state).await?;
+    }
 
+    handoff::listen(state.clone()).await?;
     spawn_retention_task(state.clone());
     spawn_forwarder_task(state.clone());
     spawn_ownership_corroborator_task(state.clone());
@@ -637,6 +655,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/enroll", post(enroll))
         .route("/v1/report/territory", post(report_territory))
         .route("/v1/heartbeat", post(heartbeat))
+        .layer(axum::middleware::from_fn_with_state(
+            state.writer_gate.clone(),
+            guard_reports,
+        ))
         .layer(DefaultBodyLimit::max(cfg.api_body_limit_bytes))
         .with_state(Arc::new(state));
 
@@ -648,6 +670,18 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+async fn guard_reports(
+    State(gate): State<handoff::Gate>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method() == http::Method::POST {
+        let _active = gate.read().await;
+        return next.run(request).await;
+    }
+    next.run(request).await
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -2387,7 +2421,7 @@ async fn enqueue_forward(state: &Arc<AppState>, route: &'static str, payload: se
         );
     }
     queue.push_back(ForwardJob {
-        route,
+        route: route.to_owned(),
         payload,
         attempts: 0,
         next_attempt_at: Instant::now(),
@@ -2398,6 +2432,7 @@ fn spawn_forwarder_task(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            let _active = state.writer_gate.read().await;
 
             let mut maybe_job = None;
             {
@@ -2453,7 +2488,7 @@ async fn schedule_retry(state: &AppState, job: &mut ForwardJob) {
     job.attempts = job.attempts.saturating_add(1);
     if job.attempts >= state.cfg.forward_max_attempts {
         warn!(
-            route = job.route,
+            route = %job.route,
             attempts = job.attempts,
             max_attempts = state.cfg.forward_max_attempts,
             "dropping forward job after exhausting retry attempts"
@@ -2506,6 +2541,7 @@ fn spawn_ownership_corroborator_task(state: AppState) {
         let state = Arc::new(state);
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
+            let _active = state.writer_gate.read().await;
             if !state.cfg.owner_soft_corroboration || !state.cfg.owner_revert_on_mismatch {
                 continue;
             }
@@ -2680,6 +2716,7 @@ fn spawn_retention_task(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(3600)).await;
+            let _active = state.writer_gate.read().await;
             if let Err(err) = purge_expired(&state).await {
                 warn!(error = %err, "retention purge failed");
             }
@@ -2769,7 +2806,16 @@ async fn purge_expired(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-async fn initialize_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+const CREATE_REPORTS: &str = "CREATE TABLE IF NOT EXISTS raw_reports (\
+         id INTEGER PRIMARY KEY AUTOINCREMENT,\
+         kind TEXT NOT NULL,\
+         reporter_id TEXT NOT NULL,\
+         ip_address TEXT NOT NULL,\
+         received_at TEXT NOT NULL,\
+         payload TEXT NOT NULL\
+         )";
+
+async fn initialize_db(pool: &SqlitePool, managed: bool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS reporters (\
          reporter_id TEXT PRIMARY KEY,\
@@ -2859,24 +2905,13 @@ async fn initialize_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await
     .ok();
 
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS raw_reports (\
-         id INTEGER PRIMARY KEY AUTOINCREMENT,\
-         kind TEXT NOT NULL,\
-         reporter_id TEXT NOT NULL,\
-         ip_address TEXT NOT NULL,\
-         received_at TEXT NOT NULL,\
-         payload TEXT NOT NULL\
-         )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_raw_reports_received_at ON raw_reports (received_at)",
-    )
-    .execute(pool)
-    .await?;
+    let index = if managed {
+        "CREATE INDEX IF NOT EXISTS idx_raw_reports_received_at ON managed_reports (received_at)"
+    } else {
+        sqlx::query(CREATE_REPORTS).execute(pool).await?;
+        "CREATE INDEX IF NOT EXISTS idx_raw_reports_received_at ON raw_reports (received_at)"
+    };
+    sqlx::query(index).execute(pool).await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS reporter_identities (\
@@ -3459,7 +3494,7 @@ mod tests {
     #[tokio::test]
     async fn identity_cache_round_trip_preserves_persisted_metadata() {
         let state = test_state_with_active_reporters(false, 0, 2, 1).await;
-        initialize_db(&state.db).await.unwrap();
+        initialize_db(&state.db, false).await.unwrap();
         let now = Utc::now();
         super::persist_identity(
             &state,
@@ -3601,6 +3636,7 @@ mod tests {
             session_verifier_fail_open_until: Arc::new(RwLock::new(None)),
             forward_queue: Arc::new(RwLock::new(VecDeque::new())),
             metrics: Arc::new(Metrics::default()),
+            writer_gate: Default::default(),
         });
 
         if active_reporters > 0 {
@@ -3921,7 +3957,7 @@ mod tests {
         .await
         .expect("insert legacy reporter row");
 
-        initialize_db(&db).await.expect("migrate schema");
+        initialize_db(&db, false).await.expect("migrate schema");
 
         let (_last_seen, last_attested_at): (String, String) = sqlx::query_as(
             "SELECT last_seen, last_attested_at FROM reporters WHERE reporter_id = ?",

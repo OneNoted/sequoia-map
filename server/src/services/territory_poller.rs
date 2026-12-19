@@ -26,15 +26,21 @@ const UNCLAIMED_GUILD_NAME: &str = "Unclaimed";
 const UNCLAIMED_GUILD_PREFIX: &str = "NONE";
 
 pub async fn run(state: AppState) {
-    let mut interval = tokio::time::interval(territory_poll_interval());
+    let period = territory_poll_interval().as_millis() as u64;
+    let active = state.writer_gate.read().await;
     let territory_url = wynncraft_territory_url();
-    let mut cached_extra: HashMap<String, ExtraTerrInfo> = HashMap::new();
-    let mut cached_colors: GuildColorMap = HashMap::new();
-    let mut cached_colors_normalized: GuildColorMap = HashMap::new();
+    let mut cached_extra = state.extra_terr.read().await.clone();
+    let mut cached_colors = state.guild_colors.read().await.clone();
+    let mut cached_colors_normalized = build_guild_color_lookup(&cached_colors);
+    drop(active);
     let override_ttl = canonical_override_ttl();
 
     loop {
-        interval.tick().await;
+        let due = state.next_poll.load(Ordering::Relaxed);
+        let now = || Utc::now().timestamp_millis() as u64;
+        tokio::time::sleep(Duration::from_millis(due.saturating_sub(now()))).await;
+        let _active = state.writer_gate.read().await;
+        state.next_poll.store(now() + period, Ordering::Relaxed);
 
         match fetch_territories(&state.http_client, &territory_url).await {
             Ok(Polled {
@@ -413,7 +419,7 @@ fn serialize_runtime_update_event(
     }
 }
 
-fn serialize_all_formats(
+pub(crate) fn serialize_all_formats(
     seq: u64,
     timestamp: &str,
     territories: &TerritoryMap,

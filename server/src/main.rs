@@ -4,6 +4,9 @@ mod client_release;
 mod config;
 mod db_migrations;
 mod db_sqlx;
+mod deploy;
+#[path = "../../shared/handoff.rs"]
+mod handoff;
 mod history;
 mod map_image;
 mod routes;
@@ -41,10 +44,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "DATABASE_URL is required to run sequoia-server")?;
     let db_max_connections = config::db_max_connections();
     tracing::info!(db_max_connections, "Connecting to PostgreSQL...");
+    let instance = std::env::var("MAP_INSTANCE").ok();
+    let options = database_url
+        .parse::<sqlx_postgres::PgConnectOptions>()?
+        .application_name(instance.as_deref().unwrap_or("map-unmanaged"));
     let db = PgPoolOptions::new()
         .max_connections(db_max_connections)
-        .connect(&database_url)
+        .connect_with(options)
         .await?;
+    if let [command, action, ..] = args.as_slice()
+        && command == "history"
+        && matches!(action.as_str(), "verify" | "archive")
+    {
+        return history::convert::run_cli(&db, &args[1..]).await;
+    }
+    let _writer = if instance.is_none() || args.first().is_some_and(|arg| arg == "history") {
+        Some(deploy::writer(&db).await?)
+    } else {
+        None
+    };
     db_migrations::run(&db).await?;
     tracing::info!("Database connected and migrations applied");
 
@@ -56,22 +74,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Converts whatever the legacy tables gained since a pre-run conversion, before anything
     // new is recorded.
-    let converted = history::convert::convert_history(&db).await?;
-    tracing::info!(
-        ?converted,
-        "history store is current with the legacy tables"
-    );
-
+    if std::env::var_os("MAP_INSTANCE").is_none() {
+        let converted = history::convert::convert_history(&db).await?;
+        tracing::info!(
+            ?converted,
+            "history store is current with the legacy tables"
+        );
+    }
     let state = AppState::new(Some(db));
     if !state.seq_live_handoff_v1 {
         tracing::warn!("seq_live_handoff_v1 feature flag is disabled");
     }
-    if let Some(pool) = state.db.as_ref() {
+    if instance.is_some() {
+        handoff::Service::recover(&state).await?;
+    } else if let Some(pool) = state.db.as_ref() {
         let seq = state.history.lock().await.recover(pool).await?;
         state.next_seq.store(seq, Ordering::Relaxed);
         tracing::info!("Stream sequence continues above {seq}");
     }
 
+    handoff::listen(state.clone()).await?;
     services::season_scalar_estimator::warm_cache(&state).await;
 
     tokio::spawn(services::territory_poller::run(state.clone()));

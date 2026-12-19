@@ -1,0 +1,42 @@
+http:
+  routers:
+    map-live:
+      entryPoints: [https]
+      rule: Host(`map.seqwawa.com`)
+      priority: 1000
+      service: map-live
+      tls:
+        certResolver: letsencrypt
+    map-live-reads:
+      entryPoints: [https]
+      rule: Host(`map.seqwawa.com`) && (Method(`GET`) || Method(`HEAD`))
+      priority: 1001
+      middlewares: [map-retry]
+      service: map-live
+      tls:
+        certResolver: letsencrypt
+    map-live-http:
+      entryPoints: [http]
+      rule: Host(`map.seqwawa.com`)
+      priority: 1000
+      middlewares: [map-redirect]
+      service: map-live
+  middlewares:
+    map-retry:
+      retry:
+        attempts: 4
+        initialInterval: 100ms
+        timeout: 3500ms
+    map-redirect:
+      redirectScheme:
+        scheme: https
+  serversTransports:
+    map-router:
+      forwardingTimeouts:
+        dialTimeout: 1s
+  services:
+    map-live:
+      loadBalancer:
+        serversTransport: map-router
+        servers:
+          - url: http://map-live-router:8080

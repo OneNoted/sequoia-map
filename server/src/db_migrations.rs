@@ -12,6 +12,31 @@ fn migrations_path() -> &'static Path {
 }
 
 pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx_core::migrate::MigrateError> {
-    let migrator = sqlx_core::migrate::Migrator::new(migrations_path()).await?;
-    migrator.run(pool).await
+    let mut migrator = sqlx_core::migrate::Migrator::new(migrations_path()).await?;
+    migrator.set_ignore_missing(std::env::var_os("MAP_INSTANCE").is_some());
+    migrator.run(pool).await?;
+    if std::env::var_os("MAP_INSTANCE").is_some()
+        && !crate::query_scalar::<_, bool>("SELECT to_regclass('map_writer') IS NOT NULL")
+            .fetch_one(pool)
+            .await?
+    {
+        sqlx_core::raw_sql::raw_sql(include_str!("../migrations/managed/guard.sql"))
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn writer_mode(pool: &sqlx::PgPool, managed: bool) -> std::io::Result<()> {
+    let path = migrations_path().join("managed");
+    let mut migrator = sqlx_core::migrate::Migrator::new(path.as_path())
+        .await
+        .map_err(std::io::Error::other)?;
+    migrator.set_ignore_missing(true);
+    if managed {
+        migrator.run(pool).await
+    } else {
+        migrator.undo(pool, 0).await
+    }
+    .map_err(std::io::Error::other)
 }

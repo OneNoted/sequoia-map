@@ -76,6 +76,20 @@ pub async fn war_access(state: &AppState, headers: &HeaderMap) -> WarAccess {
     {
         return remembered.1;
     }
+    if headers.contains_key("x-map-resume") {
+        let delay = u16::from_be_bytes([key[0], key[1]]) % 1500;
+        tokio::time::sleep(Duration::from_millis(u64::from(delay))).await;
+    }
+    static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(2), LOOKUPS.acquire()).await
+    else {
+        return WarAccess::Unavailable;
+    };
+    if let Some(remembered) = state.war_access.get(&key)
+        && remembered.0 > Instant::now()
+    {
+        return remembered.1;
+    }
     let access = match auth::fetch_viewer(state, token).await {
         ViewerProbe::Viewer(viewer) => viewer_war_access(state, &viewer).await,
         ViewerProbe::Anonymous => WarAccess::Denied,

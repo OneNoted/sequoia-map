@@ -38,6 +38,7 @@ pub async fn run(state: AppState) {
 
     loop {
         interval.tick().await;
+        let _active = state.writer_gate.read().await;
         poll_once(&state, &url, token.as_deref(), max_staleness).await;
     }
 }
