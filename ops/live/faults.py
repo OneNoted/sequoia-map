@@ -4,6 +4,7 @@ import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import deploy
@@ -93,14 +94,16 @@ def inject(kind, step, mode):
                         deadline = time.monotonic() + 40
                         while time.monotonic() < deadline:
                             if deploy.active(kind) == name:
-                                hit()
+                                return hit()
                             time.sleep(0.001)
+                        raise AssertionError("active name did not change")
 
-                    watcher = threading.Thread(target=recorded, daemon=True)
-                    watcher.start()
-                    original(kind, name)
-                    watcher.join(timeout=1)
-                    raise AssertionError("active name did not change")
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        watcher = pool.submit(recorded)
+                        try:
+                            return original(kind, name)
+                        finally:
+                            watcher.result()
                 obstacle = path / "active.new"
                 obstacle.mkdir()
                 try:
