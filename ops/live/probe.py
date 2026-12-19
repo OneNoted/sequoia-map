@@ -758,6 +758,11 @@ def reuse(kind, expired):
     name = controller.candidate(kind)
     controller.write(Path("pending"), state["release"]["commit"])
     controller.start(state["release"], kind, name)
+    if kind == "server":
+        with controller.HTTP.open(
+            endpoint(name, 3000) + "/api/territories", timeout=3
+        ) as response:
+            assert json.load(response)["Probe"]["guild"]["uuid"]
     if expired:
         path = Path("state", kind, name + ".sock")
         offers = []

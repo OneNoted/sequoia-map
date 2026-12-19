@@ -85,9 +85,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !state.seq_live_handoff_v1 {
         tracing::warn!("seq_live_handoff_v1 feature flag is disabled");
     }
-    if instance.is_none()
-        && let Some(pool) = state.db.as_ref()
-    {
+    if instance.is_some() {
+        handoff::Service::recover(&state).await?;
+    } else if let Some(pool) = state.db.as_ref() {
         let seq = state.history.lock().await.recover(pool).await?;
         state.next_seq.store(seq, Ordering::Relaxed);
         tracing::info!("Stream sequence continues above {seq}");

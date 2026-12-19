@@ -36,7 +36,9 @@ socket. Its admin socket and the handoff sockets stay on private host mounts.
 
 - A client change stages both embedded bundles and switches the live link on
   the existing API. Earlier hashed assets stay available.
-- A server change warms a paused standby. Between ticks the old writer flushes
+- A server change warms a paused standby. It loads the persisted owners
+  before accepting reads, then takes the latest state at handoff.
+  Between ticks the old writer flushes
   pending history and transfers the map, poll deadline, reservation, overrides,
   official state and war cache. Pending history that cannot be saved aborts
   the transfer. PostgreSQL holds a dedicated advisory lock. The managed writer
