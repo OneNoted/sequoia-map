@@ -42,7 +42,9 @@ impl<S: Service> Control<S> {
         let mut reply = Vec::new();
         match command.trim() {
             "freeze" if self.paused.is_none() => {
-                let guard = self.service.gate().write_owned().await;
+                let Ok(guard) = self.service.gate().try_write_owned() else {
+                    return stream.write_all(b"busy\n").await;
+                };
                 reply = self.service.save().await?;
                 self.lease.unlock()?;
                 self.paused = Some(guard);

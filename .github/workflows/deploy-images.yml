@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: "promote: build, promote and deploy main. build-only: build and push sha- candidates of the chosen ref; promote nothing and leave Coolify alone."
+        description: "promote: build, promote and deploy main. build-only: build and push sha- candidates of the chosen ref; publish no live release."
         type: choice
         options: [promote, build-only]
         default: promote
@@ -116,8 +116,6 @@ jobs:
             exit 0
           fi
 
-          # A failed run may have promoted tags before failing its trigger/readback.
-          # Scan all statuses until an actual publication+trigger; uncertainty rebuilds all.
           if ! recent_runs="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy-images.yml/runs" \
             -f branch=main -F per_page=20 --jq '.workflow_runs[] | [.id, .head_sha, (.conclusion // "pending")] | @tsv')"; then
             emit_all
@@ -138,7 +136,7 @@ jobs:
             fi
             if ! published="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" \
               -f filter=latest -F per_page=100 \
-              --jq 'if .total_count != (.jobs | length) then error("Incomplete workflow job list") else [.jobs[] | select(.name == "Promote Images And Trigger Coolify" or .name == "Publish Images And Trigger Coolify")] | length == 1 and .[0].conclusion == "success" end')"; then
+              --jq 'if .total_count != (.jobs | length) then error("Incomplete workflow job list") else [.jobs[] | select(.name == "Publish Live Release")] | length == 1 and .[0].conclusion == "success" end')"; then
               emit_all
               exit 0
             fi
@@ -168,13 +166,6 @@ jobs:
           fi
           echo "Selecting image changes since successful workflow head ${before}."
           jq -c '{paths: (.paths | length), unknown, client_release, images, static_release_suffices}' <<< "${plan}"
-          if [ "$(jq -r '.client_release == "css" and .static_release_suffices' <<< "${plan}")" = true ]; then
-            # The promotion job does not run, so the baseline stays here and the next
-            # image-building change also rebuilds the server with this stylesheet.
-            echo "::notice title=Stylesheet-only change::Nothing is rebuilt or restarted. Publish it with 'mise run release:client -- --from-target' and 'mise run release:activate'."
-            emit_selection false false false
-            exit 0
-          fi
           selected() { jq -r --arg image "$1" '.images | index($image) != null' <<< "${plan}"; }
           emit_selection "$(selected server)" "$(selected ingest)" "$(selected edge)"
 
@@ -186,7 +177,7 @@ jobs:
         run: |
           set -euo pipefail
           images="$(jq -r '.image | join(", ")' <<< "${MATRIX_JSON}")"
-          echo "::notice title=Build-only run::Builds and pushes ${images} as sha-${GITHUB_SHA} candidates. No main tag is promoted and Coolify is not called, so this run never becomes a promotion baseline."
+          echo "::notice title=Build-only run::Builds and pushes ${images} as sha-${GITHUB_SHA} candidates. No main tag or live release is published, so this run never becomes a promotion baseline."
 
       - name: Validate Image Selection
         shell: bash
@@ -209,48 +200,11 @@ jobs:
             '. == {image: [if $server then "server" else empty end, if $ingest then "ingest" else empty end, if $edge then "edge" else empty end]} and ((.image | length > 0) == $deploy)' \
             <<< "${MATRIX_JSON}" >/dev/null
 
-  credentials:
-    name: Validate Deployment Credentials
-    needs: changes
-    if: needs.changes.outputs.deploy == 'true' && inputs.release != 'build-only'
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    steps:
-      - name: Validate Coolify Deploy Credentials
-        env:
-          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
-          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK }}
-        run: |
-          if [ -z "${COOLIFY_WEBHOOK:-}" ]; then
-            echo "Missing required secret: COOLIFY_WEBHOOK"
-            exit 1
-          fi
-          if [ -z "${COOLIFY_TOKEN:-}" ]; then
-            echo "Missing required secret: COOLIFY_TOKEN"
-            exit 1
-          fi
-
-          COOLIFY_API_BASE="${COOLIFY_WEBHOOK%%/api/v1/deploy*}"
-          PROBE_URL="${COOLIFY_API_BASE}/api/v1/deploy?uuid=auth-probe-missing-resource"
-          PROBE_STATUS="$(curl --proto '=https' --tlsv1.2 --silent --show-error --connect-timeout 10 --max-time 30 --output /tmp/coolify-probe.json --write-out '%{http_code}' \
-            --request POST \
-            -H "Authorization: Bearer ${COOLIFY_TOKEN}" \
-            "${PROBE_URL}")"
-
-          if [ "${PROBE_STATUS}" != "404" ]; then
-            echo "Coolify deploy credential probe failed with status ${PROBE_STATUS}."
-            cat /tmp/coolify-probe.json
-            exit 1
-          fi
-
-
   build-images:
     name: Build ${{ matrix.image }} Image
-    needs: [changes, credentials]
-    # A build-only run skips the Coolify credential probe; every other run needs it.
+    needs: changes
     if: >-
       always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.deploy == 'true'
-      && (needs.credentials.result == 'success' || (inputs.release == 'build-only' && needs.credentials.result == 'skipped'))
     # The server image compiles the release API and both WASM clients; ingest and edge are small.
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -367,8 +321,8 @@ jobs:
           echo "Backend key ${image_key} matches the source."
 
   publish-and-deploy:
-    name: Promote Images And Trigger Coolify
-    needs: [changes, credentials, build-images]
+    name: Publish Live Release
+    needs: [changes, build-images]
     # Missing selections or failed prerequisites must produce a failed promotion gate. A
     # build-only run never gets here, so it is never a promotion baseline for later runs.
     if: always() && !cancelled() && inputs.release != 'build-only' && github.repository == 'OneNoted/sequoia-map' && github.ref == 'refs/heads/main' && (needs.changes.result != 'success' || needs.changes.outputs.deploy != 'false')
@@ -378,11 +332,14 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
       - name: Require Successful Selected Builds
         shell: bash
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
-          CREDENTIALS_RESULT: ${{ needs.credentials.result }}
           BUILDS_RESULT: ${{ needs.build-images.result }}
           SERVER_SELECTED: ${{ needs.changes.outputs.server }}
           INGEST_SELECTED: ${{ needs.changes.outputs.ingest }}
@@ -391,7 +348,7 @@ jobs:
           MATRIX_JSON: ${{ needs.changes.outputs.matrix }}
         run: |
           set -euo pipefail
-          if [ "${CHANGES_RESULT}" != success ] || [ "${CREDENTIALS_RESULT}" != success ] || [ "${BUILDS_RESULT}" != success ]; then
+          if [ "${CHANGES_RESULT}" != success ] || [ "${BUILDS_RESULT}" != success ]; then
             echo "Deployment prerequisites were not all successful." >&2
             exit 1
           fi
@@ -460,24 +417,18 @@ jobs:
             fi
           done
 
-      - name: Trigger Coolify Deploy
-        env:
-          COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
-          COOLIFY_WEBHOOK: ${{ secrets.COOLIFY_WEBHOOK }}
+      - name: Publish A Single Release Pointer
+        shell: bash
         run: |
-          if [ -z "${COOLIFY_WEBHOOK:-}" ]; then
-            echo "Missing required secret: COOLIFY_WEBHOOK"
-            exit 1
-          fi
-          if [ -z "${COOLIFY_TOKEN:-}" ]; then
-            echo "Missing required secret: COOLIFY_TOKEN"
-            exit 1
-          fi
-
-          # Narrow the promotion-to-trigger window; Git and HTTP are not atomic.
-          current_head="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main)" || exit 1
-          [ "${current_head}" = "${GITHUB_SHA}"$'\trefs/heads/main' ] || { echo "Refusing trigger: candidate is superseded or main is unknown." >&2; exit 1; }
-          curl --proto '=https' --tlsv1.2 --fail-with-body --silent --show-error --connect-timeout 10 --max-time 60 \
-            --request POST \
-            -H "Authorization: Bearer ${COOLIFY_TOKEN}" \
-            "${COOLIFY_WEBHOOK}"
+          set -euo pipefail
+          images='{}'
+          for kind in server ingest edge; do
+            image="ghcr.io/onenoted/sequoia-map-${kind}"
+            digest="$(docker buildx imagetools inspect "${image}:main" --format '{{json .Manifest}}' \
+              | jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')"
+            images="$(jq -c --arg key "${kind}" --arg ref "${image}@${digest}" '.[$key]=$ref' <<< "${images}")"
+          done
+          api="$(git ls-tree HEAD -- Cargo.toml Cargo.lock Dockerfile .dockerignore shared server | sha256sum | cut -d' ' -f1)"
+          current_head="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main | awk '{print $1}')"
+          test "${current_head}" = "${GITHUB_SHA}"
+          bash ops/live/publish.sh "${SERVER_IMAGE}" "${api}" "${GITHUB_SHA}" "${images}"

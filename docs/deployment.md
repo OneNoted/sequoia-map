@@ -1,86 +1,153 @@
 # Deployment and operations
 
-`compose.yaml` is the deployed stack: PostgreSQL 18, the API server, the Iris ingest
-gateway, the edge proxy and scheduled backups, from the published images. Coolify deploys
-it; local development uses none of it ([development](development.md)).
+## Live releases
+
+A merge to main publishes a complete release to GHCR. A systemd timer on the map
+host checks `ghcr.io/onenoted/sequoia-map-server:live` every 30 seconds. Only the
+map host needs Docker access. GitHub uses its existing package token and the host
+uses its existing registry login. No incoming deployment endpoint or key is needed.
+
+[Deploy Images](../.github/workflows/deploy-images.yml) builds the affected images,
+checks the WASM budget and server backend key, promotes the verified digests and
+publishes the release last. The release image carries the commit, Compose source,
+API input hash and all three digest references in `io.sequoia.release`. A partial
+build or partial promotion cannot start a rollout. Only successful publication
+advances the comparison baseline. A missed intermediate release is safe because
+the host compares the complete target with what it last applied. A manual
+`build-only` run builds all three SHA tags without publishing a release.
+
+The [host controller](../ops/live/deploy.py) takes an exclusive lock, pulls missing
+digests and compares each effective Compose service definition. It starts candidates
+individually on the existing network using `compose run --no-deps` with unique
+names and no service aliases. No application operation targets PostgreSQL or
+postgres-backup. Their existing containers and named volumes stay under the
+original Compose project. Keep the Coolify application and its network.
+[OpenTofu](../ops/coolify/README.md) keeps automatic deploys disabled. **Do not use
+Coolify Deploy, Restart or release:services on the live stack.**
+
+Traefik still provides TLS. Its watched file routes this host to one persistent
+[router](../ops/live/router.go) at port 8080. Ordinary requests go through the
+current Caddy edge. Caddy uses the router's private ports 3000 and 3010 for the
+API and Iris. Iris forwards to the same API address. Only Traefik is public. The
+router has no Docker socket. Its control interface and each service's handoff
+interface are Unix sockets in a private host directory.
+
+- **Client** — A server artifact carries both clients. When only those inputs
+  change, including CSS, the controller stages the embedded bundle on the release
+  volume and atomically activates it on the existing API. Old assets remain
+  available. Staging and starting a standby never switch the live link.
+- **Server** — A standby runs migrations, warms caches and answers health checks
+  with its writers gated. Between ticks the old instance takes the exclusive gate,
+  flushes deferred history or refuses the swap, and transfers the live map, poll
+  deadline, overrides, war cache, writer cursor, reservation and official state.
+  A file lock fences writers even across container restarts. On a normal handoff
+  the new poll compares with the transferred map and continues at the next
+  position inside the reservation. After an unclean restart, recovery still skips
+  the unused reservation to avoid reusing a position.
+- **Events** — The router keeps each viewer's HTTP response open. It connects
+  directly to the API for `GET /api/events`, forwarding the viewer's session.
+  A drain marker follows the old writer's last event. The new server subscribes
+  before returning response headers. A resumed subscription omits the duplicate
+  seed. The new writer starts when all old streams have moved or closed.
+- **Ingest** — The router queues new POSTs while the previous requests finish.
+  The gateway transfers outstanding jobs, partial quorum votes, reporter state,
+  throttles and replay windows between processes sharing the existing SQLite
+  volume. A forward already in flight must finish before the transfer.
+- **Edge** — A replacement must reach both services before the router changes
+  its target. Outstanding requests keep their old target until they finish.
+
+Ship additive, backwards-compatible migrations, API contracts and handoff formats.
+The two revisions must be able to read each other's state for rollback. Managed
+instances permit later migration versions on rollback. Do not remove columns or
+change a deployed migration in a rolling release. Legacy history conversion must
+already be complete before adopting this path.
 
 ## Coolify
 
-The application deploys `compose.yaml`; its Coolify settings are managed with OpenTofu in
-[`ops/coolify`](../ops/coolify/README.md). It requires `POSTGRES_PASSWORD` and
-`INTERNAL_INGEST_TOKEN`. Route the public map domain to `edge:8080`; Coolify
-terminates TLS, and the stack binds no host ports.
+### One-time production cutover
 
-The internal edge sends `/v1/*` and `/iris/v1/*` to ingest, stripping `/iris`
-for the latter. Other requests go to the map server. Reporter base URLs can
-therefore be `https://map.example.com` or `https://map.example.com/iris`.
+The original five-service stack must be healthy. Its current application network,
+client and ingest volumes, local registry login and `.env` are reused. The legacy
+ingest cannot export its in-memory queue. Check that the old gateway still has
+zero active reporters before adoption. Keep the previous containers for undo.
+Run the following from the checked-out release after its first successful
+**Publish Live Release**. No earlier workflow should still be promoting.
 
-Production images build with Docker or Podman from the repository root:
+1. Build the resident router on blackbox and copy the host tools into a new private
+   directory. Use the existing SSH target.
+
+   ```bash
+   mkdir -p .data
+   CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o .data/router ops/live/router.go
+   ssh sequoia 'install -d -m 700 /opt/sequoia-map'
+   scp .data/router ops/live/{deploy.py,prepare.sh,cutover.sh,route.yaml,map-release.service,map-release.timer} sequoia:/opt/sequoia-map/
+   ```
+
+2. Stage paused instances and check the printed private endpoint from the host.
+   The original containers keep serving. The router uses the original map as its
+   seed. Verify `/`, `/api/territories` and `/iris/health`.
+
+   ```bash
+   ssh sequoia 'cd /opt/sequoia-map && bash prepare.sh'
+   ```
+
+3. Switch Traefik and adopt the writers. The script confirms the live HTTPS
+   route before stopping the three legacy application containers, refreshes the
+   seed, enables the new owners and starts the timer. Existing pre-cutover
+   EventSource connections reconnect automatically once. The legacy binary has
+   no handoff protocol, so this first adoption uses the durable sequence ceiling.
+
+   ```bash
+   ssh sequoia 'cd /opt/sequoia-map && bash cutover.sh'
+   curl -fsS https://map.seqwawa.com/api/health
+   ```
+
+If the route check fails, the script removes the override and keeps the original
+stack. To abandon staging before adoption, remove only the staged containers
+named in `state/*/bootstrap` and `map-live-router`. Leave named volumes intact.
+To undo the first adoption, stop the timer and service, stop the managed server
+and ingest named in `state/{server,ingest}/active`, then `docker start
+server-sequoia-map ingest-sequoia-map edge-sequoia-map`. Once the original edge
+passes both health checks, remove `/data/coolify/proxy/dynamic/map-live.yaml`.
+Retiring the controller returns to the legacy cold-start semantics.
+
+### Normal rollback and checks
 
 ```bash
-docker build -t sequoia-map-server .
-docker build -f services/sequoia-ingest/Dockerfile -t sequoia-map-ingest .
-docker build -f ops/caddy/Dockerfile.coolify -t sequoia-map-edge .
+ssh sequoia 'cd /opt/sequoia-map && python3 deploy.py rollback'
+ssh sequoia 'journalctl -u map-release.service -n 30 --no-pager'
 ```
 
-GitHub Actions publishes the `server`, `ingest` and `edge` images to GHCR.
-The default image tag is `main`; `SEQUOIA_SERVER_IMAGE`, `SEQUOIA_INGEST_IMAGE`
-and `SEQUOIA_EDGE_IMAGE` override each image. Configure registry credentials
-in Coolify if the packages are private. Trigger deployment only after image
-publication succeeds.
+Rollback uses the same readiness checks, handoff and draining as forward delivery.
+It exchanges the last two releases. The timer remembers which publication it saw,
+so it does not immediately undo a rollback. A new publication advances normally.
+Compare `current.json`, `previous.json` and `state/*/active` on the host. A failed
+sync is retried on the next timer tick. Keep the last two sets of digests available.
+Keep local settings in the root-only `/opt/sequoia-map/.env`.
 
-The deployment workflow is restricted to `OneNoted/sequoia-map`'s `main` branch.
-It compares against the last successful image-publication and Coolify-trigger
-run, so failed, cancelled and no-op runs cannot hide outstanding image changes.
-Unknown inputs or unavailable baseline history rebuild every image. Server,
-ingest and edge candidates build on independent runners with SHA tags; only
-after all selected builds succeed are their exact digests promoted to `main`
-and Coolify triggered. Production workflows are serialized without cancelling
-an active deployment, and a superseded source head cannot promote its images.
-Unchanged images keep their existing revisions; a successful trigger is not
-proof that Coolify has completed the rollout. Verify running image digests and
-the real service health after deployment.
+### Reproduce the live probe
 
-A manual run chooses its `release` input:
+Use an isolated Linux Docker host with Compose, Buildx, Go, jq, Python 3.11+
+and Python cryptography. Tag the three images from this checkout
+`map-proof-server:1`, `map-proof-ingest:1` and `map-proof-edge:1` using the
+root Dockerfile, services/sequoia-ingest/Dockerfile and ops/caddy/Dockerfile.coolify
+respectively. Have the three legacy digests from [prove.sh](../ops/live/prove.sh)
+and postgres:18.3-alpine locally. Run in an empty scratch directory.
 
-- **`promote`, the default.** It behaves like a push to main: build, promote to
-  `main` and trigger Coolify.
-- **`build-only`.** It builds every image for the chosen ref, `main` or any other
-  branch, and pushes them as `sha-<commit>` candidates with the usual registry
-  cache, including the server's size check. It skips the Coolify credential
-  probe, promotes no `main` tag and never triggers Coolify.
+```bash
+repo="$PWD"
+scratch="$(mktemp -d)"
+CGO_ENABLED=0 go build -o "$scratch/router" ops/live/router.go
+(cd "$scratch" && sudo bash "$repo/ops/live/prove.sh")
+```
 
-Use `build-only` to pull and test the real production image, by its candidate
-tag, before it is promoted. A build-only run is never a promotion baseline: the
-next push still compares against the last run that actually promoted. A failed
-build-only run on main makes the next push rebuild every image, as any failed run
-does.
-
-The published images use Docker Official Images from Docker Hub
-(`docker.io/library`) for their Rust, Debian, Go and Caddy bases, as the CI
-PostgreSQL service does for `postgres:18.3-alpine`. GitHub-hosted builders hit
-the Amazon ECR Public mirror's anonymous data limit, which served the same
-images. Each base is pinned to its digest, so the bytes do not depend on the
-registry, and base-image security updates arrive through a reviewed digest
-change.
-
-Rust dependency builds are separate manifest/lockfile layers, reused through
-the existing registry build cache even on fresh runners. First-party stub
-artifacts are cleaned before copying real source, preventing Cargo from
-mistaking old source timestamps for fresh binaries. Keep the stub manifest
-and source lists aligned with workspace members and any future build scripts;
-the separately locked ingest workspace has its own dependency layer. The clients are
-built by `cargo xtask web --release`, the same command as locally: its own workspace,
-a wasm-bindgen library pinned to the application's version, and the Dockerfile's
-Binaryen and Tailwind, which `release:client` requires to match locally.
-The parallel native/WASM stages each use the Dockerfile's two Cargo jobs, which
-fit the 4-vCPU image runner. The value is fixed because it is part of the
-dependency layers' cache key; local builds can override `CARGO_BUILD_JOBS` with
-a Docker build argument.
-The client build fails when the map's compressed WASM is over its budget, so an
-over-budget image is never pushed. After pushing a server candidate, the build job
-checks that the image's `/app/backend-key` equals `cargo xtask release key` for the
-same commit; a mismatched candidate is never promoted.
+The probe publishes through a loopback registry, boots the legacy stack, adopts
+it, and drives each release and its rollback with a single open SSE connection,
+new connections, pages, CSS, territory reads and paired signed reports. A local
+feed gives each poll a unique owner. Only external Minecraft session verification
+is disabled. The probe checks the ordered history and archive in PostgreSQL,
+poll cadence, the SSE sequence and each container's identity and start time.
+It removes the test containers and volumes on exit.
 
 ## Client releases
 
@@ -126,67 +193,10 @@ What each part guarantees:
   served from a retained one. A `?v=` tile, font or icon comes from the release
   with that asset version, and an unknown version is not cached as immutable.
   Manifests and other control files are never served.
-- **Image deploys stay coherent with static releases.** On its first start, a new
-  server image installs and activates its own clients. It also activates them
-  when the live release was built for another backend. A restart of the same
-  image keeps a later static release or rollback.
 
-Deploy Images uses the same selector. A stylesheet-only change with an unchanged
-backend rebuilds, promotes and restarts nothing; its run notes that the change
-is published with `release:client` and `release:activate`. Because nothing is
-promoted, the next image-building change also rebuilds the server with that
-stylesheet. Hosted checks skip stylesheet-only changes, since no Rust source
-reads `client/input.css`. Mixed, shared, configuration and unknown changes
-select images as before.
-
-The server labels releases with the commit recorded in the image
-(`/app/source-commit`), not with a platform's `SOURCE_COMMIT` variable.
-
-## Service images without a full redeploy
-
-A Coolify deploy of the compose application stops every container before it
-starts the stack again. That holds even when a service's image and configuration
-are unchanged, so every normal deploy, including a hosted promote run, restarts
-all five services. Compose itself recreates only what changed, and
-`release:services` uses that directly for operator-driven image updates:
-
-```bash
-mise run release:services -- server --dry-run
-mise run release:services -- server            # or any of server, ingest, edge
-```
-
-`SEQUOIA_COMPOSE_EXEC` is the `docker compose` command prefix for the deployed
-project and its existing rendered configuration. For example:
-
-```bash
-ssh <host> docker compose -p <project> -f <rendered compose file> --env-file <its env file>
-```
-
-The tool never reads that configuration or its secrets.
-
-For the services named, the command:
-
-1. pulls their images;
-2. runs `up --detach --no-deps --wait --pull never`, which recreates a service
-   only if its image or configuration changed. A no-op recreates nothing.
-
-PostgreSQL, the backup and every unnamed service are left alone. The command
-records every service's container, image, state and health before and after. It
-fails if anything outside the selection was replaced, or if a named service is
-not running and healthy. `--dry-run` prints Compose's own dry-run plan.
-
-The command pulls whatever the deployed configuration references, normally the
-`main` tags. To prepare an image without a full redeploy:
-
-1. Build it with a `build-only` Deploy Images run.
-2. Move the referenced tag to the verified `sha-<commit>` digest, the registry
-   copy the promote job performs.
-3. Apply it with `release:services`.
-
-To roll an image back, point the referenced tag at the previous digest and run
-the same command. Static client releases are unaffected. Commits marked
-`[skip ci]` start no hosted deploy, and the next normal Coolify deploy restarts
-every service as before.
+The unmanaged Compose stack still reconciles the embedded clients at startup.
+On the managed stack the controller owns activation. Manual static changes can
+be superseded by the next published server artifact.
 
 ## Network and ingest policy
 
@@ -300,7 +310,7 @@ them from it and running `history rollback` is the way back.
 ## Monitoring
 
 - API health: `/api/health`; ingest health: `/health`.
-- Private Prometheus targets: `server:3000/api/metrics` and `ingest:3010/metrics`.
+- Private Prometheus targets: `map-live-router:3000/api/metrics` and `map-live-router:3010/metrics`.
 - Alert rules: [`ops/prometheus/alerts/sequoia-map-alerts.yml`](../ops/prometheus/alerts/sequoia-map-alerts.yml).
 
 The metrics endpoints describe their series. The alert rules cover target and

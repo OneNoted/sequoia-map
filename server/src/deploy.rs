@@ -65,7 +65,29 @@ impl Service for AppState {
     }
 
     async fn load(&self, bytes: Vec<u8>) -> Result<()> {
-        let snapshot: Handoff = serde_json::from_slice(&bytes)?;
+        let snapshot: Handoff = if let Some(bytes) = bytes.strip_prefix(b"bootstrap\n") {
+            let mut writer = WriterState::default();
+            let floor = writer
+                .recover(self.db.as_ref().unwrap())
+                .await
+                .map_err(Error::other)?;
+            let mut live: LiveState = serde_json::from_slice(bytes)?;
+            if live.territories.is_empty() || live.seq > floor {
+                return Err(Error::other("invalid legacy snapshot"));
+            }
+            live.seq = floor;
+            Handoff {
+                live,
+                writer,
+                overrides: Default::default(),
+                extra: Default::default(),
+                colors: self.guild_colors.read().await.clone(),
+                wars: None,
+                next_poll: 0,
+            }
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
         let LiveState {
             seq,
             timestamp,
@@ -83,6 +105,7 @@ impl Service for AppState {
             live_state_json,
             ownership_json,
         };
+        self.draining.store(false, Ordering::Release);
         self.next_seq.store(seq, Ordering::Relaxed);
         self.next_poll.store(snapshot.next_poll, Ordering::Relaxed);
         *self.history.lock().await = snapshot.writer;

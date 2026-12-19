@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a published Sequoia Map release
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

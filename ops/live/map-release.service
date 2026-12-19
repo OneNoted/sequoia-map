@@ -1,0 +1,11 @@
+[Unit]
+Description=Apply the published Sequoia Map release
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/sequoia-map
+ExecStart=/usr/bin/python3 deploy.py sync
+TimeoutStartSec=15min
+UMask=0077

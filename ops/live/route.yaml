@@ -1,0 +1,24 @@
+http:
+  routers:
+    map-live:
+      entryPoints: [https]
+      rule: Host(`map.seqwawa.com`)
+      priority: 1000
+      service: map-live
+      tls:
+        certResolver: letsencrypt
+    map-live-http:
+      entryPoints: [http]
+      rule: Host(`map.seqwawa.com`)
+      priority: 1000
+      middlewares: [map-redirect]
+      service: map-live
+  middlewares:
+    map-redirect:
+      redirectScheme:
+        scheme: https
+  services:
+    map-live:
+      loadBalancer:
+        servers:
+          - url: http://map-live-router:8080
