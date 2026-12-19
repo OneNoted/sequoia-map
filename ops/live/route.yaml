@@ -24,7 +24,8 @@ http:
   middlewares:
     map-retry:
       retry:
-        attempts: 8
+        attempts: 16
+        status: ["502", "504"]
         initialInterval: 100ms
     map-redirect:
       redirectScheme:

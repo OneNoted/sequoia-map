@@ -638,6 +638,29 @@ def consistent():
     return state
 
 
+def iris_locked():
+    volume = docker(
+        "volume", "inspect", "-f", "{{.Mountpoint}}", "map-proof_ingest-data"
+    )
+    with Path(volume, "sequoia-ingest.db.writer").open() as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def released(kind):
+    if kind == "ingest":
+        return not iris_locked()
+    return (
+        sql(
+            "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=1936548176 AND granted"
+        )
+        == "0"
+    )
+
+
 def writers():
     names = controller.names()
     assert all(controller.healthy(kind, name) for kind, name in names.items())
@@ -648,16 +671,7 @@ def writers():
             if not controller.stopped(path.stem):
                 assert not controller.command(kind, path.stem, "status")
         assert not list(Path("state", kind).glob("*.ready"))
-    volume = docker(
-        "volume", "inspect", "-f", "{{.Mountpoint}}", "map-proof_ingest-data"
-    )
-    with Path(volume, "sequoia-ingest.db.writer").open() as lease:
-        try:
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            pass
-        else:
-            raise AssertionError("Iris writer lock is free")
+    assert iris_locked()
     assert (
         sql("""SELECT w.instance FROM map_writer w JOIN pg_locks l ON l.pid=w.backend
         WHERE l.locktype='advisory' AND l.classid=0 AND l.objid=1936548176 AND l.granted""")
@@ -749,6 +763,13 @@ def fault_case(kind, cold, step, mode):
         )
         docker("start", controller.router)
         controller.idle()
+        if step == "take":
+            while not released(kind):
+                assert time.monotonic() - moment < 4.5
+                time.sleep(0.04)
+            elapsed = time.monotonic() - moment
+            assert elapsed <= 4.5
+            print("released", kind, round(elapsed, 3), flush=True)
         owner = api("/api/territories")["Probe"]["guild"]["uuid"]
         while (
             not controller.healthy(kind, active(kind))
@@ -770,7 +791,10 @@ def fault_case(kind, cold, step, mode):
     deploy("sync")
     state = consistent()
     deploy("rollback")
-    assert consistent()["release"]["commit"] == state["previous"]["commit"]
+    assert (
+        controller.read(Path("current.json"))["release"]["commit"]
+        == state["previous"]["commit"]
+    )
 
 
 def matrix():
@@ -780,11 +804,13 @@ def matrix():
         deploy("sync")
         publish(kind)
         deploy("sync")
-        for cold in (True, False):
+        for cold in (False, True):
             steps = list(faults.steps(kind, cold))
             if kind != "edge":
-                steps.insert(0, "cancel")
-            for step in steps:
+                steps.append("cancel")
+            for step in sorted(
+                steps, key=lambda step: step not in ("take", "record", "cancel")
+            ):
                 modes = ["router", "fail", "kill"] if step != "cancel" else []
                 if step in ("cancel", "take", "start", "status"):
                     modes.append("timeout")

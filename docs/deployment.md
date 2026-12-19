@@ -78,8 +78,10 @@ decision. A lost start or status reply cannot reverse it.
 The 12-second budget includes the last possible offer, watchdog scheduling
 and reacquisition with a responsive database. The next update also depends
 on the feed and poll interval. No sync, timer tick or working control socket
-is required. A restarted router reads the same names. Traefik retries
-transport failures on GET and HEAD while the router restarts.
+is required. A restarted router reads the same names. The
+[Traefik retry middleware](https://doc.traefik.io/traefik/reference/routing-configuration/http/middlewares/retry/)
+covers transport failures and 502 or 504 responses on GET and HEAD while
+the router restarts.
 
 Old reads drain for at most 2 seconds after start. Stragglers are cut and
 EventSource reconnects. A retry gets a fresh request group. The admin call
