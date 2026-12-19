@@ -342,7 +342,21 @@ pub async fn fact_page(
             },
         )
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    let states = state_rows
+    let states = state_events(state_rows, &names)?;
+    Ok(FactPage {
+        facts,
+        states,
+        has_more,
+    })
+}
+
+type DecodedState = (i64, DateTime<Utc>, DateTime<Utc>, state::Changes);
+
+fn state_events(
+    state_rows: Vec<DecodedState>,
+    names: &HashMap<i16, String>,
+) -> Result<Vec<HistoryStateEvent>, sqlx::Error> {
+    state_rows
         .into_iter()
         .map(|(seq, recorded_at, observed_at, changes)| {
             Ok(HistoryStateEvent {
@@ -363,12 +377,35 @@ pub async fn fact_page(
                     .collect::<Result<_, sqlx::Error>>()?,
             })
         })
-        .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    Ok(FactPage {
-        facts,
-        states,
-        has_more,
-    })
+        .collect()
+}
+
+pub async fn tick_changes(
+    pool: &sqlx::PgPool,
+    id: i64,
+) -> Result<Vec<HistoryStateEvent>, ReadError> {
+    let mut tx = snapshot(pool).await?;
+    let rows: Vec<StateTuple> = sqlx::query_as(
+        "SELECT h.stream_seq, h.recorded_at, h.observed_at, h.changes \
+         FROM resource_samples s JOIN history_api_state h USING (stream_seq) \
+         WHERE s.tick_id = $1 ORDER BY s.stream_seq",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let rows = rows
+        .into_iter()
+        .map(|(seq, recorded, observed, bytes)| {
+            Ok((seq, recorded, observed, state::decode(&bytes)?))
+        })
+        .collect::<Result<Vec<_>, state::StateError>>()?;
+    let names = sqlx::query_as("SELECT id, name FROM history_territory")
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+    tx.commit().await?;
+    Ok(state_events(rows, &names)?)
 }
 
 pub struct Bounds {
@@ -486,6 +523,19 @@ pub async fn expire_before(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    sqlx::query("DELETE FROM history_resource_poll WHERE observed_at <= $1")
+        .bind(anchor)
+        .execute(&mut *tx)
+        .await?;
+    if states > 0 {
+        sqlx::query(
+            "DELETE FROM resource_samples WHERE tick_id < ( \
+                 SELECT tick_id FROM resource_samples WHERE stream_seq >= \
+                    (SELECT min(stream_seq) FROM history_api_state) ORDER BY stream_seq LIMIT 1)",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
     let checkpoints = sqlx::query("DELETE FROM history_checkpoint WHERE taken_at < $1")
         .bind(anchor)
         .execute(&mut *tx)

@@ -75,6 +75,7 @@ pub struct StateChanges {
 }
 
 struct PendingBatch {
+    poll: Option<super::ticks::Poll>,
     recorded_at: DateTime<Utc>,
     facts: Vec<PendingFact>,
     reports: Vec<Report>,
@@ -367,6 +368,18 @@ impl WriterState {
         changes
     }
 
+    pub fn stage_poll(&mut self, poll: super::ticks::Poll) {
+        self.pending.push_back(PendingBatch {
+            recorded_at: poll.observed_at,
+            poll: Some(poll),
+            facts: Vec::new(),
+            reports: Vec::new(),
+            states: None,
+            checkpoint: None,
+        });
+        self.pending_items += 1;
+    }
+
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -475,6 +488,7 @@ impl WriterState {
                 self.state_bytes_since_capture.saturating_add(state_bytes);
         }
         let batch = PendingBatch {
+            poll: None,
             recorded_at,
             facts,
             reports: commit.reports,
@@ -489,7 +503,7 @@ impl WriterState {
 
     /// Commit whatever is pending, oldest first; on failure keep it, within its bound.
     pub async fn retry(&mut self, pool: &sqlx::PgPool) -> CommitOutcome {
-        if self.pending.is_empty() {
+        if !self.has_pending() {
             return CommitOutcome::Durable { facts: 0 };
         }
         let pending_facts = self.pending_facts;
@@ -621,6 +635,11 @@ impl WriterState {
         }
         archive::insert(&mut tx, &reports, archive::OnSameKey::Keep).await?;
 
+        super::ticks::insert_polls(
+            &mut tx,
+            self.pending.iter().filter_map(|b| b.poll).collect(),
+        )
+        .await?;
         let mut state_rows = StateColumns::default();
         for batch in &self.pending {
             let Some(states) = &batch.states else {

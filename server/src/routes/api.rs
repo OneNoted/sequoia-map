@@ -261,13 +261,14 @@ pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     let seq_live_handoff_v1 = state.seq_live_handoff_v1;
     let observability = state.observability.snapshot();
 
-    let body = render_prometheus_metrics(
+    let mut body = render_prometheus_metrics(
         territory_count,
         guild_cache_size,
         history_available,
         seq_live_handoff_v1,
         observability,
     );
+    state.resource_metrics.render(&mut body);
 
     (
         [

@@ -71,8 +71,9 @@ pub struct Tick {
     pub latest: DateTime<Utc>,
     pub period_us: Option<i64>,
     pub predicted: Option<DateTime<Utc>>,
-    pub missed: Option<i64>,
+    pub missed: Option<i32>,
     pub continuity: &'static str,
+    pub interruption: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -92,6 +93,7 @@ pub struct Clock {
     last_id: i64,
     last_best: i64,
     period: Option<i64>,
+    issued: Option<i64>,
 }
 
 fn median(values: &mut [i64]) -> i64 {
@@ -114,7 +116,10 @@ impl Clock {
         if slopes.is_empty() {
             return measured;
         }
-        let period = median(&mut slopes);
+        let period = match self.period {
+            Some(p) if self.points.len() < 5 => p,
+            _ => median(&mut slopes),
+        };
         self.period = Some(period);
         let mut times: Vec<_> = self
             .points
@@ -152,9 +157,12 @@ impl Clock {
             earliest: earliest.map(from_micros),
             latest: from_micros(latest),
             period_us: self.period,
-            predicted: self.forecast(),
+            predicted: self
+                .forecast()
+                .filter(|_| self.issued.is_some_and(|t| t < measured)),
             missed: None,
             continuity: "start",
+            interruption,
         };
         let delta = measured - self.last_best;
         let same = self
@@ -164,33 +172,42 @@ impl Clock {
             tick.continuity = "no_consensus";
             self.points.clear();
             self.period = None;
-        } else if !self.points.is_empty() && delta.abs() < same {
-            tick.id = self.last_id;
-            tick.continuity = "repeat";
+            tick.period_us = None;
             tick.predicted = None;
-            tick.missed = Some(0);
+        } else if !self.points.is_empty() && delta < same {
+            tick.id = self.last_id;
+            tick.predicted = None;
+            if delta < -same {
+                tick.continuity = "regression";
+            } else {
+                tick.continuity = "repeat";
+                tick.missed = Some(0);
+            }
         } else {
             if let Some(period) = self.period {
+                let expected = self.last_best + period;
+                let compatible = earliest.is_some_and(|lo| (lo..=latest).contains(&expected));
                 let steps = ((delta + period / 2) / period).max(1);
                 let residual = (delta - steps * period).abs();
-                if residual > period / 4 || delta <= 0 {
-                    tick.continuity = "phase_break";
+                if steps == 1 && (residual <= period / 4 || compatible) {
+                    tick.continuity = "continuous";
+                    tick.missed = Some(0);
+                } else {
                     self.points.clear();
-                    self.period = None;
-                } else if steps > 1 {
-                    tick.continuity = "gap";
-                    if steps <= 4
+                    tick.continuity = if steps == 1 { "phase_break" } else { "gap" };
+                    if steps > 1
+                        && steps <= 4
+                        && residual <= period / 4
                         && earliest.is_some_and(|lo| {
                             lo > self.last_best + steps * period - period / 2
                                 && latest < self.last_best + steps * period + period / 2
                         })
                     {
-                        tick.missed = Some(steps - 1);
+                        tick.missed = Some((steps - 1) as i32);
                     }
-                    self.points.clear();
-                } else {
-                    tick.continuity = "continuous";
-                    tick.missed = Some(0);
+                    if steps > 4 {
+                        self.period = None;
+                    }
                 }
             } else if !self.points.is_empty() && (interruption.is_some() || delta <= 0) {
                 self.points.clear();
@@ -200,11 +217,9 @@ impl Clock {
                 .clamp(earliest.unwrap_or(i64::MIN), latest);
             self.last_best = best;
             self.last_id = stream_seq;
+            self.issued = Some(micros(observed_at));
             tick.best = from_micros(best);
             tick.period_us = self.period;
-        }
-        if let Some(cause) = interruption {
-            tick.continuity = cause;
         }
         Sample {
             stream_seq,

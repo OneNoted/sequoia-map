@@ -127,3 +127,31 @@ impl Feed {
         })
     }
 }
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Poll {
+    pub observed_at: DateTime<Utc>,
+    pub restarted: bool,
+    pub headers: Option<Headers>,
+}
+
+pub async fn insert_polls(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    mut polls: Vec<Poll>,
+) -> Result<(), sqlx::Error> {
+    for poll in &mut polls {
+        poll.observed_at = crate::history::from_micros(poll.observed_at.timestamp_micros());
+    }
+    if !polls.is_empty() {
+        sqlx::query(
+            "INSERT INTO history_resource_poll (observed_at, restarted, headers) \
+             SELECT * FROM jsonb_to_recordset($1) \
+                 AS poll(observed_at timestamptz, restarted bool, headers jsonb) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(sqlx_core::types::Json(polls))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}

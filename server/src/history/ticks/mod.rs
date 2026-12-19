@@ -1,5 +1,10 @@
 mod clock;
+mod metrics;
+mod store;
 mod timing;
+
+pub use metrics::Metrics;
+pub use store::{catch_up, run};
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -13,9 +18,24 @@ use crate::services::territory_poller::fetch_territories;
 use crate::state::AppState;
 use clock::{Clock, phase};
 use timing::Feed;
-pub use timing::Headers;
+pub use timing::{Headers, Poll, insert_polls};
 
-pub async fn watch(duration: Duration) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run_cli(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    match args {
+        [action, seconds] if action == "watch" => {
+            watch(Duration::from_secs(seconds.parse()?)).await
+        }
+        [action, id] if action == "changes" => {
+            let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+            let events = super::read::tick_changes(&pool, id.parse()?).await?;
+            println!("{}", serde_json::to_string(&events)?);
+            Ok(())
+        }
+        _ => Err("usage: sequoia-server ticks watch SECONDS | ticks changes TICK_ID".into()),
+    }
+}
+
+async fn watch(duration: Duration) -> Result<(), Box<dyn std::error::Error>> {
     let client = AppState::new(None).http_client;
     let url = wynncraft_territory_url();
     let mut previous = HashMap::<String, TerritoryState>::new();
