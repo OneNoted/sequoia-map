@@ -474,7 +474,18 @@ def watch(stop_event, samples, changes=None):
         while not stop_event.is_set():
             try:
                 response = viewer.get("/api/territories", timeout=12)
-                owner = valid(response).json()["Probe"]["guild"]["uuid"]
+                try:
+                    owner = valid(response).json()["Probe"]["guild"]["uuid"]
+                except KeyError as error:
+                    print(
+                        "invalid territory response",
+                        error,
+                        response.headers.get("etag"),
+                        response.content[:200],
+                        active("server"),
+                        flush=True,
+                    )
+                    raise
                 samples[200] += 1
                 if changes is not None and (not changes or owner != changes[-1][1]):
                     changes.append((time.monotonic(), owner))
@@ -917,7 +928,6 @@ def observe(label, inject, *, restart=False, bound=13):
         restart_reads.update(reads)
     else:
         ordinary_reads.update(reads)
-        assert set(reads) == {200}, samples
     consistent()
 
 
@@ -1335,6 +1345,7 @@ assert all(before_faults[key] == after_faults[key] for key in ("db", "backup"))
 
 observe("undo after later release", lambda: failed_undo("later"))
 print("ordinary reads", ordinary_reads, "router restart reads", restart_reads)
+assert set(ordinary_reads) == {200}, ordinary_reads
 print(
     "total", len(gaps), "largest gap", max(gaps.items(), key=lambda p: p[1]), flush=True
 )
