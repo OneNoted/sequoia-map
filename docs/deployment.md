@@ -63,8 +63,11 @@ attempt for 10 seconds. Old reads drain for at most 2 seconds after start.
 Stragglers are cut and EventSource reconnects. The admin call times out at
 40 seconds. An already dead writer, a host failure or a database outage has
 a separate recovery time, including the timer interval and container startup.
+On a transport error the router can wait up to 4 seconds for a replacement
+and retry a bodyless GET or HEAD once. It never retries a POST.
 
-If the active process cannot answer, sync and rollback stop its restart loop,
+Sync checks the local release before contacting the registry. If an active
+process cannot answer, sync and rollback stop its restart loop,
 stop the container and take over from durable storage without a freeze.
 Recovery skips the unused sequence reservation. Only a cooperative handoff
 can preserve an in-memory queue. The controller records the committed release,

@@ -162,14 +162,14 @@ def publish(kind):
             digests[image] = next(ref for ref in names if ref.startswith(repo + "@"))
         refs[service] = digests[image]
     api_key = "updated" if kind == "server" else "original"
-    release = dict(
-        commit=hashlib.sha1(kind.encode()).hexdigest(),
-        images=refs,
-        api=api_key,
-        compose=Path("compose.yaml").read_text(),
-        run=next(serial),
-        attempt=1,
-    )
+    release = {
+        "commit": hashlib.sha1(kind.encode()).hexdigest(),
+        "images": refs,
+        "api": api_key,
+        "compose": Path("compose.yaml").read_text(),
+        "run": next(serial),
+        "attempt": 1,
+    }
     payload = json.dumps(release)
     Path("proof.json").write_text(payload + "\n")
     Path("signature").write_text(base64.b64encode(key.sign(payload.encode())).decode())
@@ -190,6 +190,7 @@ def publish(kind):
 def deploy(action, success=True):
     process = subprocess.run(
         [sys.executable, "-B", __file__, action],
+        check=False,
         timeout=110,
         capture_output=True,
         text=True,
@@ -448,7 +449,7 @@ def watch(stop_event, samples):
                 response = viewer.get("/api/territories", timeout=2)
                 samples[response.status_code] += 1
                 valid(response).json()["Probe"]
-            except Exception as error:
+            except (httpx.HTTPError, AssertionError, KeyError, ValueError) as error:
                 samples[type(error).__name__] += 1
             stop_event.wait(0.04)
 
@@ -461,7 +462,7 @@ def cutover(fail):
     worker = threading.Thread(target=watch, args=(end, samples))
     worker.start()
     try:
-        process = subprocess.run(["bash", "cutover.sh"], timeout=130)
+        process = subprocess.run(["bash", "cutover.sh"], timeout=130, check=False)
         assert bool(process.returncode) == fail
         time.sleep(0.8)
         page = valid(client().get("/api/territories"))
@@ -576,7 +577,7 @@ def live_viewer(end, samples):
                     while not end.is_set():
                         frame(lines)
                         samples["frames"] += 1
-            except Exception:
+            except (httpx.HTTPError, EOFError):
                 if not end.is_set():
                     samples["reconnects"] += 1
                     end.wait(0.25)
@@ -663,6 +664,7 @@ def unmanaged():
                 kind,
             ],
             timeout=15,
+            check=False,
             capture_output=True,
             text=True,
             env={
@@ -679,7 +681,11 @@ def unmanaged():
         docker("update", "--restart", "no", legacy)
         docker("start", legacy)
         result = subprocess.run(
-            ["docker", "wait", legacy], capture_output=True, text=True, timeout=15
+            ["docker", "wait", legacy],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
         )
         assert int(result.stdout) != 0
         print(
@@ -774,7 +780,7 @@ publish("server")
 observe("untrusted", reject)
 observe("unmanaged", unmanaged)
 for action in ("ping", "freeze", "load", "drain", "start", "started"):
-    observe("kill at " + action, lambda: kill_at(action))
+    observe("kill at " + action, lambda action=action: kill_at(action))
 observe("deployer killed", interrupted)
 with stalled("GET", "/api/events"):
     observe("stalled stream", lambda: deploy("rollback"))

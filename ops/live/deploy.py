@@ -447,7 +447,12 @@ def adopt():
     check()
     save(
         "current.json",
-        dict(release=release, previous=None, seen=publication(release), names=names()),
+        {
+            "release": release,
+            "previous": None,
+            "seen": publication(release),
+            "names": names(),
+        },
     )
 
 
@@ -458,12 +463,11 @@ def restore():
         deadline = time.monotonic() + 20
         while True:
             try:
-                if command(kind, name, "status"):
-                    if not command(kind, name, "freeze"):
-                        time.sleep(0.1)
-                        if time.monotonic() < deadline:
-                            continue
-                        raise TimeoutError("writer did not stop")
+                if command(kind, name, "status") and not command(kind, name, "freeze"):
+                    time.sleep(0.1)
+                    if time.monotonic() < deadline:
+                        continue
+                    raise TimeoutError("writer did not stop")
             except (OSError, RuntimeError):
                 docker("restart", "-t", "1", name)
                 ready(
@@ -510,22 +514,26 @@ def reconcile(state):
 
 def deploy(state, release, seen):
     old = state["release"]
-    hashes = {kind: fingerprint(release, kind) for kind in KINDS}
+    repair = publication(release) == publication(old)
+    hashes = (
+        old["hashes"]
+        if repair
+        else {kind: fingerprint(release, kind) for kind in KINDS}
+    )
     changed = [
         kind
         for kind in KINDS
         if hashes[kind] != old["hashes"][kind] or not healthy(kind, active(kind))
     ]
+    if repair and not changed:
+        return
     client = release["images"]["server"] != old["images"]["server"]
-    staged = clients(release) if client else old["staged"]
-    prepared = {}
     write(ROOT / "pending", release["commit"])
     try:
+        staged = clients(release) if client else old["staged"]
         for kind in changed:
             name = candidate(kind)
-            prepared[kind] = name
             start(release, kind, name)
-        for kind, name in prepared.items():
             switch(kind, name)
         if client:
             activate(staged)
@@ -535,18 +543,18 @@ def deploy(state, release, seen):
         )
         save(
             "current.json",
-            dict(
-                release=dict(release, hashes=hashes, staged=staged),
-                previous=previous,
-                seen=seen,
-                names=names(),
-            ),
+            {
+                "release": dict(release, hashes=hashes, staged=staged),
+                "previous": previous,
+                "seen": seen,
+                "names": names(),
+            },
         )
     except Exception:
         reconcile(state)
         raise
-    (ROOT / "pending").unlink(missing_ok=True)
     cleanup()
+    (ROOT / "pending").unlink(missing_ok=True)
     print(release["commit"], *changed, "client" if client else "")
 
 
@@ -566,21 +574,31 @@ def main(args):
                 ):
                     sys.exit("adoption is not complete")
                 state = read(ROOT / "current.json")
-                reconcile(state)
+                if (ROOT / "pending").exists():
+                    reconcile(state)
                 if args == ["rollback"]:
                     if not state["previous"]:
                         sys.exit("no previous release")
                     deploy(state, state["previous"], state["seen"])
                     return
                 try:
+                    deploy(state, state["release"], state["seen"])
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    print(f"Local recovery failed: {error}", file=sys.stderr)
+                state = read(ROOT / "current.json")
+                try:
                     release = published()
-                except Exception as error:
+                except (
+                    OSError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    subprocess.SubprocessError,
+                ) as error:
                     print(f"Ignored live release: {error}", file=sys.stderr)
-                    release = state["release"]
+                    return
                 if publication(release) > state["seen"]:
                     deploy(state, release, publication(release))
-                elif any(not healthy(kind, active(kind)) for kind in KINDS):
-                    deploy(state, state["release"], state["seen"])
             case _:
                 sys.exit("deploy.py prepare | adopt | restore | sync | rollback")
 
