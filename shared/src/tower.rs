@@ -133,6 +133,73 @@ pub fn calc_ehp(
     calc_stat(base_ehp, is_hq, connections, externals)
 }
 
+fn war_clock(text: &str) -> Option<chrono::NaiveTime> {
+    let text = text.trim();
+    let (hour, rest) = text.split_once(':')?;
+    let (minute, second) = rest.split_once(':')?;
+    let whole_seconds = second.split('.').next()?;
+    if !(1..=2).contains(&hour.len())
+        || minute.len() != 2
+        || whole_seconds.len() != 2
+        || whole_seconds >= "60"
+        || text.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn boss_health(text: &str) -> Option<f64> {
+    if text.contains(',') {
+        let mut groups = text.split(',');
+        if !(1..=3).contains(&groups.next()?.len()) || !groups.all(|group| group.len() == 3) {
+            return None;
+        }
+    }
+    Some(text.replace(',', "").parse::<u64>().ok()? as f64)
+}
+
+pub fn calc_team_dps(
+    entered: &str,
+    finished: &str,
+    health: &str,
+    defense: &str,
+    tower_health: f64,
+    tower_defense: f64,
+) -> Option<f64> {
+    use crate::war_board::QUEUE_ENTRY_TO_START_SECS;
+    use chrono::TimeDelta;
+
+    let mut elapsed = war_clock(finished)? - war_clock(entered)?;
+    if elapsed < TimeDelta::zero() {
+        elapsed += TimeDelta::days(1);
+    }
+    let fighting = elapsed - TimeDelta::seconds(QUEUE_ENTRY_TO_START_SECS);
+    if fighting <= TimeDelta::zero() {
+        return None;
+    }
+
+    let hp = match health.trim() {
+        "" => tower_health,
+        value => boss_health(value)?,
+    };
+    let def = match defense.trim() {
+        "" => tower_defense,
+        value => value
+            .strip_suffix('%')
+            .unwrap_or(value)
+            .trim_end()
+            .parse()
+            .ok()?,
+    };
+    if !(0.0..100.0).contains(&def) {
+        return None;
+    }
+    let ehp = hp / (1.0 - def / 100.0);
+    let dps = ehp / fighting.as_seconds_f64();
+    (dps.is_finite() && dps > 0.0).then_some(dps)
+}
+
 /// Compute integer defense index from upgrade levels and HQ/network state.
 ///
 /// Base formula:
@@ -346,11 +413,91 @@ pub fn format_stat(val: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DefenseRating, HEALTHS, calc_defense_index, calc_dps, calc_dps_range, calc_ehp, calc_stat,
-        count_guild_connections, find_externals, format_stat,
+        DEFENSES, DefenseRating, HEALTHS, calc_defense_index, calc_dps, calc_dps_range, calc_ehp,
+        calc_stat, calc_team_dps, count_guild_connections, find_externals, format_stat, war_clock,
     };
     use crate::test_support::assert_close;
     use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn war_clocks_require_a_complete_time_of_day() {
+        assert_eq!(war_clock(" 9:04:37 "), war_clock("09:04:37"));
+        for text in [
+            "",
+            "noon",
+            "21:04",
+            "21:04:3",
+            "24:00:00",
+            "12:60:00",
+            "12:59:60",
+            "12:59:30pm",
+            "12:59:00:00",
+        ] {
+            assert_eq!(war_clock(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn team_dps_uses_boss_bar_values_and_excludes_entry_time() {
+        let dps = calc_team_dps(
+            "21:04:37",
+            "21:05:42",
+            "1,500,000",
+            "62.5%",
+            300_000.0,
+            10.0,
+        );
+        assert_eq!(dps, Some(100_000.0));
+    }
+
+    #[test]
+    fn team_dps_uses_the_configured_tower_for_each_blank_field() {
+        let hp = calc_stat(HEALTHS[5], true, 4, 8);
+        let dps = |health, defense| {
+            calc_team_dps("9:00:00", "9:01:25", health, defense, hp, DEFENSES[3]).unwrap()
+        };
+        assert_close(dps("", ""), calc_ehp(5, 3, true, 4, 8) / 60.0);
+        assert_close(dps("450000", ""), 20_000.0);
+        assert_close(dps("", "50"), hp * 2.0 / 60.0);
+    }
+
+    #[test]
+    fn team_dps_rolls_over_at_midnight() {
+        assert_eq!(
+            calc_team_dps("23:59:50", "00:00:16.5", "300000", "0%", 0.0, 0.0),
+            Some(200_000.0)
+        );
+    }
+
+    #[test]
+    fn team_dps_needs_positive_fight_time() {
+        for end in ["", "bad", "23:59:50", "23:59:59", "00:00:15"] {
+            assert_eq!(
+                calc_team_dps("23:59:50", end, "", "", 300_000.0, 10.0),
+                None,
+                "{end}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_boss_bar_values_do_not_fall_back_to_the_tower() {
+        for (hp, def) in [
+            ("0", ""),
+            ("-1", ""),
+            ("3,00", ""),
+            ("NaN", ""),
+            ("", "100%"),
+            ("", "-1"),
+            ("", "inf"),
+            ("", "NaN"),
+        ] {
+            assert_eq!(
+                calc_team_dps("21:04:37", "21:05:42", hp, def, 300_000.0, 10.0),
+                None
+            );
+        }
+    }
 
     #[test]
     fn count_guild_connections_counts_same_guild_within_three_hops_as_externals() {

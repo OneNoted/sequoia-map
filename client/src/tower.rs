@@ -329,7 +329,59 @@ pub fn TowerCalculator() -> impl IntoView {
                     </dd>
                 </div>
             </dl>
+
+            <TeamDps health=health_val defense=defense_pct />
         </section>
+    }
+}
+
+fn grouped_number(value: f64) -> String {
+    let mut digits = format!("{value:.0}");
+    for index in (1..digits.len()).rev().skip(2).step_by(3) {
+        digits.insert(index, ',');
+    }
+    digits
+}
+
+#[component]
+fn TeamDps(health: Memo<f64>, defense: Memo<f64>) -> impl IntoView {
+    let entered = RwSignal::new(String::new());
+    let finished = RwSignal::new(String::new());
+    let boss_health = RwSignal::new(String::new());
+    let boss_defense = RwSignal::new(String::new());
+    let result = move || {
+        tower::calc_team_dps(
+            &entered.read(),
+            &finished.read(),
+            &boss_health.read(),
+            &boss_defense.read(),
+            health.get(),
+            defense.get(),
+        )
+        .map_or_else(|| "–".to_string(), grouped_number)
+    };
+
+    view! {
+        <div class="tower-team" role="group" aria-labelledby="team-dps-heading">
+            <h4 class="tcard-section-title" id="team-dps-heading">"Team DPS"</h4>
+            <output class="tower-dps" aria-labelledby="team-dps-heading">{result}</output>
+            <label>"Entered"
+                <input type="text" placeholder="HH:MM:SS" autocomplete="off"
+                    on:input=move |ev| entered.set(event_target_value(&ev)) />
+            </label>
+            <label>"Finished"
+                <input type="text" placeholder="HH:MM:SS" autocomplete="off"
+                    on:input=move |ev| finished.set(event_target_value(&ev)) />
+            </label>
+            <label>"Tower HP"
+                <input type="text" inputmode="numeric" placeholder=move || grouped_number(health.get())
+                    on:input=move |ev| boss_health.set(event_target_value(&ev)) />
+            </label>
+            <label>"Defense %"
+                <input type="text" inputmode="decimal" placeholder=move || format!("{}%", defense.get())
+                    on:input=move |ev| boss_defense.set(event_target_value(&ev)) />
+            </label>
+        </div>
     }
 }
 

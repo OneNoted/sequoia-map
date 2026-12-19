@@ -3692,10 +3692,8 @@ body:has(.timeline-bar) .tcard-peek {
   background: var(--color-surface-hover);
 }
 
-.tower-stepper > input {
-  width: 30px;
-  border: 0;
-  border-inline: 1px solid var(--color-border-subtle);
+.tower-stepper > input,
+.tower-team input {
   background: var(--color-deep);
   color: var(--color-text-primary);
   font-family: var(--font-mono);
@@ -3704,6 +3702,13 @@ body:has(.timeline-bar) .tcard-peek {
   appearance: textfield;
 }
 
+.tower-stepper > input {
+  width: 30px;
+  border: 0;
+  border-inline: 1px solid var(--color-border-subtle);
+}
+
+.tower-team input:focus-visible,
 .tower-stepper > input:focus-visible { outline: 1px solid var(--color-gold); }
 
 @media (pointer: coarse) {
@@ -3725,20 +3730,38 @@ body:has(.timeline-bar) .tcard-peek {
   color: var(--color-gold);
 }
 
-.tower-results {
+.tower-results,
+.tower-team {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   margin-top: 12px;
   padding-top: 10px;
   border-top: 1px solid rgba(245, 197, 66, 0.25);
 }
 
+.tower-results { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+.tower-team { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.tower-team output { text-align: right; }
+
+.tower-team input {
+  display: block;
+  width: 100%;
+  margin-top: 3px;
+  min-height: 28px;
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 4px;
+}
+
+.tower-team input::placeholder { color: var(--color-text-secondary); }
+
+.tower-team label,
 .tower-results dt {
   font-size: 0.74rem;
   color: var(--color-text-secondary);
 }
 
+.tower-team output,
 .tower-results dd {
   font-family: var(--font-mono);
   font-size: 0.9rem;
