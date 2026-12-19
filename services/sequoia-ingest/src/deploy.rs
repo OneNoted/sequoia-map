@@ -66,7 +66,71 @@ struct Handoff {
     grace: Option<i64>,
 }
 
+pub fn writer(url: &str) -> Result<std::fs::File> {
+    let opts = url
+        .parse::<sqlx_sqlite::SqliteConnectOptions>()
+        .map_err(std::io::Error::other)?;
+    let path = opts.get_filename().with_added_extension("writer");
+    let lease = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    lease.try_lock().map_err(std::io::Error::other)?;
+    Ok(lease)
+}
+
+impl AppState {
+    async fn writer_mode(&self, managed: bool) -> Result<()> {
+        let mut tx = self.db.begin().await.map_err(std::io::Error::other)?;
+        let current: i32 = sqlx_core::query_scalar::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type='view' AND name='raw_reports'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(std::io::Error::other)?;
+        if managed != (current != 0) {
+            let sql = if managed {
+                "ALTER TABLE raw_reports RENAME TO managed_reports;
+                 CREATE VIEW raw_reports AS SELECT * FROM managed_reports;
+                 CREATE TRIGGER record_report INSTEAD OF INSERT ON raw_reports BEGIN
+                    INSERT INTO managed_reports(kind,reporter_id,ip_address,received_at,payload)
+                    VALUES(NEW.kind,NEW.reporter_id,NEW.ip_address,NEW.received_at,NEW.payload);
+                 END;
+                 CREATE TRIGGER expire_report INSTEAD OF DELETE ON raw_reports BEGIN
+                    DELETE FROM managed_reports WHERE id=OLD.id;
+                 END;"
+            } else {
+                "DROP VIEW raw_reports; ALTER TABLE managed_reports RENAME TO raw_reports;"
+            };
+            sqlx::query(sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(std::io::Error::other)?;
+        }
+        tx.commit().await.map_err(std::io::Error::other)
+    }
+}
+
 impl Service for AppState {
+    type Lease = std::fs::File;
+
+    async fn acquire(&self) -> Result<Self::Lease> {
+        let lease = writer(&self.cfg.db_url)?;
+        self.writer_mode(true).await?;
+        Ok(lease)
+    }
+
+    async fn legacy(&self) -> Result<()> {
+        let _lease = writer(&self.cfg.db_url)?;
+        self.writer_mode(false).await
+    }
+
+    async fn recover(&self) -> Result<()> {
+        bootstrap_reporters(self)
+            .await
+            .map_err(std::io::Error::other)
+    }
+
     fn gate(&self) -> Gate {
         self.writer_gate.clone()
     }

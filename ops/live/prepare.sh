@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-cd /opt/sequoia-map
+cd "$(dirname "$0")"
+gh attestation verify --help | grep -- --source-digest >/dev/null
+docker buildx version
 project="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' edge-sequoia-map)"
 test -n "$project"
 docker network inspect "$project" >/dev/null

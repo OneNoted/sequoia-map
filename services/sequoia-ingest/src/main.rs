@@ -604,11 +604,18 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cfg = Config::from_env()?;
+    let _writer = if std::env::var_os("MAP_INSTANCE").is_none() {
+        Some(deploy::writer(&cfg.db_url)?)
+    } else {
+        None
+    };
     let db = SqlitePoolOptions::new()
         .max_connections(5)
         .connect(&cfg.db_url)
         .await?;
-    initialize_db(&db).await?;
+    if _writer.is_some() {
+        initialize_db(&db).await?;
+    }
 
     let state = AppState {
         cfg: cfg.clone(),
@@ -632,7 +639,9 @@ async fn main() -> anyhow::Result<()> {
         writer_gate: Default::default(),
     };
 
-    bootstrap_reporters(&state).await?;
+    if _writer.is_some() {
+        bootstrap_reporters(&state).await?;
+    }
 
     handoff::listen(state.clone()).await?;
     spawn_retention_task(state.clone());

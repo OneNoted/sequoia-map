@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,42 +12,94 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sync"
 	"time"
 )
 
-type instance struct {
-	name     string
-	url      *url.URL
-	proxy    *httputil.ReverseProxy
-	requests sync.WaitGroup
-	streams  sync.WaitGroup
+const (
+	handoff      = 8 * time.Second
+	commandLimit = 3500 * time.Millisecond
+	grace        = 2 * time.Second
+)
+
+var valid = regexp.MustCompile("^[a-z0-9-]+$")
+var busy = errors.New("writer busy")
+var upstream = &http.Transport{
+	DialContext:           (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+	ResponseHeaderTimeout: 12 * time.Second,
+	IdleConnTimeout:       30 * time.Second,
+	MaxIdleConnsPerHost:   32,
 }
 
+type group struct {
+	mu    sync.Mutex
+	count int
+	done  chan struct{}
+	ctx   context.Context
+	cut   context.CancelFunc
+}
+
+func (g *group) join() (context.Context, func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.count == 0 {
+		g.done = make(chan struct{})
+		g.ctx, g.cut = context.WithCancel(context.Background())
+	}
+	g.count++
+	return g.ctx, func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.count--
+		if g.count == 0 {
+			close(g.done)
+			g.cut()
+		}
+	}
+}
+
+func (g *group) finish(deadline time.Time) {
+	g.mu.Lock()
+	if g.count == 0 {
+		g.mu.Unlock()
+		return
+	}
+	done, cut := g.done, g.cut
+	g.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(time.Until(deadline)):
+		cut()
+		log.Print("cut stragglers at drain limit")
+	}
+}
+
+type instance struct {
+	name                     string
+	url                      *url.URL
+	proxy                    *httputil.ReverseProxy
+	requests, posts, streams group
+}
 type service struct {
 	kind, port, path string
-	writes           sync.RWMutex
 	mu               sync.Mutex
 	live             *instance
+	paused           chan struct{}
 }
 
 func (s *service) target(name string) *instance {
 	u := &url.URL{Scheme: "http", Host: name + s.port}
-	return &instance{name: name, url: u, proxy: httputil.NewSingleHostReverseProxy(u)}
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	proxy.Transport = upstream
+	return &instance{name: name, url: u, proxy: proxy}
 }
-
 func open(kind, port string) *service {
 	path := "/state/" + kind + "/active"
 	name, err := os.ReadFile(path)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if len(name) == 0 {
-		name, err = os.ReadFile("/state/" + kind + "/bootstrap")
-		if err != nil {
-			log.Fatal(err)
-		}
+	if err != nil || !valid.Match(name) {
+		log.Fatalf("invalid active %s: %v", kind, err)
 	}
 	s := &service{kind: kind, port: port, path: path}
 	s.live = s.target(string(name))
@@ -54,23 +107,50 @@ func open(kind, port string) *service {
 }
 
 func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.kind != "edge" && r.Method != "GET" && r.Method != "HEAD" {
-		s.writes.RLock()
-		defer s.writes.RUnlock()
-	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	post := s.kind != "edge" && r.Method != "GET" && r.Method != "HEAD"
 	s.mu.Lock()
+	for post && s.paused != nil {
+		resumed := s.paused
+		s.mu.Unlock()
+		select {
+		case <-resumed:
+		case <-ctx.Done():
+			http.Error(w, "deployment timeout", 503)
+			return
+		}
+		s.mu.Lock()
+	}
 	target := s.live
-	target.requests.Add(1)
+	group := &target.requests
+	if post {
+		group = &target.posts
+	}
+	drain, leave := group.join()
 	s.mu.Unlock()
-	defer target.requests.Done()
-	target.proxy.ServeHTTP(w, r)
+	defer leave()
+	rc := http.NewResponseController(w)
+	stopped := make(chan struct{})
+	stop := context.AfterFunc(drain, func() {
+		defer close(stopped)
+		cancel()
+		rc.SetReadDeadline(time.Now())
+		rc.SetWriteDeadline(time.Now())
+	})
+	defer func() {
+		if !stop() {
+			<-stopped
+		}
+	}()
+	target.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
 type streamWriter struct{ http.ResponseWriter }
 
 func (w streamWriter) Write(b []byte) (int, error) {
 	rc := http.NewResponseController(w.ResponseWriter)
-	rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	rc.SetWriteDeadline(time.Now().Add(grace))
 	n, err := w.ResponseWriter.Write(b)
 	if err == nil {
 		err = rc.Flush()
@@ -81,9 +161,11 @@ func (w streamWriter) Write(b []byte) (int, error) {
 
 func (s *service) events(w http.ResponseWriter, r *http.Request) {
 	var previous *instance
+	var leave func()
+	var drain context.Context
 	defer func() {
-		if previous != nil {
-			previous.streams.Done()
+		if leave != nil {
+			leave()
 		}
 	}()
 	for {
@@ -93,23 +175,34 @@ func (s *service) events(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 			return
 		}
-		target.streams.Add(1)
+		current, done := target.streams.join()
 		s.mu.Unlock()
-		req, _ := http.NewRequestWithContext(r.Context(), "GET", target.url.String()+"/api/events", nil)
+		ctx, cancel := context.WithCancel(r.Context())
+		stop := context.AfterFunc(current, cancel)
+		var stopOld func() bool
+		if drain != nil {
+			stopOld = context.AfterFunc(drain, cancel)
+		}
+		req, _ := http.NewRequestWithContext(ctx, "GET", target.url.String()+"/api/events", nil)
 		req.Header = r.Header.Clone()
 		req.Header.Del("X-Map-Resume")
 		req.Header.Set("Accept-Encoding", "identity")
 		if previous != nil {
 			req.Header.Set("X-Map-Resume", "1")
 		}
-		response, err := http.DefaultTransport.RoundTrip(req)
-		if err != nil || response.StatusCode != 200 {
-			target.streams.Done()
-			if err == nil {
+		response, err := upstream.RoundTrip(req)
+		if stopOld != nil && !stopOld() {
+			cancel()
+		}
+		if err != nil || response.StatusCode != 200 || ctx.Err() != nil {
+			if response != nil {
 				response.Body.Close()
 			}
+			stop()
+			cancel()
+			done()
 			if previous == nil {
-				http.Error(w, "stream unavailable", 502)
+				http.Error(w, "stream unavailable", 503)
 			}
 			return
 		}
@@ -122,27 +215,46 @@ func (s *service) events(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 			w.WriteHeader(200)
 		} else {
-			previous.streams.Done()
+			leave()
 		}
-		previous = target
-		_, err = io.Copy(streamWriter{w}, response.Body)
+		previous, leave, drain = target, done, current
+		idle := time.AfterFunc(35*time.Second, cancel)
+		buf := make([]byte, 16*1024)
+		for {
+			n, readErr := response.Body.Read(buf)
+			if n > 0 {
+				idle.Reset(35 * time.Second)
+				if _, err = (streamWriter{w}).Write(buf[:n]); err != nil {
+					break
+				}
+			}
+			if readErr != nil {
+				if readErr != io.EOF {
+					err = readErr
+				}
+				break
+			}
+		}
+		idle.Stop()
 		response.Body.Close()
-		if err != nil || r.Context().Err() != nil {
+		stop()
+		cancel()
+		if err != nil || r.Context().Err() != nil || current.Err() != nil {
 			return
 		}
 	}
 }
 
-var busy = errors.New("writer busy")
-
-func (s *service) command(target *instance, action string, body []byte) ([]byte, error) {
+func (s *service) command(target *instance, action string, body []byte, deadline time.Time) ([]byte, error) {
 	path := "/state/" + s.kind + "/" + target.name + ".sock"
-	conn, err := net.DialTimeout("unix", path, 3*time.Second)
+	deadline = earlier(deadline, time.Now().Add(commandLimit))
+	d := net.Dialer{Deadline: deadline}
+	conn, err := d.Dial("unix", path)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(45 * time.Second))
+	conn.SetDeadline(deadline)
 	if _, err = fmt.Fprintln(conn, action); err != nil {
 		return nil, err
 	}
@@ -165,86 +277,138 @@ func (s *service) command(target *instance, action string, body []byte) ([]byte,
 	}
 	return payload, nil
 }
+func earlier(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
 
 func (s *service) record(name string) error {
-	if err := os.WriteFile(s.path+".new", []byte(name), 0644); err != nil {
+	f, err := os.OpenFile(s.path+".new", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
 		return err
 	}
-	return os.Rename(s.path+".new", s.path)
-}
-
-func (s *service) transfer(old, next *instance) error {
-	deadline := time.Now().Add(time.Minute)
-	for {
-		s.writes.Lock()
-		data, err := s.command(old, "freeze", nil)
-		if err == busy {
-			s.writes.Unlock()
-			if time.Now().After(deadline) {
-				return err
-			}
-			time.Sleep(40 * time.Millisecond)
-			continue
-		}
-		if err == nil {
-			_, err = s.command(next, "load", data)
-		}
-		if err == nil {
-			err = s.record(next.name)
-		}
-		if err != nil {
-			if _, resumeErr := s.command(old, "start", nil); resumeErr != nil {
-				log.Print(resumeErr)
-			}
-			s.writes.Unlock()
-		}
+	if _, err = f.WriteString(name); err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
 		return err
 	}
+	if err = os.Rename(s.path+".new", s.path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(s.path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
-func (s *service) swap(name string) error {
+func (s *service) route(target *instance) {
+	s.mu.Lock()
+	s.live = target
+	s.mu.Unlock()
+}
+
+func (s *service) transfer(old, next *instance, cold bool) (err error) {
+	s.mu.Lock()
+	s.paused = make(chan struct{})
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		close(s.paused)
+		s.paused = nil
+		s.mu.Unlock()
+	}()
+	old.posts.finish(time.Now().Add(grace))
+	deadline := time.Now().Add(handoff)
+	defer func() {
+		if err == nil || err == busy {
+			return
+		}
+		if e := s.record(old.name); e != nil {
+			log.Print(e)
+		}
+		s.route(old)
+		if !cold {
+			if _, e := s.command(old, "start", nil, time.Now().Add(commandLimit)); e != nil {
+				log.Print(e)
+			}
+		}
+		next.streams.finish(time.Now())
+	}()
+	if !cold {
+		data, e := s.command(old, "freeze", nil, deadline)
+		if e != nil {
+			return e
+		}
+		if _, err = s.command(next, "load", data, deadline); err != nil {
+			return err
+		}
+	}
+	if time.Until(deadline) < commandLimit {
+		return errors.New("handoff budget exhausted")
+	}
+	if err = s.record(next.name); err != nil {
+		return err
+	}
+	s.route(next)
+	if s.kind == "server" {
+		if !cold {
+			end := earlier(time.Now().Add(grace), deadline.Add(-commandLimit))
+			if _, err = s.command(old, "drain", nil, end); err == nil {
+				old.streams.finish(end)
+			} else {
+				old.streams.finish(time.Now())
+			}
+		} else {
+			old.streams.finish(time.Now())
+		}
+	}
+	_, err = s.command(next, "start", nil, deadline)
+	return err
+}
+
+func (s *service) swap(name string, cold bool) error {
 	old := s.live
 	if old.name == name {
 		return nil
 	}
 	next := s.target(name)
 	if s.kind != "edge" {
-		if _, err := s.command(next, "ping", nil); err != nil {
+		if _, err := s.command(next, "ping", nil, time.Now().Add(commandLimit)); err != nil {
 			return err
 		}
-		if err := s.transfer(old, next); err != nil {
+		until := time.Now().Add(10 * time.Second)
+		for {
+			err := s.transfer(old, next, cold)
+			if err == nil {
+				break
+			}
+			if err != busy || time.Now().After(until) {
+				return err
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+	} else {
+		if err := s.record(name); err != nil {
 			return err
 		}
-	} else if err := s.record(name); err != nil {
-		return err
+		s.route(next)
 	}
-	s.mu.Lock()
-	s.live = next
-	s.mu.Unlock()
-	if s.kind == "server" {
-		if _, err := s.command(old, "drain", nil); err != nil {
-			log.Print(err)
-		} else {
-			old.streams.Wait()
-		}
-	}
-	if s.kind != "edge" {
-		_, err := s.command(next, "start", nil)
-		s.writes.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	old.requests.Wait()
+	old.requests.finish(time.Now().Add(grace))
 	log.Printf("%s: %s -> %s", s.kind, old.name, name)
 	return nil
 }
-
 func listen(port string, handler http.Handler) {
-	server := http.Server{Addr: port, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	server := http.Server{Addr: port, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 25 * time.Second, IdleTimeout: 60 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }
-
 func main() {
 	edge, server, ingest := open("edge", ":80"), open("server", ":3000"), open("ingest", ":3010")
 	go listen(":8080", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -265,19 +429,26 @@ func main() {
 		log.Fatal(err)
 	}
 	var changes sync.Mutex
-	valid := regexp.MustCompile("^[a-z0-9-]+$")
-	log.Fatal(http.Serve(socket, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		changes.Lock()
+	admin := http.Server{ReadTimeout: 5 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !changes.TryLock() {
+			http.Error(w, "swap in progress", 409)
+			return
+		}
 		defer changes.Unlock()
-		s, name := services[r.URL.Query().Get("service")], r.URL.Query().Get("name")
+		if r.URL.Path == "/idle" {
+			return
+		}
+		q := r.URL.Query()
+		s, name := services[q.Get("service")], q.Get("name")
 		if s == nil || !valid.MatchString(name) || r.Method != "POST" {
 			http.Error(w, "invalid request", 400)
 			return
 		}
-		if err := s.swap(name); err != nil {
+		if err := s.swap(name, q.Get("cold") == "1"); err != nil {
 			http.Error(w, err.Error(), 503)
 			return
 		}
 		fmt.Fprintln(w, name)
-	})))
+	})}
+	log.Fatal(admin.Serve(socket))
 }

@@ -22,9 +22,111 @@ struct Handoff {
     colors: GuildColorMap,
     wars: Option<(WarControllerState, DateTime<Utc>)>,
     next_poll: u64,
+    #[serde(default)]
+    access: Vec<([u8; 32], i64, bool)>,
+}
+
+pub struct Writer(tokio::task::JoinHandle<()>);
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub async fn writer(db: &sqlx::PgPool) -> Result<Writer> {
+    let mut conn = db.acquire().await.map_err(Error::other)?.detach();
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(1936548176)")
+        .fetch_one(&mut conn)
+        .await
+        .map_err(Error::other)?;
+    if !locked {
+        return Err(Error::other("map already has a writer"));
+    }
+    if std::env::var_os("MAP_INSTANCE").is_some() {
+        crate::db_migrations::writer_mode(db, true).await?;
+        sqlx::query("INSERT INTO map_writer(instance,backend) VALUES(current_setting('application_name'),pg_backend_pid()) ON CONFLICT(singleton) DO UPDATE SET instance=excluded.instance, backend=excluded.backend")
+            .execute(&mut conn).await.map_err(Error::other)?;
+    }
+    Ok(Writer(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if !matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    sqlx::query("SELECT 1").execute(&mut conn)
+                )
+                .await,
+                Ok(Ok(_))
+            ) {
+                tracing::error!("lost PostgreSQL writer connection");
+                std::process::exit(1);
+            }
+        }
+    })))
 }
 
 impl Service for AppState {
+    type Lease = Writer;
+
+    async fn acquire(&self) -> Result<Writer> {
+        writer(self.db.as_ref().unwrap()).await
+    }
+
+    async fn legacy(&self) -> Result<()> {
+        crate::db_migrations::writer_mode(self.db.as_ref().unwrap(), false).await
+    }
+
+    async fn recover(&self) -> Result<()> {
+        let db = self.db.as_ref().unwrap();
+        let mut writer = WriterState::default();
+        let floor = writer.recover(db).await.map_err(Error::other)?;
+        let owners = crate::history::read::territories_at(db, crate::history::end_of_time())
+            .await
+            .map_err(Error::other)?
+            .ownership;
+        let mut live = self.live_snapshot.write().await;
+        for (name, owner) in owners {
+            let guild = sequoia_shared::GuildRef {
+                uuid: owner.guild_uuid,
+                name: owner.guild_name,
+                prefix: owner.guild_prefix,
+                color: owner.guild_color,
+            };
+            let acquired = owner.acquired_at.parse().map_err(Error::other)?;
+            let territory =
+                live.territories
+                    .entry(name)
+                    .or_insert_with(|| sequoia_shared::Territory {
+                        guild: guild.clone(),
+                        acquired,
+                        location: sequoia_shared::Region {
+                            start: [0; 2],
+                            end: [0; 2],
+                        },
+                        resources: Default::default(),
+                        connections: vec![],
+                        runtime: None,
+                    });
+            territory.guild = guild;
+            territory.acquired = acquired;
+        }
+        live.seq = floor;
+        if !live.territories.is_empty() {
+            let (snapshot, territories, state, ownership) =
+                serialize_all_formats(floor, &live.timestamp, &live.territories)
+                    .ok_or_else(|| Error::other("invalid recovered map"))?;
+            live.snapshot_json = snapshot;
+            live.territories_json = territories;
+            live.live_state_json = state;
+            live.ownership_json = ownership;
+        }
+        drop(live);
+        self.next_seq.store(floor, Ordering::Relaxed);
+        *self.history.lock().await = writer;
+        Ok(())
+    }
+
     fn gate(&self) -> Gate {
         self.writer_gate.clone()
     }
@@ -58,6 +160,19 @@ impl Service for AppState {
                 .as_ref()
                 .map(|w| (w.state.clone(), w.fetched_at)),
             next_poll: self.next_poll.load(Ordering::Relaxed),
+            access: self
+                .war_access
+                .iter()
+                .filter_map(|entry| {
+                    let (until, access) = *entry.value();
+                    let remaining = until.checked_duration_since(std::time::Instant::now())?;
+                    Some((
+                        *entry.key(),
+                        Utc::now().timestamp_millis() + remaining.as_millis() as i64,
+                        access.known()?,
+                    ))
+                })
+                .collect(),
         };
         let result = serde_json::to_vec(&snapshot);
         *writer = snapshot.writer;
@@ -84,6 +199,7 @@ impl Service for AppState {
                 colors: self.guild_colors.read().await.clone(),
                 wars: None,
                 next_poll: 0,
+                access: vec![],
             }
         } else {
             serde_json::from_slice(&bytes)?
@@ -105,6 +221,25 @@ impl Service for AppState {
             live_state_json,
             ownership_json,
         };
+        self.war_access.clear();
+        for (key, expiry, granted) in snapshot.access {
+            let left = expiry - Utc::now().timestamp_millis();
+            if left > 0 {
+                use crate::routes::war_access::WarAccess;
+                let access = if granted {
+                    WarAccess::Granted
+                } else {
+                    WarAccess::Denied
+                };
+                self.war_access.insert(
+                    key,
+                    (
+                        std::time::Instant::now() + std::time::Duration::from_millis(left as u64),
+                        access,
+                    ),
+                );
+            }
+        }
         self.draining.store(false, Ordering::Release);
         self.next_seq.store(seq, Ordering::Relaxed);
         self.next_poll.store(snapshot.next_poll, Ordering::Relaxed);
@@ -124,8 +259,10 @@ impl Service for AppState {
         Ok(())
     }
 
-    fn drain(&self) {
-        self.draining.store(true, Ordering::Release);
-        let _ = self.event_tx.send(PreSerializedEvent::Drain);
+    fn drain(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
+        if draining {
+            let _ = self.event_tx.send(PreSerializedEvent::Drain);
+        }
     }
 }

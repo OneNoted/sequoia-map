@@ -44,10 +44,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "DATABASE_URL is required to run sequoia-server")?;
     let db_max_connections = config::db_max_connections();
     tracing::info!(db_max_connections, "Connecting to PostgreSQL...");
+    let instance = std::env::var("MAP_INSTANCE").ok();
+    let options = database_url
+        .parse::<sqlx_postgres::PgConnectOptions>()?
+        .application_name(instance.as_deref().unwrap_or("map-unmanaged"));
     let db = PgPoolOptions::new()
         .max_connections(db_max_connections)
-        .connect(&database_url)
+        .connect_with(options)
         .await?;
+    let _writer = if instance.is_none() {
+        Some(deploy::writer(&db).await?)
+    } else {
+        None
+    };
     db_migrations::run(&db).await?;
     tracing::info!("Database connected and migrations applied");
 
@@ -70,7 +79,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !state.seq_live_handoff_v1 {
         tracing::warn!("seq_live_handoff_v1 feature flag is disabled");
     }
-    if let Some(pool) = state.db.as_ref() {
+    if instance.is_none()
+        && let Some(pool) = state.db.as_ref()
+    {
         let seq = state.history.lock().await.recover(pool).await?;
         state.next_seq.store(seq, Ordering::Relaxed);
         tracing::info!("Stream sequence continues above {seq}");

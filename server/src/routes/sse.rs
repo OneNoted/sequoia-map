@@ -149,15 +149,14 @@ impl WarGate {
 }
 
 pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let writer = state.history.lock().await;
     let rx = state.event_tx.subscribe();
     let draining = state.draining.load(std::sync::atomic::Ordering::Acquire);
     let (seq, data) = {
         let snapshot = state.live_snapshot.read().await;
         (snapshot.seq, snapshot.snapshot_json.clone())
     };
-    drop(writer);
     let stream = async_stream::stream! {
+        let mut sent = seq;
         if headers.contains_key("x-map-resume") {
             yield Ok(Event::default().comment("resumed"));
         } else if !data.is_empty() {
@@ -260,6 +259,12 @@ pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap)
                             ("warcontroller", None, json)
                         }
                     };
+                    if let Some(position) = seq {
+                        if position <= sent {
+                            continue;
+                        }
+                        sent = position;
+                    }
                     let Some(payload) = event_payload(data.as_ref()) else {
                         warn!(
                             ?seq,
@@ -284,7 +289,8 @@ pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap)
                         let snapshot = state.live_snapshot.read().await;
                         (snapshot.seq, snapshot.snapshot_json.clone())
                     };
-                    if !data.is_empty() {
+                    if !data.is_empty() && seq > sent {
+                        sent = seq;
                         let Some(payload) = event_payload(data.as_ref()) else {
                             warn!("snapshot payload is not valid utf-8; skipping SSE snapshot replay");
                             continue;

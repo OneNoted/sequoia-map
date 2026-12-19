@@ -30,10 +30,26 @@ def docker(*args):
     return run("docker", *args)
 
 
+def sync_directory(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write(path, data):
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(data)
+    with tmp.open("w") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
     tmp.replace(path)
+    sync_directory(path.parent)
+
+
+def save(path, data):
+    write(ROOT / path, json.dumps(data))
 
 
 def read(path, default=None):
@@ -45,12 +61,19 @@ def active(kind):
 
 
 def endpoint(name, port):
-    ip = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", name)
+    ip = docker(
+        "inspect",
+        "-f",
+        "{{(index .NetworkSettings.Networks " + json.dumps(network) + ").IPAddress}}",
+        name,
+    )
+    if not ip or ip == "<no value>":
+        raise RuntimeError(f"{name} has no address on {network}")
     return f"http://{ip}:{port}"
 
 
-def ready(url, check=lambda body: True):
-    deadline = time.monotonic() + 60
+def ready(url, check=lambda body: True, timeout=60):
+    deadline = time.monotonic() + timeout
     while True:
         try:
             with HTTP.open(url, timeout=3) as response:
@@ -64,6 +87,9 @@ def ready(url, check=lambda body: True):
 
 
 def pull(ref):
+    refs = read(ROOT / "pulled.json", [])
+    if ref not in refs:
+        save("pulled.json", refs + [ref])
     if subprocess.run(
         ["docker", "image", "inspect", "-f", "{{.Id}}", ref],
         stdout=subprocess.DEVNULL,
@@ -77,16 +103,35 @@ def verify(payload, bundle, commit):
     write(ROOT / "release.json", payload + "\n")
     write(ROOT / "bundle.json", bundle)
     run(
-        "gh", "attestation", "verify", "release.json", "--bundle", "bundle.json",
-        "--repo", REPO, "--deny-self-hosted-runners",
-        "--cert-identity", f"https://github.com/{REPO}/.github/workflows/deploy-images.yml@refs/heads/main",
-        "--source-ref", "refs/heads/main", "--source-digest", commit,
+        "gh",
+        "attestation",
+        "verify",
+        "release.json",
+        "--bundle",
+        "bundle.json",
+        "--repo",
+        REPO,
+        "--deny-self-hosted-runners",
+        "--cert-identity",
+        f"https://github.com/{REPO}/.github/workflows/deploy-images.yml@refs/heads/main",
+        "--source-ref",
+        "refs/heads/main",
+        "--source-digest",
+        commit,
     )
 
 
 def published():
-    labels = json.loads(docker("buildx", "imagetools", "inspect", LIVE,
-                               "--format", "{{json .Image.Config.Labels}}"))
+    labels = json.loads(
+        docker(
+            "buildx",
+            "imagetools",
+            "inspect",
+            LIVE,
+            "--format",
+            "{{json .Image.Config.Labels}}",
+        )
+    )
     payload = labels["io.sequoia.release"]
     release = json.loads(payload)
     if not re.fullmatch("[0-9a-f]{40}", release["commit"]):
@@ -94,7 +139,9 @@ def published():
     verify(payload, labels["io.sequoia.bundle"], release["commit"])
     images = release["images"]
     if set(images) != set(KINDS) or any(
-        not re.fullmatch(re.escape(IMAGES + kind) + "@sha256:[0-9a-f]{64}", images[kind])
+        not re.fullmatch(
+            re.escape(IMAGES + kind) + "@sha256:[0-9a-f]{64}", images[kind]
+        )
         for kind in KINDS
     ):
         raise ValueError("invalid release image")
@@ -126,13 +173,23 @@ def clients(release):
 
 
 def client_command(name, *args):
-    return json.loads(docker("exec", name, "/app/sequoia-server", "client-release", *args))
+    return json.loads(
+        docker("exec", name, "/app/sequoia-server", "client-release", *args)
+    )
 
 
 def compose(release, kind, name):
     volume = {"server": STORE, "ingest": "ingest-data"}.get(kind)
-    app = {"image": release["images"][kind], "container_name": name, "pull_policy": "never"}
-    override = {"services": {kind: app}, "networks": {"default": {"external": True, "name": network}}}
+    app = {
+        "image": release["images"][kind],
+        "container_name": name,
+        "pull_policy": "never",
+    }
+    app["labels"] = {"io.sequoia.controller": prefix}
+    override = {
+        "services": {kind: app},
+        "networks": {"default": {"external": True, "name": network}},
+    }
     override["volumes"] = {
         key: {"external": True, "name": f"{project}_{key}"}
         for key in ("pgdata", "pgbackups", STORE, "ingest-data")
@@ -143,7 +200,10 @@ def compose(release, kind, name):
         if kind == "ingest":
             app["environment"]["SEQUOIA_SERVER_URL"] = f"http://{router}:3000"
     else:
-        app["environment"] = {"MAP_SERVER": f"{router}:3000", "MAP_INGEST": f"{router}:3010"}
+        app["environment"] = {
+            "MAP_SERVER": f"{router}:3000",
+            "MAP_INGEST": f"{router}:3010",
+        }
     write(ROOT / "app.yaml", release["compose"])
     write(ROOT / "override.json", json.dumps(override))
     return [
@@ -191,34 +251,125 @@ def start(release, kind, name):
         ready(url + "/", lambda body: b"<html" in body.lower())
 
 
-def cleanup(name):
-    if name.startswith(prefix + "-"):
+def cleanup():
+    keep = {active(kind) for kind in KINDS}
+    names = docker(
+        "ps",
+        "-a",
+        "--filter",
+        f"label=io.sequoia.controller={prefix}",
+        "--format",
+        "{{.Names}}",
+    ).splitlines()
+    for name in set(names) - keep:
         docker("rm", "-f", "-v", name)
         for kind in KINDS:
             (STATE / kind / f"{name}.sock").unlink(missing_ok=True)
+    state = read(ROOT / "current.json")
+    refs = set(read(ROOT / "pulled.json", []))
+    retain = set(state["release"]["images"].values())
+    if state["previous"]:
+        retain.update(state["previous"]["images"].values())
+    for ref in refs - retain:
+        if (
+            subprocess.run(
+                ["docker", "image", "rm", ref], timeout=30, check=False
+            ).returncode
+            == 0
+        ):
+            refs.remove(ref)
+    save("pulled.json", sorted(refs))
 
 
-def switch(kind, name):
-    run(
+def admin(path):
+    return run(
         "curl",
         "--unix-socket",
         str(STATE / "admin.sock"),
+        "--max-time",
+        "40",
         "--fail-with-body",
         "-sS",
         "-X",
         "POST",
-        f"http://localhost/swap?service={kind}&name={name}",
+        f"http://localhost/{path}",
     )
 
 
-def command(kind, name, action, body=b""):
+def idle():
+    deadline = time.monotonic() + 41
+    while True:
+        try:
+            admin("idle")
+            return
+        except subprocess.CalledProcessError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
+
+
+def command(kind, name, action, body=b"", timeout=4):
     with socket.socket(socket.AF_UNIX) as conn:
-        conn.settimeout(45)
-        conn.connect(str(Path("state") / kind / f"{name}.sock"))
+        conn.settimeout(timeout)
+        conn.connect(str(STATE / kind / f"{name}.sock"))
         conn.sendall(action.encode() + b"\n" + body)
         conn.shutdown(socket.SHUT_WR)
-        if conn.makefile("rb").readline() != b"ok\n":
-            raise RuntimeError(f"{name} refused {action}")
+        with conn.makefile("rb") as reader:
+            answer = reader.readline()
+            if answer == b"busy\n":
+                return False
+            if answer != b"ok\n":
+                raise RuntimeError(f"{name} refused {action}")
+            reader.read()
+            return True
+
+
+def healthy(kind, name):
+    try:
+        url = endpoint(name, {"edge": 80, "server": 3000, "ingest": 3010}[kind])
+        if kind == "edge":
+            try:
+                HTTP.open(url + "/metrics", timeout=2).close()
+            except urllib.error.HTTPError as error:
+                return error.code == 403
+            return False
+        with HTTP.open(
+            url + ("/health" if kind == "ingest" else "/api/health"), timeout=2
+        ):
+            pass
+        if kind != "edge":
+            command(kind, name, "status", timeout=2)
+        return True
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def switch(kind, name):
+    old = active(kind)
+    cold = kind != "edge" and not healthy(kind, old)
+    if cold:
+        command(kind, name, "cold")
+        if old in docker("ps", "-a", "--format", "{{.Names}}").splitlines():
+            docker("update", "--restart", "no", old)
+            docker("stop", "-t", "1", old)
+    admin(f"swap?service={kind}&name={name}&cold={int(cold)}")
+    if not healthy(kind, name):
+        raise RuntimeError(f"{name} failed after switch")
+
+
+def activate(staged):
+    name = active("server")
+    current = client_command(name, "status")["current"]
+    if current != staged:
+        client_command(name, "activate", staged, "--expect", current or "none")
+
+
+def names():
+    return {kind: active(kind) for kind in KINDS}
+
+
+def candidate(kind):
+    return f"{prefix}-{kind}-{uuid.uuid4().hex[:12]}"
 
 
 def prepare(release):
@@ -230,10 +381,10 @@ def prepare(release):
         directory.mkdir()
         os.chown(directory, 10001, 10001)
         directory.chmod(0o750)
-        name = f"{prefix}-{kind}-{uuid.uuid4().hex[:12]}"
-        write(directory / "active", name if kind == "edge" else "")
+        name = candidate(kind)
+        write(directory / "active", name)
         (directory / "active").chmod(0o644)
-        write(directory / "bootstrap", name)
+        write(directory / "staging", "")
     docker(
         "run",
         "-d",
@@ -256,10 +407,14 @@ def prepare(release):
         "postgres:18.3-alpine",
     )
     for kind in KINDS:
-        start(release, kind, (STATE / kind / "bootstrap").read_text())
+        start(release, kind, active(kind))
     seed()
-    ready(endpoint(router, 8080) + "/api/territories", lambda data: bool(json.loads(data)))
-    write(ROOT / "bootstrap.json", json.dumps(dict(release, hashes=hashes, staged=staged)))
+    ready(
+        endpoint(router, 8080) + "/api/territories", lambda data: bool(json.loads(data))
+    )
+    write(
+        ROOT / "bootstrap.json", json.dumps(dict(release, hashes=hashes, staged=staged))
+    )
     print("ready", endpoint(router, 8080))
 
 
@@ -268,7 +423,7 @@ def seed():
         endpoint(config["legacy"]["server"], 3000) + "/api/live/state", timeout=5
     ) as response:
         data = response.read()
-    command("server", (STATE / "server/bootstrap").read_text(), "load", b"bootstrap\n" + data)
+    command("server", active("server"), "load", b"bootstrap\n" + data)
 
 
 def adopt():
@@ -278,95 +433,150 @@ def adopt():
     seed()
     docker("stop", "-t", "1", legacy["server"])
     for kind in ("server", "ingest"):
-        name = (STATE / kind / "bootstrap").read_text()
-        write(STATE / kind / "active", name)
-        (STATE / kind / "active").chmod(0o644)
-        command(kind, name, "start")
-    name = active("server")
-    current = client_command(name, "status")["current"]
-    client_command(name, "activate", release.pop("staged"), "--expect", current or "none")
-    write(ROOT / "current.json", json.dumps(release))
-    write(ROOT / "seen.json", json.dumps(publication(release)))
+        (STATE / kind / "staging").unlink()
+        sync_directory(STATE / kind)
+        command(kind, active(kind), "start")
+    activate(release["staged"])
+    check()
+    save(
+        "current.json",
+        dict(release=release, previous=None, seen=publication(release), names=names()),
+    )
 
 
-def apply(release):
+def restore():
+    for kind in ("ingest", "server"):
+        write(STATE / kind / "staging", "")
+        name = active(kind)
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                if command(kind, name, "status"):
+                    if not command(kind, name, "freeze"):
+                        time.sleep(0.1)
+                        if time.monotonic() < deadline:
+                            continue
+                        raise TimeoutError("writer did not stop")
+            except RuntimeError as error:
+                if "refused status" not in str(error):
+                    raise
+            except OSError:
+                docker("restart", "-t", "1", name)
+                ready(
+                    endpoint(name, 3000 if kind == "server" else 3010)
+                    + ("/api/health" if kind == "server" else "/health")
+                )
+            command(kind, name, "legacy")
+            break
+    legacy = config["legacy"]
+    docker("start", legacy["server"], legacy["ingest"], legacy["edge"])
+    url = endpoint(legacy["edge"], 80)
+    ready(url + "/api/territories", lambda data: bool(json.loads(data)))
+    ready(url + "/iris/health")
+    ready(url + "/", lambda data: b"<html" in data.lower())
+
+
+def check():
+    url = endpoint(router, 8080)
+    ready(url + "/api/territories", lambda data: bool(json.loads(data)), timeout=3)
+    ready(url + "/", lambda data: b"<html" in data.lower(), timeout=3)
+    ready(url + "/iris/health", timeout=3)
+
+
+def reconcile(state):
+    idle()
+    for kind in reversed(KINDS):
+        name = state["names"][kind]
+        if active(kind) != name:
+            switch(kind, name)
+    cleanup()
+    for kind in ("server", "ingest"):
+        name = active(kind)
+        if not healthy(kind, name):
+            try:
+                command(kind, name, "start")
+            except (OSError, RuntimeError):
+                continue
+    if healthy("server", active("server")):
+        activate(state["release"]["staged"])
+
+
+def deploy(state, release, seen):
+    old = state["release"]
     hashes = {kind: fingerprint(release, kind) for kind in KINDS}
-    old = read(ROOT / "current.json", {})
-    old_hashes = old.get("hashes", {})
-    changed = [kind for kind in KINDS if hashes[kind] != old_hashes.get(kind)]
-    client = release["images"]["server"] != old.get("images", {}).get("server")
-    if not changed and not client:
-        return
-    staged = clients(release) if client else None
-    current = client_command(active("server"), "status")["current"] if staged else None
+    changed = [
+        kind
+        for kind in KINDS
+        if hashes[kind] != old["hashes"][kind] or not healthy(kind, active(kind))
+    ]
+    client = release["images"]["server"] != old["images"]["server"]
+    staged = clients(release) if client else old["staged"]
     prepared = {}
-    switched = []
     try:
         for kind in changed:
-            name = f"{prefix}-{kind}-{uuid.uuid4().hex[:12]}"
+            name = candidate(kind)
             prepared[kind] = name
             start(release, kind, name)
         for kind, name in prepared.items():
-            previous = active(kind)
             switch(kind, name)
-            switched.append((kind, previous))
-        if staged:
-            name = active("server")
-            client_command(name, "activate", staged, "--expect", current or "none")
-        url = endpoint(router, 8080)
-        ready(url + "/api/territories", lambda data: bool(json.loads(data)))
-        ready(url + "/", lambda data: b"<html" in data.lower())
-        ready(url + "/iris/health")
+        if client:
+            activate(staged)
+        check()
+        previous = (
+            old if publication(release) != publication(old) else state["previous"]
+        )
+        save(
+            "current.json",
+            dict(
+                release=dict(release, hashes=hashes, staged=staged),
+                previous=previous,
+                seen=seen,
+                names=names(),
+            ),
+        )
     except Exception:
-        for kind, previous in reversed(switched):
-            switch(kind, previous)
-        if staged and current:
-            previous = active("server")
-            now = client_command(previous, "status")["current"]
-            if now == staged and now != current:
-                client_command(previous, "activate", current, "--expect", now)
+        reconcile(state)
         raise
-    else:
-        for _, previous in switched:
-            cleanup(previous)
-    finally:
-        for kind, name in prepared.items():
-            if active(kind) != name:
-                cleanup(name)
-    write(ROOT / "current.json", json.dumps(dict(release, hashes=hashes)))
+    cleanup()
     print(release["commit"], *changed, "client" if client else "")
 
 
-def deploy(release, rollback=False):
-    old = read(ROOT / "current.json")
-    if old and old["commit"] == release["commit"] and not rollback:
-        return
-    apply(release)
-    if old and old != read(ROOT / "current.json"):
-        write(ROOT / "previous.json", json.dumps(old))
-
-
-if __name__ == "__main__":
-    os.umask(0o077)
-    config = read(ROOT / "config.json")
-    project, network, prefix = (config[k] for k in ("project", "network", "prefix"))
-    router = prefix + "-router"
+def main(args):
     with open(".lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        match sys.argv[1:]:
+        match args:
             case ["prepare"]:
                 prepare(published())
             case ["adopt"]:
                 adopt()
-            case ["sync"]:
+            case ["restore"]:
+                restore()
+            case ["sync"] | ["rollback"]:
+                state = read(ROOT / "current.json")
+                reconcile(state)
+                if args == ["rollback"]:
+                    if not state["previous"]:
+                        sys.exit("no previous release")
+                    deploy(state, state["previous"], state["seen"])
+                    return
                 try:
                     release = published()
                 except Exception as error:
-                    sys.exit(f"Ignored live release: {error}")
-                if publication(release) > read(ROOT / "seen.json"):
-                    deploy(release)
-                    write(ROOT / "seen.json", json.dumps(publication(release)))
-            case ["rollback"]:
-                deploy(read(ROOT / "previous.json"), rollback=True)
+                    print(f"Ignored live release: {error}", file=sys.stderr)
+                    release = state["release"]
+                if publication(release) > state["seen"]:
+                    deploy(state, release, publication(release))
+                elif any(not healthy(kind, active(kind)) for kind in KINDS):
+                    deploy(state, state["release"], state["seen"])
             case _:
-                sys.exit("deploy.py prepare | adopt | sync | rollback")
+                sys.exit("deploy.py prepare | adopt | restore | sync | rollback")
+
+
+config = read(ROOT / "config.json", {})
+if config:
+    project, network, prefix = (config[k] for k in ("project", "network", "prefix"))
+    router = prefix + "-router"
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main(sys.argv[1:])

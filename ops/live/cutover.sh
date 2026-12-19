@@ -1,19 +1,49 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd /opt/sequoia-map
+cd "$(dirname "$0")"
 route=/data/coolify/proxy/dynamic/map-live.yaml
+url=https://map.seqwawa.com
+proxy=(curl --http2 --resolve map.seqwawa.com:443:127.0.0.1 --max-time 3 -fsS)
+confirm() {
+    local headers
+    for _ in {1..30}; do
+        if headers="$("${proxy[@]}" "$@" -D - -o /dev/null "$url/api/territories")" &&
+           grep -iq '^x-map-router: live' <<<"$headers" &&
+           "${proxy[@]}" "$@" -o /dev/null "$url/iris/health" &&
+           "${proxy[@]}" "$@" -o /dev/null "$url/"; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+undo() {
+    systemctl disable --now map-release.timer
+    systemctl stop map-release.service
+    python3 deploy.py restore
+    rm -f "$route"
+}
+
+if [[ "${1:-}" == undo ]]; then
+    undo
+    exit 0
+fi
+test ! -e "$route"
+test ! -e current.json
+test -s bootstrap.json
+install -m 644 map-release.service map-release.timer /etc/systemd/system/
+systemctl daemon-reload
+trap 'rm -f "$route" "$route.tmp"' EXIT
+sed "/rule: Host/s/$/ \\&\\& Header(\`X-Map-Probe\`, \`staging\`)/" route.yaml >"$route.tmp"
+chmod 644 "$route.tmp"
+mv "$route.tmp" "$route"
+confirm -H 'X-Map-Probe: staging'
 install -m 644 route.yaml "$route.tmp"
 mv "$route.tmp" "$route"
-for _ in {1..30}; do
-    if curl --resolve map.seqwawa.com:443:127.0.0.1 --max-time 3 -fsS -D - -o /dev/null https://map.seqwawa.com/api/territories | grep -iq '^x-map-router: live'; then
-        python3 deploy.py adopt
-        install -m 644 map-release.service map-release.timer /etc/systemd/system/
-        systemctl daemon-reload
-        systemctl enable --now map-release.timer
-        exit 0
-    fi
-    sleep 1
-done
-rm "$route"
-echo "The new route was not confirmed. Kept the original containers." >&2
-exit 1
+confirm
+trap undo EXIT
+python3 deploy.py adopt
+confirm
+systemctl enable --now map-release.timer
+trap - EXIT
