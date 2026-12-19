@@ -1,6 +1,8 @@
 use std::fmt::Write;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 
+use chrono::{DateTime, Utc};
+
 use super::clock::Sample;
 use crate::history::micros;
 
@@ -20,6 +22,34 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    fn gauges(
+        &self,
+        period: Option<i64>,
+        observed: DateTime<Utc>,
+        earliest: Option<DateTime<Utc>>,
+        latest: DateTime<Utc>,
+    ) {
+        self.period.store(period.unwrap_or(0), Relaxed);
+        self.observed.store(observed.timestamp(), Relaxed);
+        self.width.store(
+            earliest.map_or(-1, |lo| micros(latest) - micros(lo)),
+            Relaxed,
+        );
+    }
+
+    pub async fn recover(&self, pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+        let last = sqlx::query_as(
+            "SELECT period_us, observed_at, earliest_at, latest_at FROM resource_ticks \
+             ORDER BY best_at DESC, tick_id DESC LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await?;
+        if let Some((period, observed, earliest, latest)) = last {
+            self.gauges(period, observed, earliest, latest);
+        }
+        Ok(())
+    }
+
     pub fn failed(&self) {
         self.failures.fetch_add(1, Relaxed);
     }
@@ -32,12 +62,11 @@ impl Metrics {
                 continue;
             }
             self.ticks.fetch_add(1, Relaxed);
-            self.period.store(tick.period_us.unwrap_or(0), Relaxed);
-            self.observed.store(sample.observed_at.timestamp(), Relaxed);
-            self.width.store(
-                tick.earliest
-                    .map_or(-1, |lo| micros(tick.latest) - micros(lo)),
-                Relaxed,
+            self.gauges(
+                tick.period_us,
+                sample.observed_at,
+                tick.earliest,
+                tick.latest,
             );
             if let Some(n) = tick.missed {
                 self.missed.fetch_add(i64::from(n), Relaxed);

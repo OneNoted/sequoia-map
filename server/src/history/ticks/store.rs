@@ -6,7 +6,7 @@ use futures::TryStreamExt;
 use sequoia_shared::{TerritoryState, TerritoryStateField};
 use serde::{Deserialize, Serialize};
 use sqlx_core::types::Json;
-use tracing::{info, warn};
+use tracing::warn;
 
 use super::Metrics;
 use super::clock::{Clock, Sample, phase};
@@ -208,12 +208,19 @@ pub async fn catch_up(pool: &sqlx::PgPool, metrics: &Metrics) -> Result<usize, s
 pub async fn run(state: AppState) {
     let Some(pool) = &state.db else { return };
     loop {
-        match catch_up(pool, &state.resource_metrics).await {
+        let result = {
+            let _active = state.writer_gate.read().await;
+            page(pool, &state.resource_metrics).await
+        };
+        match result {
             Err(error) => {
                 state.resource_metrics.failed();
                 warn!(%error, "resource history indexing failed");
             }
-            Ok(rows) if rows >= PAGE as usize => info!(rows, "indexed resource history"),
+            Ok(rows) if rows == PAGE as usize => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
             _ => {}
         }
         tokio::time::sleep(Duration::from_secs(5)).await;

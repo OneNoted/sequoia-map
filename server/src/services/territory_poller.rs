@@ -35,16 +35,19 @@ pub async fn run(state: AppState) {
     let mut cached_colors_normalized = build_guild_color_lookup(&cached_colors);
     drop(active);
     let override_ttl = canonical_override_ttl();
-    let mut first = true;
 
     loop {
+        let active = state.writer_gate.read().await;
         let due = state.next_poll.load(Ordering::Relaxed);
-        let now = || Utc::now().timestamp_millis() as u64;
-        tokio::time::sleep(Duration::from_millis(due.saturating_sub(now()))).await;
-        let _active = state.writer_gate.read().await;
-        state.next_poll.store(now() + period, Ordering::Relaxed);
+        let now = Utc::now().timestamp_millis() as u64;
+        if due > now {
+            drop(active);
+            tokio::time::sleep(Duration::from_millis(due - now)).await;
+            continue;
+        }
+        state.next_poll.store(now + period, Ordering::Relaxed);
 
-        let restarted = std::mem::take(&mut first);
+        let restarted = due == 0;
         match fetch_territories(&state.http_client, &territory_url).await {
             Ok(Polled {
                 map: mut new_map,

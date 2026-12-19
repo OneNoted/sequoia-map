@@ -13,14 +13,19 @@ fn migrations_path() -> &'static Path {
 
 pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx_core::migrate::MigrateError> {
     let mut migrator = sqlx_core::migrate::Migrator::new(migrations_path()).await?;
-    migrator.set_ignore_missing(std::env::var_os("MAP_INSTANCE").is_some());
+    let managed = std::env::var_os("MAP_INSTANCE").is_some();
+    migrator.set_ignore_missing(managed);
     migrator.run(pool).await?;
-    if std::env::var_os("MAP_INSTANCE").is_some()
-        && !crate::query_scalar::<_, bool>("SELECT to_regclass('map_writer') IS NOT NULL")
+    if managed {
+        if !crate::query_scalar::<_, bool>("SELECT to_regclass('map_writer') IS NOT NULL")
             .fetch_one(pool)
             .await?
-    {
-        sqlx_core::raw_sql::raw_sql(include_str!("../migrations/managed/guard.sql"))
+        {
+            sqlx_core::raw_sql::raw_sql(include_str!("../migrations/managed/guard.sql"))
+                .execute(pool)
+                .await?;
+        }
+        sqlx_core::raw_sql::raw_sql(include_str!("../migrations/managed/ticks.sql"))
             .execute(pool)
             .await?;
     }

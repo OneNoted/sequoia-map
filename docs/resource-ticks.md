@@ -122,9 +122,23 @@ can observe one war. Zero DPS changes leave the recomputation hypothesis open.
 
 The history writer persists poll metadata in the state transaction. An
 independent worker processes up to 512 state rows per transaction and saves
-the fitted clock, producer stocks and cursor with the results. Restart resumes
-at the next stream position. For a disposable database restored from an archive,
-`sequoia-server history ticks` runs this same catch-up synchronously.
+the fitted clock, feed, producer stocks and cursor with the results. It holds
+the writer gate for one page and reloads the committed cursor on every page.
+A freeze flushes pending polls with history. The next writer resumes at the
+first unindexed state, including any rows committed just before the freeze.
+The transferred poll deadline distinguishes a warm swap from a cold restart.
+Both recover the latest clock gauges from storage.
+
+The managed candidate runs migration 016 while the old writer serves. It
+creates only new objects and seeds one cursor row. The managed setup then
+fences poll and sample inserts and cursor updates with `require_map_writer`.
+The handoff payload stays unchanged. During a rollback the previous release
+continues recording official state. Its changes use archive timing when the
+clock returns because that release does not record poll headers.
+
+For a disposable database restored from an archive, `sequoia-server history ticks`
+runs catch-up synchronously and requires the exclusive writer lease.
+`ticks changes` and `ticks watch` run without migrations or a lease.
 
 On the existing Prometheus scrape, divide rates of
 `sequoia_resource_prediction_error_seconds_total` and
