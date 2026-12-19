@@ -79,7 +79,10 @@ count is unknown. No synthetic ticks fill a gap. `phase_break` can indicate a
 game restart, but the API supplies no restart event. `interruption` records a
 poller restart, failed fetch or polling gap separately. A delayed delivery
 whose window contains the next prediction but ends before the following one
-keeps that next tick and records `delayed`. `history_resource_poll`
+keeps that next tick and records `delayed`. It counts in the sequence but
+contributes no timing point to the slope fit. After a break, a change larger
+than one production step needs ten fresh points before replacing the learned
+period. `history_resource_poll`
 retains quiet polls and failures, which have null headers. Historical gaps
 without these records have no attributed cause.
 

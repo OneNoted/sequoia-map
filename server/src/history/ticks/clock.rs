@@ -89,7 +89,7 @@ pub struct Sample {
 
 #[derive(Default, Deserialize, Serialize)]
 pub struct Clock {
-    points: VecDeque<i64>,
+    points: VecDeque<Option<i64>>,
     last_id: i64,
     last_best: i64,
     period: Option<i64>,
@@ -102,32 +102,39 @@ fn median(values: &mut [i64]) -> i64 {
 }
 
 impl Clock {
-    fn fit(&mut self, measured: i64) -> i64 {
+    fn fit(&mut self, measured: i64, delayed: bool) -> i64 {
         if self.points.len() == FIT_LENGTH {
             self.points.pop_front();
         }
-        self.points.push_back(measured);
-        let mut slopes = Vec::new();
-        for (i, &start) in self.points.iter().enumerate() {
-            for (j, &end) in self.points.iter().enumerate().skip(i + 1) {
-                slopes.push((end - start) / (j - i) as i64);
-            }
-        }
-        if slopes.is_empty() {
-            return measured;
-        }
-        let period = match self.period {
-            Some(p) if self.points.len() < 5 => p,
-            _ => median(&mut slopes),
-        };
-        self.period = Some(period);
-        let mut times: Vec<_> = self
+        self.points.push_back((!delayed).then_some(measured));
+        let points: Vec<_> = self
             .points
             .iter()
             .rev()
             .enumerate()
-            .map(|(i, &time)| time + i as i64 * period)
+            .filter_map(|(i, time)| time.map(|t| (i as i64, t)))
             .collect();
+        if points.len() < 2 {
+            return if delayed {
+                self.last_best + self.period.unwrap_or_default()
+            } else {
+                measured
+            };
+        }
+        let mut slopes = Vec::new();
+        for (i, &(later, end)) in points.iter().enumerate() {
+            for &(earlier, start) in &points[i + 1..] {
+                slopes.push((end - start) / (earlier - later));
+            }
+        }
+        let slope = median(&mut slopes);
+        let period = match self.period {
+            Some(p) if points.len() < 5 => p,
+            Some(p) if (slope - p).abs() > PRODUCTION_STEP && points.len() < FIT_LENGTH / 2 => p,
+            _ => slope,
+        };
+        self.period = Some(period);
+        let mut times: Vec<_> = points.iter().map(|(i, time)| time + i * period).collect();
         median(&mut times)
     }
 
@@ -186,12 +193,13 @@ impl Clock {
                 tick.missed = Some(0);
             }
         } else {
+            let mut delayed = false;
             if let Some(period) = self.period {
                 let expected = self.last_best + period;
                 let compatible = earliest.is_some_and(|lo| (lo..=latest).contains(&expected));
                 let steps = ((delta + period / 2) / period).max(1);
                 let residual = (delta - steps * period).abs();
-                let delayed = steps > 1 && compatible && latest < expected + period;
+                delayed = steps > 1 && compatible && latest < expected + period;
                 if delayed || (steps == 1 && (residual <= period / 4 || compatible)) {
                     if delayed {
                         tick.interruption.get_or_insert("delayed");
@@ -219,7 +227,7 @@ impl Clock {
                 self.points.clear();
             }
             let best = self
-                .fit(measured)
+                .fit(measured, delayed)
                 .clamp(earliest.unwrap_or(i64::MIN), latest);
             self.last_best = best;
             self.last_id = stream_seq;
