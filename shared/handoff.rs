@@ -78,6 +78,10 @@ impl<S: Service> Control<S> {
                 self.loaded = !bootstrap;
             }
             "cold" if self.paused.is_some() => self.loaded = false,
+            "recover" if self.paused.is_some() => {
+                self.loaded = false;
+                self.start().await?;
+            }
             "start" if self.paused.is_some() => self.start().await?,
             "drain" if self.paused.is_some() => self.service.drain(true),
             "legacy" if self.paused.is_some() && !self.active()? => self.service.legacy().await?,

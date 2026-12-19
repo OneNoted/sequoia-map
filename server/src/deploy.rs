@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 #[derive(Serialize, Deserialize)]
-struct Handoff {
+struct Handoff<W = WriterState> {
     live: LiveState,
-    writer: WriterState,
+    writer: W,
     overrides: HashMap<String, IngestTerritoryOverride>,
     extra: HashMap<String, ExtraTerrInfo>,
     colors: GuildColorMap,
@@ -36,12 +36,16 @@ impl Drop for Writer {
 
 pub async fn writer(db: &sqlx::PgPool) -> Result<Writer> {
     let mut conn = db.acquire().await.map_err(Error::other)?.detach();
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(1936548176)")
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(1936548176)")
         .fetch_one(&mut conn)
         .await
-        .map_err(Error::other)?;
-    if !locked {
-        return Err(Error::other("map already has a writer"));
+        .map_err(Error::other)?
+    {
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::other("map already has a writer"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     if std::env::var_os("MAP_INSTANCE").is_some() {
         crate::db_migrations::writer_mode(db, true).await?;
@@ -149,7 +153,7 @@ impl Service for AppState {
                 timestamp: live.timestamp.clone(),
                 territories: live.territories.clone(),
             },
-            writer: std::mem::take(&mut *writer),
+            writer: &*writer,
             overrides: self.ingest_overrides.read().await.clone(),
             extra: self.extra_terr.read().await.clone(),
             colors: self.guild_colors.read().await.clone(),
@@ -174,9 +178,7 @@ impl Service for AppState {
                 })
                 .collect(),
         };
-        let result = serde_json::to_vec(&snapshot);
-        *writer = snapshot.writer;
-        Ok(result?)
+        Ok(serde_json::to_vec(&snapshot)?)
     }
 
     async fn load(&self, bytes: Vec<u8>) -> Result<()> {

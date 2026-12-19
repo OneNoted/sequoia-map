@@ -4,22 +4,147 @@ import datetime
 import hashlib
 import itertools
 import json
+import os
 import re
+import signal
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
 import uuid
 from pathlib import Path
 
+import deploy as controller
+import h2.connection
+import h2.settings
+import httpx
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from deploy import HTTP, docker, endpoint
+from deploy import active, docker, endpoint
 
 directory = Path(__file__).resolve().parent
 source = json.loads(Path("config.json").read_text())["source"]
 registry = source.split("/")[0]
 assert registry.startswith("127.0.0.1:")
+
+
+controller.IMAGES = registry + "/"
+controller.LIVE = source
+os.umask(0o077)
+
+
+def accept_probe(payload, bundle, commit):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    key = Ed25519PublicKey.from_public_bytes(Path("probe.pub").read_bytes())
+    key.verify(base64.b64decode(bundle), payload.encode())
+
+
+def interrupt_switch(kind, name, action):
+    controller.switch = original = switch
+    if kind != "server":
+        return original(kind, name)
+    old = active(kind)
+    if action == "interrupted":
+        original(kind, name)
+        os.kill(os.getpid(), signal.SIGKILL)
+    target = old if action in ("freeze", "drain") else name
+    socket_path = Path("state/server") / (target + ".sock")
+    bypass = socket_path.with_suffix(".relay")
+    docker("update", "--restart", "no", name)
+    socket_path.rename(bypass)
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(socket_path))
+    listener.listen()
+    listener.settimeout(0.1)
+    finished = threading.Event()
+
+    def relay():
+        while not finished.is_set():
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                continue
+            with connection:
+                payload = connection.makefile("rb").read()
+                verb = payload.split(b"\n", 1)[0].decode()
+                if verb == action and action == "start":
+                    docker("kill", name)
+                    print("killed", action, flush=True)
+                    continue
+                with socket.socket(socket.AF_UNIX) as upstream:
+                    upstream.settimeout(5)
+                    try:
+                        upstream.connect(str(bypass))
+                    except ConnectionRefusedError:
+                        return
+                    upstream.sendall(payload)
+                    upstream.shutdown(socket.SHUT_WR)
+                    reply = upstream.makefile("rb").read()
+                if (
+                    verb == action or (action == "started" and verb == "start")
+                ) and reply.startswith(b"ok\n"):
+                    docker("kill", name)
+                    print("killed", action, flush=True)
+                connection.sendall(reply)
+
+    thread = threading.Thread(target=relay)
+    thread.start()
+    try:
+        original(kind, name)
+    finally:
+        finished.set()
+        thread.join()
+        listener.close()
+        bypass.replace(socket_path)
+
+
+if len(sys.argv) > 1:
+    if sys.argv[1] != "untrusted":
+        controller.verify = accept_probe
+    if sys.argv[1] == "adopt" and not Path("fail-adoption").exists():
+        seed = controller.seed
+        original_docker = controller.docker
+
+        def late_poll():
+            seed()
+            time.sleep(1.15)
+
+        def final_poll(*args):
+            value = original_docker(*args)
+            if args[0] == "stop" and "map-proof-server-1" in args:
+                with httpx.Client(trust_env=False) as feed:
+                    feed.post(
+                        endpoint("map-proof-feed", 16789) + "/repeat"
+                    ).raise_for_status()
+            return value
+
+        controller.docker = final_poll
+        controller.seed = late_poll
+    if sys.argv[1] == "adopt" and Path("fail-adoption").exists():
+
+        def fail(_):
+            assert (
+                docker("inspect", "-f", "{{.State.Status}}", "map-proof-server-1")
+                == "exited"
+            )
+            raise RuntimeError("injected post-stop failure")
+
+        controller.activate = fail
+    action = sys.argv[1]
+    if action in ("interrupted", "ping", "freeze", "load", "drain", "start", "started"):
+        switch = controller.switch
+        controller.switch = lambda kind, name: interrupt_switch(kind, name, sys.argv[1])
+        action = "sync"
+    controller.main(["sync" if action == "untrusted" else action])
+    sys.exit(0)
+
+
+key = Ed25519PrivateKey.generate()
+Path("probe.pub").write_bytes(key.public_key().public_bytes_raw())
+serial = itertools.count(1)
+digests = {}
 
 
 def publish(kind):
@@ -29,25 +154,83 @@ def publish(kind):
         if kind == "client" and service == "server":
             tag = 3
         repo = registry + "/" + service
-        digests = json.loads(docker("image", "inspect", "-f", "{{json .RepoDigests}}", f"{repo}:{tag}"))
-        refs[service] = next(ref for ref in digests if ref.startswith(repo + "@"))
+        image = f"{repo}:{tag}"
+        if image not in digests:
+            names = json.loads(
+                docker("image", "inspect", "-f", "{{json .RepoDigests}}", image)
+            )
+            digests[image] = next(ref for ref in names if ref.startswith(repo + "@"))
+        refs[service] = digests[image]
     api_key = "updated" if kind == "server" else "original"
+    release = dict(
+        commit=hashlib.sha1(kind.encode()).hexdigest(),
+        images=refs,
+        api=api_key,
+        compose=Path("compose.yaml").read_text(),
+        run=next(serial),
+        attempt=1,
+    )
+    payload = json.dumps(release)
+    Path("proof.json").write_text(payload + "\n")
+    Path("signature").write_text(base64.b64encode(key.sign(payload.encode())).decode())
     subprocess.run(
-        ["bash", directory / "publish.sh", registry + "/server", api_key, kind, json.dumps(refs)],
+        [
+            "bash",
+            directory / "publish.sh",
+            registry + "/server",
+            "proof.json",
+            "signature",
+        ],
         check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
 
 
-def deploy(action):
-    subprocess.run([sys.executable, directory / "deploy.py", action], check=True, timeout=100)
+def deploy(action, success=True):
+    process = subprocess.run(
+        [sys.executable, "-B", __file__, action],
+        timeout=110,
+        capture_output=True,
+        text=True,
+    )
+    if success != (process.returncode == 0):
+        raise AssertionError((action, process.stdout, process.stderr))
+    return process
+
+
+base = endpoint("map-proof-proxy", 8443).replace("http:", "https:")
+context = ssl.create_default_context(cafile="dynamic/test.crt")
+
+
+def http():
+    return httpx.Client(
+        base_url=base,
+        http2=True,
+        verify=context,
+        trust_env=False,
+        headers={"Host": "map.seqwawa.com"},
+        timeout=15,
+    )
+
+
+def valid(response):
+    assert response.http_version == "HTTP/2", response.http_version
+    response.raise_for_status()
+    return response
+
+
+connections = threading.local()
+
+
+def client():
+    if not hasattr(connections, "http"):
+        connections.http = http()
+    return connections.http
 
 
 publish("before")
 deploy("prepare")
-base = endpoint("map-proof-proxy", 8080)
-with HTTP.open(base + "/api/territories", timeout=3) as warm:
-    assert warm.headers.get("X-Map-Router") == "live" and json.load(warm)["Probe"]
-deploy("adopt")
 run = uuid.uuid4().hex
 counts = collections.Counter()
 errors = []
@@ -58,13 +241,17 @@ jobs = []
 
 
 def sql(statement):
-    return docker("exec", "map-proof-postgres-1", "psql", "-U", "sequoia", "-Atc", statement)
+    return docker(
+        "exec", "map-proof-postgres-1", "psql", "-U", "sequoia", "-Atc", statement
+    )
 
 
 def api(path, body=None, headers=None):
-    req = urllib.request.Request(base + path, data=body, headers=headers or {})
-    with HTTP.open(req, timeout=3) as response:
-        return json.load(response)
+    return valid(
+        client().request(
+            "GET" if body is None else "POST", path, content=body, headers=headers
+        )
+    ).json()
 
 
 def attestation():
@@ -110,7 +297,9 @@ def reporter():
     response = api("/v1/enroll", json.dumps(data).encode())
 
     def send(update):
-        body = json.dumps({"world_attestation": attestation(), "updates": [update]}).encode()
+        body = json.dumps(
+            {"world_attestation": attestation(), "updates": [update]}
+        ).encode()
         timestamp, nonce = str(int(time.time())), uuid.uuid4().hex
         message = "\n".join(
             [
@@ -138,7 +327,13 @@ def report():
     number = len(jobs) + 1
     for index, send in enumerate(reporters):
         ident = f"{run}-{number}-{index}"
-        ack = send({"territory": "Report", "resources": {"ore": number}, "idempotency_key": ident})
+        ack = send(
+            {
+                "territory": "Report",
+                "resources": {"ore": number},
+                "idempotency_key": ident,
+            }
+        )
         assert ack["ok"] and ack["quorum"] == index and ack["accepted"] == index, ack
         counts["posts"] += 1
         if not index:
@@ -149,8 +344,8 @@ def report():
 def frame(stream):
     data = {}
     while True:
-        line = stream.readline()
-        if not line:
+        line = next(stream, None)
+        if line is None:
             raise EOFError("stream closed")
         if not line.strip():
             if "id" in data:
@@ -158,12 +353,18 @@ def frame(stream):
                 return int(data["id"])
             data = {}
         else:
-            field, _, value = line.decode().partition(":")
+            field, _, value = line.partition(":")
             data[field] = value.strip()
 
 
 def stream():
-    with HTTP.open(base + "/api/events", timeout=4) as connection:
+    with (
+        http() as event_client,
+        event_client.stream(
+            "GET", "/api/events", headers={"Cookie": "seq_session=synthetic"}
+        ) as response,
+    ):
+        connection = valid(response).iter_lines()
         while not stop.is_set():
             position = frame(connection)
             if seq and position != seq[-1] + 1:
@@ -174,22 +375,22 @@ def stream():
 
 def sample():
     start = time.monotonic()
-    with HTTP.open(base + "/", timeout=3) as page:
-        html = page.read()
-        assert b"<html" in html.lower()
-        asset = re.search(rb"(/?input-[a-f0-9]+\.css)", html).group().decode()
-    with HTTP.open(base + "/" + asset.lstrip("/"), timeout=3) as css:
-        assert len(css.read()) > 1000
+    html = valid(client().get("/")).content
+    assert b"<html" in html.lower()
+    asset = re.search(rb"(/?input-[a-f0-9]+\.css)", html).group().decode()
+    assert len(valid(client().get("/" + asset.lstrip("/"))).content) > 1000
     counts["pages"] += 1
     value = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
     if seen:
         assert seen[-1] <= value <= seen[-1] + 1, (seen[-1], value)
     seen.append(value)
     counts["territories"] += 1
-    with HTTP.open(base + "/api/events", timeout=3) as connection:
-        frame(connection)
+    with http() as viewer, viewer.stream("GET", "/api/events") as connection:
+        frame(valid(connection).iter_lines())
     counts["seeds"] += 1
-    counts["slowest_ms"] = max(counts["slowest_ms"], round((time.monotonic() - start) * 1000))
+    counts["slowest_ms"] = max(
+        counts["slowest_ms"], round((time.monotonic() - start) * 1000)
+    )
 
 
 def worker(function, interval):
@@ -205,8 +406,15 @@ def worker(function, interval):
 
 
 def identities():
-    names = [Path(f"state/{kind}/active").read_text() for kind in ("server", "ingest", "edge")]
-    names += ["map-proof-postgres-1", "map-proof-postgres-backup-1", "proof-live-router"]
+    names = [
+        Path(f"state/{kind}/active").read_text()
+        for kind in ("server", "ingest", "edge")
+    ]
+    names += [
+        "map-proof-postgres-1",
+        "map-proof-postgres-backup-1",
+        "proof-live-router",
+    ]
     rows = docker("inspect", "-f", "{{.Id}} {{.State.StartedAt}}", *names).splitlines()
     return dict(zip(("server", "ingest", "edge", "db", "backup", "router"), rows))
 
@@ -217,9 +425,13 @@ def release(kind, action):
     started = time.monotonic()
     time.sleep(0.55)
     deploy(action)
-    with HTTP.open(base + "/", timeout=3) as page:
-        assert (b" updated</title>" in page.read()) == (kind == "client" and action == "sync")
-        assert (page.headers.get("X-Probe") == "updated") == (kind == "edge" and action == "sync")
+    page = valid(client().get("/"))
+    assert (b" updated</title>" in page.content) == (
+        kind == "client" and action == "sync"
+    )
+    assert (page.headers.get("X-Probe") == "updated") == (
+        kind == "edge" and action == "sync"
+    )
     time.sleep(1.3)
     after = identities()
     changed = [key for key in before if before[key] != after[key]]
@@ -229,6 +441,54 @@ def release(kind, action):
     print(kind, action, round(time.monotonic() - started, 2), dict(delta), flush=True)
 
 
+def watch(stop_event, samples):
+    with http() as viewer:
+        while not stop_event.is_set():
+            try:
+                response = viewer.get("/api/territories", timeout=2)
+                samples[response.status_code] += 1
+                valid(response).json()["Probe"]
+            except Exception as error:
+                samples[type(error).__name__] += 1
+            stop_event.wait(0.04)
+
+
+def cutover(fail):
+    end = threading.Event()
+    samples = collections.Counter()
+    if fail:
+        Path("fail-adoption").touch()
+    worker = threading.Thread(target=watch, args=(end, samples))
+    worker.start()
+    try:
+        process = subprocess.run(["bash", "cutover.sh"], timeout=130)
+        assert bool(process.returncode) == fail
+        time.sleep(0.8)
+        page = valid(client().get("/api/territories"))
+        assert (page.headers.get("X-Map-Router") == "live") != fail
+        assert bool(page.json()["Probe"])
+        assert Path("dynamic/map-live.yaml").exists() != fail
+    finally:
+        end.set()
+        worker.join()
+        Path("fail-adoption").unlink(missing_ok=True)
+        print("cutover", "failure" if fail else "success", samples, flush=True)
+    assert list(samples) == [200], samples
+
+
+cutover(True)
+last_legacy = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
+cutover(False)
+time.sleep(1.5)
+first_live = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
+handover = sql(f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int FROM history_fact f
+JOIN history_territory t ON t.id=f.territory_id JOIN history_guild g ON g.id=f.guild_id
+WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from '^guild-([0-9]+)$')::int BETWEEN {last_legacy} AND {first_live}
+ORDER BY stream_seq""")
+assert list(map(int, handover.splitlines())) == list(
+    range(last_legacy, first_live + 1)
+), handover
+print("adoption", handover.splitlines(), "with a late poll and repeat", flush=True)
 reporters = [reporter(), reporter()]
 report()
 for function, interval in ((stream, 0), (sample, 0.1), (report, 0.5)):
@@ -238,6 +498,12 @@ try:
         publish(kind)
         release(kind, "sync")
         release(kind, "rollback")
+        if kind == "server":
+            lookups = httpx.get(
+                endpoint("map-proof-feed", 16789) + "/lookups", trust_env=False
+            ).json()
+            assert lookups == 1, lookups
+            print("session lookups through two swaps", lookups, flush=True)
         unchanged = identities()
         deploy("sync")
         assert unchanged == identities()
@@ -260,7 +526,10 @@ intervals = [b - a for a, b in itertools.pairwise(ticks)]
 assert min(intervals) > 0.7 and max(intervals) < 1.4, intervals
 print(f"poll spacing {min(intervals):.3f}..{max(intervals):.3f}s")
 assert facts == list(range(seen[0], seen[-1] + 1)), facts
-print(f"{len(facts)} ordered polls, SSE {seq[0]}..{seq[-1]}, {dict(counts)}, no disconnect", flush=True)
+print(
+    f"{len(facts)} ordered polls, SSE {seq[0]}..{seq[-1]}, {dict(counts)}, no disconnect",
+    flush=True,
+)
 query = f"SELECT idempotency_key FROM canonical_report WHERE idempotency_key LIKE '{run}-%' ORDER BY id"
 deadline = time.monotonic() + len(jobs) + 10
 while True:
@@ -270,3 +539,252 @@ while True:
     assert time.monotonic() < deadline, (len(delivered), len(jobs))
     time.sleep(2)
 print(f"{len(jobs)} quorum reports delivered in order, zero errors")
+
+
+def stalled(method, path):
+    with socket.create_connection((base.split("/")[2].split(":")[0], 8443), 5) as conn:
+        tls = ssl.create_default_context(cafile="dynamic/test.crt")
+        tls.set_alpn_protocols(["h2"])
+        wire = tls.wrap_socket(conn, server_hostname="map.seqwawa.com")
+    assert wire.selected_alpn_protocol() == "h2"
+    session = h2.connection.H2Connection()
+    session.initiate_connection()
+    session.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 0})
+    session.send_headers(
+        1,
+        [
+            (":method", method),
+            (":path", path),
+            (":scheme", "https"),
+            (":authority", "map.seqwawa.com"),
+            ("content-type", "application/json"),
+        ],
+        end_stream=method == "GET",
+    )
+    if method == "POST":
+        session.send_data(1, b'{"device_pubkey":"')
+    wire.sendall(session.data_to_send())
+    return wire
+
+
+def live_viewer(end, samples):
+    with http() as viewer:
+        while not end.is_set():
+            try:
+                with viewer.stream("GET", "/api/events", timeout=5) as response:
+                    lines = valid(response).iter_lines()
+                    while not end.is_set():
+                        frame(lines)
+                        samples["frames"] += 1
+            except Exception:
+                if not end.is_set():
+                    samples["reconnects"] += 1
+                    end.wait(0.25)
+
+
+def observe(label, inject):
+    end = threading.Event()
+    samples = collections.Counter()
+    polls = len(docker("logs", "map-proof-feed").splitlines())
+    watching = threading.Thread(target=watch, args=(end, samples))
+    watching.start()
+    stream_reader = threading.Thread(target=live_viewer, args=(end, samples))
+    stream_reader.start()
+    try:
+        inject()
+        deadline = time.monotonic() + 14
+        owner = api("/api/territories")["Probe"]["guild"]["uuid"]
+        while api("/api/territories")["Probe"]["guild"]["uuid"] == owner:
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        with http() as viewer, viewer.stream("GET", "/api/events") as connection:
+            frame(valid(connection).iter_lines())
+        assert controller.healthy("server", active("server"))
+    finally:
+        end.set()
+        watching.join()
+        stream_reader.join()
+        ticks = [
+            float(row.split()[1])
+            for row in docker("logs", "map-proof-feed").splitlines()[polls - 1 :]
+        ]
+        gap = max((b - a for a, b in itertools.pairwise(ticks)), default=0)
+        print(label, samples, "max gap", round(gap, 3), flush=True)
+    assert samples[200] and samples["frames"] and gap < 13.5
+    if label not in ("dead sync", "hung rollback", "crash loop"):
+        assert not (set(samples) - {200, "frames", "reconnects"}), samples
+    assert {active(kind) for kind in controller.KINDS} == set(
+        docker(
+            "ps",
+            "-a",
+            "--filter",
+            "label=io.sequoia.controller=proof-live",
+            "--format",
+            "{{.Names}}",
+        ).splitlines()
+    )
+
+
+def reject():
+    before = identities()
+    result = deploy("untrusted")
+    assert "Ignored live release" in result.stderr and "gh" in result.stderr, (
+        result.stderr
+    )
+    print(result.stderr.strip().splitlines()[0][:150], flush=True)
+    assert identities() == before
+
+
+def unmanaged():
+    for kind in ("server", "ingest"):
+        name = f"map-proof-unmanaged-{kind}"
+        proc = subprocess.run(
+            [
+                "docker",
+                "compose",
+                "-p",
+                "map-proof",
+                "--env-file",
+                ".env",
+                "-f",
+                "compose.yaml",
+                "-f",
+                "network.json",
+                "run",
+                "--rm",
+                "--no-deps",
+                "--name",
+                name,
+                "--pull",
+                "never",
+                "--entrypoint",
+                f"/app/sequoia-{kind}",
+                "-T",
+                kind,
+            ],
+            timeout=15,
+            capture_output=True,
+            text=True,
+            env={
+                "PATH": os.environ["PATH"],
+                f"SEQUOIA_{kind.upper()}_IMAGE": f"map-proof-{kind}:1",
+            },
+        )
+        assert proc.returncode != 0 and (
+            "already has a writer" in proc.stderr
+            or "WouldBlock" in proc.stderr
+            or "lock" in proc.stderr.lower()
+        ), (proc.returncode, proc.stderr)
+        legacy = f"map-proof-{kind}-1"
+        docker("update", "--restart", "no", legacy)
+        docker("start", legacy)
+        result = subprocess.run(
+            ["docker", "wait", legacy], capture_output=True, text=True, timeout=15
+        )
+        assert int(result.stdout) != 0
+        print(
+            "fenced",
+            kind,
+            docker("inspect", "-f", "{{.State.ExitCode}}", legacy),
+            flush=True,
+        )
+
+
+def kill_at(action):
+    prior = active("server")
+    result = deploy(action, success=False)
+    assert "killed " + action in result.stdout, (result.stdout, result.stderr)
+    assert active("server") == prior
+
+
+def interrupted():
+    old = active("server")
+    result = deploy("interrupted", success=False)
+    assert result.returncode == -signal.SIGKILL and active("server") != old
+    deploy("sync")
+    assert active("server") != old
+    assert controller.read(Path("current.json"))["names"] == controller.names()
+
+
+def replace(action, paused=False):
+    old = active("server")
+    docker("update", "--restart", "no", old)
+    docker("pause" if paused else "kill", old)
+    deploy(action)
+    assert active("server") != old
+
+
+def blocked_commit():
+    lock = subprocess.Popen(
+        [
+            "docker",
+            "exec",
+            "map-proof-postgres-1",
+            "psql",
+            "-U",
+            "sequoia",
+            "-Atc",
+            "BEGIN; LOCK history_fact IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(4); COMMIT",
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        until = time.monotonic() + 3
+        while (
+            sql(
+                "SELECT count(*) FROM pg_locks WHERE relation='history_fact'::regclass AND NOT granted"
+            )
+            == "0"
+        ):
+            assert time.monotonic() < until
+            time.sleep(0.1)
+        start = time.monotonic()
+        with http() as viewer, viewer.stream("GET", "/api/events") as connection:
+            frame(valid(connection).iter_lines())
+        elapsed = time.monotonic() - start
+        assert elapsed < 1 and lock.poll() is None
+        print("SSE seed during blocked commit", round(elapsed, 3), flush=True)
+    finally:
+        assert lock.wait(timeout=6) == 0
+
+
+def crash_loop():
+    old = active("server")
+    docker(
+        "exec",
+        "--user",
+        "0",
+        old,
+        "sh",
+        "-ec",
+        "mv /app/sequoia-server /app/original; ln -s /bin/false /app/sequoia-server",
+    )
+    docker("restart", "-t", "1", old)
+    until = time.monotonic() + 8
+    while docker("inspect", "-f", "{{.State.Status}}", old) != "restarting":
+        assert time.monotonic() < until
+        time.sleep(0.1)
+    deploy("sync")
+    assert active("server") != old
+
+
+blocked_commit()
+before_faults = identities()
+publish("server")
+observe("untrusted", reject)
+observe("unmanaged", unmanaged)
+for action in ("ping", "freeze", "load", "drain", "start", "started"):
+    observe("kill at " + action, lambda: kill_at(action))
+observe("deployer killed", interrupted)
+with stalled("GET", "/api/events"):
+    observe("stalled stream", lambda: deploy("rollback"))
+publish("ingest")
+with stalled("POST", "/iris/v1/attest/challenge"):
+    observe("stalled upload", lambda: deploy("sync"))
+observe("dead sync", lambda: replace("sync"))
+observe("hung rollback", lambda: replace("rollback", True))
+observe("crash loop", crash_loop)
+after_faults = identities()
+assert all(
+    before_faults[key] == after_faults[key] for key in ("db", "backup", "router")
+)

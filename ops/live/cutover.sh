@@ -19,8 +19,8 @@ confirm() {
 }
 
 undo() {
-    systemctl disable --now map-release.timer
-    systemctl stop map-release.service
+    systemctl disable --now map-release.timer || true
+    systemctl stop map-release.service || true
     python3 deploy.py restore
     rm -f "$route"
 }

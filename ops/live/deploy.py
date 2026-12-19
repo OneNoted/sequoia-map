@@ -94,6 +94,7 @@ def pull(ref):
         ["docker", "image", "inspect", "-f", "{{.Id}}", ref],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        timeout=20,
         check=False,
     ).returncode:
         docker("pull", "-q", ref)
@@ -316,7 +317,7 @@ def command(kind, name, action, body=b"", timeout=4):
         conn.shutdown(socket.SHUT_WR)
         with conn.makefile("rb") as reader:
             answer = reader.readline()
-            if answer == b"busy\n":
+            if answer in (b"busy\n", b"paused\n"):
                 return False
             if answer != b"ok\n":
                 raise RuntimeError(f"{name} refused {action}")
@@ -324,8 +325,14 @@ def command(kind, name, action, body=b"", timeout=4):
             return True
 
 
+def running(name):
+    return docker("inspect", "-f", "{{.State.Status}}", name) == "running"
+
+
 def healthy(kind, name):
     try:
+        if not running(name):
+            return False
         url = endpoint(name, {"edge": 80, "server": 3000, "ingest": 3010}[kind])
         if kind == "edge":
             try:
@@ -337,9 +344,7 @@ def healthy(kind, name):
             url + ("/health" if kind == "ingest" else "/api/health"), timeout=2
         ):
             pass
-        if kind != "edge":
-            command(kind, name, "status", timeout=2)
-        return True
+        return command(kind, name, "status", timeout=2)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return False
 
@@ -350,6 +355,8 @@ def switch(kind, name):
     if cold:
         command(kind, name, "cold")
         if old in docker("ps", "-a", "--format", "{{.Names}}").splitlines():
+            if docker("inspect", "-f", "{{.State.Status}}", old) == "paused":
+                docker("unpause", old)
             docker("update", "--restart", "no", old)
             docker("stop", "-t", "1", old)
     admin(f"swap?service={kind}&name={name}&cold={int(cold)}")
@@ -457,10 +464,7 @@ def restore():
                         if time.monotonic() < deadline:
                             continue
                         raise TimeoutError("writer did not stop")
-            except RuntimeError as error:
-                if "refused status" not in str(error):
-                    raise
-            except OSError:
+            except (OSError, RuntimeError):
                 docker("restart", "-t", "1", name)
                 ready(
                     endpoint(name, 3000 if kind == "server" else 3010)
@@ -474,6 +478,8 @@ def restore():
     ready(url + "/api/territories", lambda data: bool(json.loads(data)))
     ready(url + "/iris/health")
     ready(url + "/", lambda data: b"<html" in data.lower())
+    (ROOT / "current.json").unlink(missing_ok=True)
+    sync_directory(ROOT)
 
 
 def check():
@@ -492,13 +498,14 @@ def reconcile(state):
     cleanup()
     for kind in ("server", "ingest"):
         name = active(kind)
-        if not healthy(kind, name):
-            try:
-                command(kind, name, "start")
-            except (OSError, RuntimeError):
-                continue
-    if healthy("server", active("server")):
+        try:
+            if running(name):
+                command(kind, name, "start", timeout=1)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            continue
+    if (ROOT / "pending").exists() and healthy("server", active("server")):
         activate(state["release"]["staged"])
+        (ROOT / "pending").unlink()
 
 
 def deploy(state, release, seen):
@@ -512,6 +519,7 @@ def deploy(state, release, seen):
     client = release["images"]["server"] != old["images"]["server"]
     staged = clients(release) if client else old["staged"]
     prepared = {}
+    write(ROOT / "pending", release["commit"])
     try:
         for kind in changed:
             name = candidate(kind)
@@ -537,6 +545,7 @@ def deploy(state, release, seen):
     except Exception:
         reconcile(state)
         raise
+    (ROOT / "pending").unlink(missing_ok=True)
     cleanup()
     print(release["commit"], *changed, "client" if client else "")
 
@@ -552,6 +561,10 @@ def main(args):
             case ["restore"]:
                 restore()
             case ["sync"] | ["rollback"]:
+                if any(
+                    (STATE / kind / "staging").exists() for kind in ("server", "ingest")
+                ):
+                    sys.exit("adoption is not complete")
                 state = read(ROOT / "current.json")
                 reconcile(state)
                 if args == ["rollback"]:

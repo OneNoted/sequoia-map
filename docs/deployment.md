@@ -2,114 +2,133 @@
 
 ## Live releases
 
-A merge to main publishes a complete release to GHCR. A systemd timer on the map
-host checks `ghcr.io/onenoted/sequoia-map-server:live` every 30 seconds. Only the
-map host needs Docker access. GitHub uses its existing package token and the host
-uses its existing registry login. No incoming deployment endpoint or key is needed.
+A merge to main runs [Deploy Images](../.github/workflows/deploy-images.yml).
+Buildx writes each selected digest to a workflow artifact. The previous successful
+main run supplies unchanged digests from its release artifact. Without that
+baseline the workflow rebuilds all three. It checks the WASM budget and backend
+key, promotes by digest, then uses GitHub's short-lived OIDC identity to attest
+the complete release file. The last step publishes the file and Sigstore bundle
+as labels on `ghcr.io/onenoted/sequoia-map-server:live`. A manual `build-only`
+run can never publish a release.
 
-[Deploy Images](../.github/workflows/deploy-images.yml) builds the affected images,
-checks the WASM budget and server backend key, promotes the verified digests and
-publishes the release last. The release image carries the commit, Compose source,
-API input hash and all three digest references in `io.sequoia.release`. A partial
-build or partial promotion cannot start a rollout. Only successful publication
-advances the comparison baseline. A missed intermediate release is safe because
-the host compares the complete target with what it last applied. A manual
-`build-only` run builds all three SHA tags without publishing a release.
+The [timer](../ops/live/map-release.timer) checks the pointer every 30 seconds.
+The host reads only registry metadata before verifying the file with
+[gh attestation verify](https://cli.github.com/manual/gh_attestation_verify).
+It requires GitHub-hosted provenance for `OneNoted/sequoia-map`, the exact
+`.github/workflows/deploy-images.yml@refs/heads/main` certificate identity, the
+main source ref and the release commit. Only the server, ingest and edge
+repositories at full SHA-256 digests are accepted. This covers the Compose text,
+backend fingerprint and publication number as well as the images. Invalid
+publications are logged and ignored. Older run/attempt pairs cannot undo a
+newer release or an operator rollback. The bundle travels with the release.
+No deployment key, incoming webhook or new Coolify secret is required.
 
-The [host controller](../ops/live/deploy.py) takes an exclusive lock, pulls missing
-digests and compares each effective Compose service definition. It starts candidates
-individually on the existing network using `compose run --no-deps` with unique
-names and no service aliases. No application operation targets PostgreSQL or
-postgres-backup. Their existing containers and named volumes stay under the
-original Compose project. Keep the Coolify application and its network.
-[OpenTofu](../ops/coolify/README.md) keeps automatic deploys disabled. **Do not use
-Coolify Deploy, Restart or release:services on the live stack.**
+The [controller](../ops/live/deploy.py) takes an exclusive host lock, compares
+effective Compose definitions and runs candidates individually with
+`compose run --no-deps` on the existing project network, without aliases.
+Keep the Coolify project, database, backup, volumes and network. Leave automatic
+Coolify deploys disabled. The controller never restarts PostgreSQL or the backup.
 
-Traefik still provides TLS. Its watched file routes this host to one persistent
-[router](../ops/live/router.go) at port 8080. Ordinary requests go through the
-current Caddy edge. Caddy uses the router's private ports 3000 and 3010 for the
-API and Iris. Iris forwards to the same API address. Only Traefik is public. The
-router has no Docker socket. Its control interface and each service's handoff
-interface are Unix sockets in a private host directory.
+Traefik terminates TLS and forwards to the resident [router](../ops/live/router.go)
+on port 8080. The router sends ordinary traffic to Caddy. Caddy reaches the API
+and Iris through private router ports 3000 and 3010. The router has no Docker
+socket. Its admin socket and the handoff sockets stay on private host mounts.
 
-- **Client** — A server artifact carries both clients. When only those inputs
-  change, including CSS, the controller stages the embedded bundle on the release
-  volume and atomically activates it on the existing API. Old assets remain
-  available. Staging and starting a standby never switch the live link.
-- **Server** — A standby runs migrations, warms caches and answers health checks
-  with its writers gated. Between ticks the old instance takes the exclusive gate,
-  flushes deferred history or refuses the swap, and transfers the live map, poll
-  deadline, overrides, war cache, writer cursor, reservation and official state.
-  A file lock fences writers even across container restarts. On a normal handoff
-  the new poll compares with the transferred map and continues at the next
-  position inside the reservation. After an unclean restart, recovery still skips
-  the unused reservation to avoid reusing a position.
-- **Events** — The router keeps each viewer's HTTP response open. It connects
-  directly to the API for `GET /api/events`, forwarding the viewer's session.
-  A drain marker follows the old writer's last event. The new server subscribes
-  before returning response headers. A resumed subscription omits the duplicate
-  seed. The new writer starts when all old streams have moved or closed.
-- **Ingest** — The router queues new POSTs while the previous requests finish.
-  The gateway transfers outstanding jobs, partial quorum votes, reporter state,
-  throttles and replay windows between processes sharing the existing SQLite
-  volume. A forward already in flight must finish before the transfer.
-- **Edge** — A replacement must reach both services before the router changes
-  its target. Outstanding requests keep their old target until they finish.
+- A client change stages both embedded bundles and switches the live link on
+  the existing API. Earlier hashed assets stay available.
+- A server change warms a paused standby. Between ticks the old writer flushes
+  pending history and transfers the map, poll deadline, reservation, overrides,
+  official state and war cache. Pending history that cannot be saved aborts
+  the transfer. PostgreSQL holds a dedicated advisory lock. The managed writer
+  migration also checks the owner on history writes and prevents pre-handoff
+  binaries passing their migration check. Loss of the lease connection stops
+  the process.
+- The router keeps the browser's event stream open through a normal swap. The
+  old server drains after the last ordered event. Resumed subscriptions skip
+  the seed. The new server carries unexpired war decisions by session digest
+  with their original deadlines and limits concurrent backend lookups to eight.
+  Subscriptions read the live snapshot independently of database commits.
+- Iris transfers its pending jobs, votes, reporter state, throttles and replay
+  windows. Each writer needs the lock beside the SQLite file. While managed,
+  the report table is behind a writable view. Legacy startup cannot index
+  that view. Undo restores the original table name in one transaction.
+- Caddy must reach both services before it can replace the old edge.
 
-Ship additive, backwards-compatible migrations, API contracts and handoff formats.
-The two revisions must be able to read each other's state for rollback. Managed
-instances permit later migration versions on rollback. Do not remove columns or
-change a deployed migration in a rolling release. Legacy history conversion must
-already be complete before adopting this path.
+**A swap can pause territory writing for at most 12 seconds** on a functioning
+host and database. The shared budget from freeze through start is 8 seconds,
+including at most 2 seconds to move streams. A failure restores the old active
+name and allows 3.5 seconds to resume it. Before freeze the old writer keeps
+running while POSTs get up to 2 seconds to finish. Busy writers can defer an
+attempt for 10 seconds. Old reads drain for at most 2 seconds after start.
+Stragglers are cut and EventSource reconnects. The admin call times out at
+40 seconds. An already dead writer, a host failure or a database outage has
+a separate recovery time, including the timer interval and container startup.
+
+If the active process cannot answer, sync and rollback stop its restart loop,
+stop the container and take over from durable storage without a freeze.
+Recovery skips the unused sequence reservation. Only a cooperative handoff
+can preserve an in-memory queue. The controller records the committed release,
+previous release, last publication and names together in `current.json`.
+Both that file and the per-service `active` files are synced and atomically
+renamed. After interruption the next run reconciles the router with that
+commit, removes unreferenced managed containers and retries. Only controller
+image references outside the current and previous releases are removed.
+
+Keep migrations, API contracts and handoff formats backwards compatible across
+the rollback pair. Never edit a deployed migration. Legacy history conversion
+must be complete before adopting this path.
 
 ## Coolify
 
 ### One-time production cutover
 
-The original five-service stack must be healthy. Its current application network,
-client and ingest volumes, local registry login and `.env` are reused. The legacy
-ingest cannot export its in-memory queue. Check that the old gateway still has
-zero active reporters before adoption. Keep the previous containers for undo.
-Run the following from the checked-out release after its first successful
-**Publish Live Release**. No earlier workflow should still be promoting.
+Start from the healthy five-container stack with its existing registry login,
+project network and volumes. Check that the old gateway has no active reporters.
+It cannot export an in-memory queue. Keep the three original application
+containers for undo. Wait for the first successful **Publish Live Release** on
+main, then use that checkout. The host needs Python 3.13, Compose, Buildx,
+curl with HTTP/2 and a GitHub CLI with attestation verification.
 
-1. Build the resident router on blackbox and copy the host tools into a new private
-   directory. Use the existing SSH target.
+1. Install the resident router and tools in a fresh private directory.
 
    ```bash
    mkdir -p .data
    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o .data/router ops/live/router.go
    ssh sequoia 'install -d -m 700 /opt/sequoia-map'
    scp .data/router ops/live/{deploy.py,prepare.sh,cutover.sh,route.yaml,map-release.service,map-release.timer} sequoia:/opt/sequoia-map/
+   ssh sequoia 'bash /opt/sequoia-map/prepare.sh'
    ```
 
-2. Stage paused instances and check the printed private endpoint from the host.
-   The original containers keep serving. The router uses the original map as its
-   seed. Verify `/`, `/api/territories` and `/iris/health`.
+   Preparation verifies the published release and checks the seeded private
+   endpoint while the original containers keep serving. To abandon staging
+   before cutover, remove the three containers named in `state/*/active` and
+   `map-live-router`. Keep the named volumes.
+
+2. Run the cutover. A header-only canary first checks the real TLS proxy path
+   to the router. The script confirms the public route before stopping the
+   original apps. After the old server exits, recovery reads the final committed
+   owners and sequence ceiling in PostgreSQL, including any poll after the seed
+   read. Existing legacy streams reconnect once. The timer starts last.
 
    ```bash
-   ssh sequoia 'cd /opt/sequoia-map && bash prepare.sh'
+   ssh sequoia 'bash /opt/sequoia-map/cutover.sh'
+   curl --http2 -fsS https://map.seqwawa.com/api/health
    ```
 
-3. Switch Traefik and adopt the writers. The script confirms the live HTTPS
-   route before stopping the three legacy application containers, refreshes the
-   seed, enables the new owners and starts the timer. Existing pre-cutover
-   EventSource connections reconnect automatically once. The legacy binary has
-   no handoff protocol, so this first adoption uses the durable sequence ceiling.
+   A preflight failure removes the route. A failure during adoption runs the
+   same restoration as the explicit undo below. The router continues serving
+   the paused map while the original stack warms up. The override is removed
+   only after the old edge serves a nonempty map, the page and Iris health.
+
+3. To undo **the first adoption**, before later schema migrations, run
 
    ```bash
-   ssh sequoia 'cd /opt/sequoia-map && bash cutover.sh'
-   curl -fsS https://map.seqwawa.com/api/health
+   ssh sequoia 'bash /opt/sequoia-map/cutover.sh undo'
    ```
 
-If the route check fails, the script removes the override and keeps the original
-stack. To abandon staging before adoption, remove only the staged containers
-named in `state/*/bootstrap` and `map-live-router`. Leave named volumes intact.
-To undo the first adoption, stop the timer and service, stop the managed server
-and ingest named in `state/{server,ingest}/active`, then `docker start
-server-sequoia-map ingest-sequoia-map edge-sequoia-map`. Once the original edge
-passes both health checks, remove `/data/coolify/proxy/dynamic/map-live.yaml`.
-Retiring the controller returns to the legacy cold-start semantics.
+   This disables the timer, freezes both writers, reverses only their adoption
+   guards, starts the original apps and returns traffic to them. Keep the
+   private directory and staged containers until the public route is confirmed.
 
 ### Normal rollback and checks
 
@@ -118,36 +137,36 @@ ssh sequoia 'cd /opt/sequoia-map && python3 deploy.py rollback'
 ssh sequoia 'journalctl -u map-release.service -n 30 --no-pager'
 ```
 
-Rollback uses the same readiness checks, handoff and draining as forward delivery.
-It exchanges the last two releases. The timer remembers which publication it saw,
-so it does not immediately undo a rollback. A new publication advances normally.
-Compare `current.json`, `previous.json` and `state/*/active` on the host. A failed
-sync is retried on the next timer tick. Keep the last two sets of digests available.
-Keep local settings in the root-only `/opt/sequoia-map/.env`.
+Rollback swaps the last two releases with the same handoff protocol. A new
+publication advances normally. Compare `current.json` with `state/*/active`.
+Keep the host settings in the root-only `/opt/sequoia-map/.env`.
 
 ### Reproduce the live probe
 
-Use an isolated Linux Docker host with Compose, Buildx, Go, jq, Python 3.11+
-and Python cryptography. Tag the three images from this checkout
-`map-proof-server:1`, `map-proof-ingest:1` and `map-proof-edge:1` using the
-root Dockerfile, services/sequoia-ingest/Dockerfile and ops/caddy/Dockerfile.coolify
-respectively. Have the three legacy digests from [prove.sh](../ops/live/prove.sh)
-and postgres:18.3-alpine locally. Run in an empty scratch directory.
+Use an isolated Linux Docker host with Compose, Buildx, Go, jq, OpenSSL, gh,
+curl, Python 3.11+, cryptography and httpx with HTTP/2. Tag the three images
+from this checkout `map-proof-server:1`, `map-proof-ingest:1` and
+`map-proof-edge:1` using the root Dockerfile, services/sequoia-ingest/Dockerfile
+and ops/caddy/Dockerfile.coolify. Have the three legacy digests from
+[prove.sh](../ops/live/prove.sh) and postgres:18.3-alpine locally.
 
 ```bash
 repo="$PWD"
 scratch="$(mktemp -d)"
 CGO_ENABLED=0 go build -o "$scratch/router" ops/live/router.go
-(cd "$scratch" && sudo bash "$repo/ops/live/prove.sh")
+(cd "$scratch" && sudo bash "$repo/ops/live/prove.sh" "$(command -v python3)")
 ```
 
-The probe boots the legacy stack and publishes to a loopback registry. It adopts
-the stack and drives each release and rollback through Traefik over HTTP with a single open SSE connection,
-new connections, pages, CSS, territory reads and paired signed reports. A local
-feed gives each poll a unique owner. Only external Minecraft session verification
-is disabled. The probe checks the ordered history and archive in PostgreSQL,
-poll cadence, the SSE sequence and each container's identity and start time.
-It removes the test containers and volumes on exit.
+The probe uses a loopback registry and ephemeral signing key for synthetic
+releases. The untrusted case goes through the host's real GitHub verifier.
+Traefik uses a temporary certificate trusted by the probe. The script redirects
+the cutover's host paths and skips systemd installation. It drives releases
+and rollbacks over TLS with HTTP/2, a continuous event stream, new streams,
+pages, CSS, territory reads and paired signed reports. A local feed gives
+each poll a distinct owner and repeats the final legacy poll at adoption.
+The probe checks PostgreSQL history, archive order, cadence and container
+identity. It injects process deaths and stalled clients, then removes test
+containers, registry images and volumes on exit.
 
 ## Client releases
 
