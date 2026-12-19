@@ -11,6 +11,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -139,7 +140,7 @@ if len(sys.argv) > 1:
     action = sys.argv[1]
     if action == "restore":
         if Path("fail-undo").exists():
-            faults.undo(Path("fail-undo").read_text())
+            faults.undo(*Path("fail-undo").read_text().split())
         controller.main(sys.argv[1:])
         sys.exit(0)
     if action == "matrix":
@@ -473,20 +474,24 @@ def watch(stop_event, samples, changes=None):
         while not stop_event.is_set():
             try:
                 response = viewer.get("/api/territories", timeout=12)
-                samples[response.status_code] += 1
                 owner = valid(response).json()["Probe"]["guild"]["uuid"]
+                samples[200] += 1
                 if changes is not None and (not changes or owner != changes[-1][1]):
                     changes.append((time.monotonic(), owner))
+            except httpx.HTTPStatusError as error:
+                samples[error.response.status_code] += 1
             except (httpx.HTTPError, AssertionError, KeyError, ValueError) as error:
                 samples[type(error).__name__] += 1
             stop_event.wait(0.04)
 
 
-def cutover(fail):
+def cutover(fail, fail_restore=False):
     end = threading.Event()
     samples = collections.Counter()
     if fail:
         Path("fail-adoption").touch()
+    if fail_restore:
+        Path("fail-undo").write_text("legacy-ingest fail")
     worker = threading.Thread(target=watch, args=(end, samples))
     worker.start()
     try:
@@ -494,13 +499,18 @@ def cutover(fail):
         assert bool(process.returncode) == fail
         time.sleep(0.8)
         page = valid(client().get("/api/territories"))
-        assert (page.headers.get("X-Map-Router") == "live") != fail
+        managed = not fail or fail_restore
+        assert (page.headers.get("X-Map-Router") == "live") == managed
         assert bool(page.json()["Probe"])
-        assert Path("dynamic/map-live.yaml").exists() != fail
+        assert Path("dynamic/map-live.yaml").exists() == managed
+        assert Path("timer").exists() == managed
+        if managed:
+            adopted(controller.initial_state())
     finally:
         end.set()
         worker.join()
         Path("fail-adoption").unlink(missing_ok=True)
+        Path("fail-undo").unlink(missing_ok=True)
         print("cutover", "failure" if fail else "success", samples, flush=True)
     assert list(samples) == [200], samples
 
@@ -536,9 +546,28 @@ def dumping():
         sql("DROP TABLE dump_pad")
 
 
-def failed_undo(step):
-    flag = Path("fail-disable" if step == "disable" else "fail-undo")
-    flag.write_text(step)
+def adopted(state):
+    assert consistent() == state
+    assert Path("timer").exists() and Path("dynamic/map-live.yaml").exists()
+    assert not any(
+        Path("state", kind, "staging").exists() for kind in ("server", "ingest")
+    )
+    assert all(
+        controller.stopped(name) for name in controller.config["legacy"].values()
+    )
+    assert sql("SELECT count(*) FROM _sqlx_migrations WHERE version=1000000") == "1"
+    assert valid(client().get("/api/territories")).headers["X-Map-Router"] == "live"
+    assert (
+        controller.client_command(active("server"), "status")["current"]
+        == state["release"]["staged"]
+    )
+    controller.check()
+
+
+def failed_undo(step, mode="fail"):
+    state = consistent()
+    flag = Path("fail-undo")
+    flag.write_text(f"{step} {mode}")
     if step == "migration":
         sql(
             "INSERT INTO _sqlx_migrations(version,description,success,checksum,execution_time) VALUES(1999999,'probe',true,'',1)"
@@ -552,7 +581,13 @@ def failed_undo(step):
             text=True,
         )
         assert process.returncode, (step, process.stdout, process.stderr)
-        if step == "later":
+        if mode == "kill":
+            assert "killed " + step in process.stdout and Path("timer").exists(), (
+                process.stdout,
+                process.stderr,
+            )
+            deploy("sync")
+        elif step == "later":
             assert "later release was applied" in process.stderr, process.stderr
         elif step == "migration":
             assert "not ready" in process.stderr, process.stderr
@@ -560,14 +595,9 @@ def failed_undo(step):
                 docker("inspect", "-f", "{{.State.ExitCode}}", "map-proof-server-1")
                 != "0"
             )
-        elif step != "disable":
+        else:
             assert "injected " + step in process.stderr, process.stderr
-        assert Path("timer").exists() and Path("dynamic/map-live.yaml").exists()
-        assert all(
-            controller.stopped(name) for name in controller.config["legacy"].values()
-        )
-        assert sql("SELECT count(*) FROM _sqlx_migrations WHERE version=1000000") == "1"
-        assert valid(client().get("/api/territories")).headers["X-Map-Router"] == "live"
+        adopted(state)
     finally:
         flag.unlink()
         if step == "migration":
@@ -638,11 +668,166 @@ def consistent():
     return state
 
 
-def iris_locked():
-    volume = docker(
-        "volume", "inspect", "-f", "{{.Mountpoint}}", "map-proof_ingest-data"
+def ingest_path(name="sequoia-ingest.db"):
+    return Path(
+        docker("volume", "inspect", "-f", "{{.Mountpoint}}", "map-proof_ingest-data"),
+        name,
     )
-    with Path(volume, "sequoia-ingest.db.writer").open() as lease:
+
+
+def schema():
+    release = consistent()["release"]
+    name = controller.candidate("ingest")
+    empty = ingest_path("empty.db")
+    assert not empty.exists()
+    controller.start(
+        dict(
+            release, compose=release["compose"].replace("sequoia-ingest.db", "empty.db")
+        ),
+        "ingest",
+        name,
+    )
+    controller.command("ingest", name, "take")
+    controller.command("ingest", name, "cancel")
+    controller.cleanup()
+    with contextlib.closing(sqlite3.connect(empty)) as db:
+        assert db.execute(
+            "SELECT type FROM sqlite_master WHERE name='raw_reports'"
+        ).fetchone() == ("view",)
+        assert db.execute(
+            "SELECT tbl_name FROM sqlite_master WHERE name='idx_raw_reports_received_at'"
+        ).fetchone() == ("managed_reports",)
+        assert db.execute("SELECT count(*) FROM reporters").fetchone() == (0,)
+    with contextlib.closing(sqlite3.connect(ingest_path())) as db:
+        db.execute("ALTER TABLE reporters DROP COLUMN last_attested_at")
+        db.commit()
+        old = active("ingest")
+        publish("ingest")
+        deploy("sync")
+        assert active("ingest") != old
+        assert db.execute(
+            "SELECT count(*) FROM reporters WHERE last_attested_at IS NULL"
+        ).fetchone() == (0,)
+    deploy("rollback")
+
+
+def late_rename(kind):
+    old = active(kind)
+    name = controller.candidate(kind)
+    controller.start(consistent()["release"], kind, name)
+    path = Path("state", kind, name + ".sock")
+    offer = path.with_suffix(".ready")
+    resumed = []
+
+    def stall():
+        assert offer.read_text() == name
+        docker("pause", controller.router)
+        try:
+            docker("kill", name)
+            time.sleep(8.5)
+            assert controller.command(kind, old, "status")
+            try:
+                offer.replace(path.parent / "active")
+            except FileNotFoundError:
+                resumed.append(old)
+        finally:
+            docker("unpause", controller.router)
+
+    with contextlib.suppress(subprocess.CalledProcessError):
+        faults.intercept(
+            path, "take", "stall", stall, lambda: controller.switch(kind, name)
+        )
+    assert resumed == [active(kind)]
+    controller.cleanup()
+
+
+def reuse(kind, expired):
+    state = consistent()
+    original = active(kind)
+    name = controller.candidate(kind)
+    controller.write(Path("pending"), state["release"]["commit"])
+    controller.start(state["release"], kind, name)
+    if expired:
+        path = Path("state", kind, name + ".sock")
+        offers = []
+        with contextlib.suppress(subprocess.CalledProcessError):
+            faults.intercept(
+                path,
+                "cancel",
+                "timeout",
+                lambda: offers.append(path.with_suffix(".ready").read_text()),
+                lambda: controller.switch(kind, name),
+            )
+        assert offers == [name]
+        deadline = time.monotonic() + 12
+        while not controller.command(kind, original, "status"):
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        writers()
+        state["names"][kind] = name
+        controller.save("current.json", state)
+    else:
+        controller.switch(kind, name)
+    target = state["names"][kind]
+    victim = active(kind)
+    assert victim != target
+    docker("update", "--restart", "no", victim)
+    if kind == "server":
+
+        def owner():
+            return int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
+
+        def wait_for(number):
+            until = time.monotonic() + 5
+            while owner() < number:
+                assert time.monotonic() < until
+                time.sleep(0.04)
+
+        first = owner()
+        wait_for(first + 2)
+        floor = int(sql("SELECT seq_reserved_through FROM history_meta"))
+        last = owner()
+    else:
+        send = reporter()
+        ident = uuid.uuid4().hex
+
+        def post(index):
+            assert send(
+                {
+                    "territory": "Report",
+                    "resources": {"ore": 42},
+                    "idempotency_key": f"{ident}-{index}",
+                }
+            )["ok"]
+
+        post(1)
+    docker("kill", victim)
+    controller.reconcile(controller.read(Path("current.json")))
+    assert active(kind) == target
+    if kind == "server":
+        wait_for(last + 2)
+        rows = sql(f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int, stream_seq FROM history_fact f
+        JOIN history_territory t ON t.id=f.territory_id JOIN history_guild g ON g.id=f.guild_id
+        WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from '^guild-([0-9]+)$')::int BETWEEN {first} AND {last + 2}
+        ORDER BY stream_seq""")
+        facts = [tuple(map(int, row.split("|"))) for row in rows.splitlines()]
+        assert [n for n, _ in facts] == list(range(first, last + 3)), facts
+        assert facts[-2][1] == floor + 1 and facts[-1][1] == floor + 2, (facts, floor)
+        print("recovered", facts, "above", floor, flush=True)
+    else:
+        post(2)
+        with contextlib.closing(sqlite3.connect(ingest_path())) as db:
+            keys = db.execute(
+                "SELECT id, json_extract(payload,'$.idempotency_key') FROM raw_reports WHERE payload LIKE ? ORDER BY id",
+                ("%" + ident + "%",),
+            ).fetchall()
+            assert [key for _, key in keys] == [ident + "-1", ident + "-2"] and keys[1][
+                0
+            ] == keys[0][0] + 1, keys
+
+
+def iris_locked():
+    with ingest_path("sequoia-ingest.db.writer").open() as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -680,9 +865,11 @@ def writers():
 
 
 gaps = {}
+restart_reads = collections.Counter()
+ordinary_reads = collections.Counter()
 
 
-def observe(label, inject):
+def observe(label, inject, *, restart=False, bound=13):
     end = threading.Event()
     samples = collections.Counter()
     polls = len(docker("logs", "map-proof-feed").splitlines())
@@ -723,8 +910,14 @@ def observe(label, inject):
             round(public_gap, 3),
             flush=True,
         )
-    assert samples[200] and samples["frames"] and gaps[label] <= 13
-    assert not (set(samples) - {200, "frames", "reconnects"}), samples
+    assert samples[200] and samples["frames"] and gaps[label] <= bound
+    reads = samples.copy()
+    del reads["frames"], reads["reconnects"]
+    if restart:
+        restart_reads.update(reads)
+    else:
+        ordinary_reads.update(reads)
+        assert set(reads) == {200}, samples
     consistent()
 
 
@@ -823,7 +1016,9 @@ def matrix():
                 for mode in modes:
                     label = f"{kind} {'cold' if cold else 'warm'} {step} {mode}"
                     observe(
-                        label, functools.partial(fault_case, kind, cold, step, mode)
+                        label,
+                        functools.partial(fault_case, kind, cold, step, mode),
+                        restart=mode in ("router", "both"),
                     )
                     cases[kind, cold, mode] += 1
         print("matrix", sum(cases.values()), cases, flush=True)
@@ -992,11 +1187,8 @@ def undo_mid_swap():
     def begin():
         nonlocal undo
         undo = subprocess.Popen(["bash", "cutover.sh", "undo"], stderr=subprocess.PIPE)
-        until = time.monotonic() + 3
-        while Path("timer").exists():
-            assert time.monotonic() < until and undo.poll() is None
-            time.sleep(0.02)
-        time.sleep(0.5)
+        time.sleep(0.65)
+        assert Path("timer").exists()
         assert undo.poll() is None and not Path("state/server/staging").exists()
 
     faults.intercept(
@@ -1007,8 +1199,12 @@ def undo_mid_swap():
     assert controller.stopped(name)
 
 
+docker("exec", "map-proof-server-1", "touch", "/tmp/slow")
 with dumping():
+    started = time.monotonic()
     cutover(True)
+    assert time.monotonic() - started > 5
+docker("exec", "map-proof-server-1", "rm", "/tmp/slow")
 last_legacy = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
 with dumping():
     cutover(False)
@@ -1026,8 +1222,12 @@ print("adoption", handover.splitlines(), "with a late poll and repeat", flush=Tr
 
 for action in ("verify", "archive"):
     docker("exec", active("server"), "/app/sequoia-server", "history", action)
-for step in faults.UNDO:
-    observe("undo " + step, lambda step=step: failed_undo(step))
+for step, mode in itertools.product(faults.UNDO, ("fail", "kill")):
+    observe(
+        f"undo {step} {mode}",
+        functools.partial(failed_undo, step, mode),
+        bound=75 if step == "migration" and mode == "fail" else 13,
+    )
 
 
 def undo_and_adopt():
@@ -1046,7 +1246,7 @@ def undo_and_adopt():
         while api("/api/territories")["Probe"]["guild"]["uuid"] == owner:
             assert time.monotonic() < end
             time.sleep(0.1)
-    cutover(False)
+    cutover(True, fail_restore=True)
 
 
 observe("undo during swap and pg_dump", undo_and_adopt)
@@ -1108,6 +1308,14 @@ print(f"{len(jobs)} quorum reports delivered in order, zero errors")
 
 blocked_commit()
 before_faults = identities()
+observe("empty and migrated ingest", schema)
+for kind in ("server", "ingest"):
+    observe(kind + " late rename", functools.partial(late_rename, kind))
+    for expired in (False, True):
+        observe(
+            kind + (" expired" if expired else " return"),
+            functools.partial(reuse, kind, expired),
+        )
 observe("crash loop", crash_loop)
 publish("server")
 observe("untrusted", reject)
@@ -1126,6 +1334,7 @@ after_faults = identities()
 assert all(before_faults[key] == after_faults[key] for key in ("db", "backup"))
 
 observe("undo after later release", lambda: failed_undo("later"))
+print("ordinary reads", ordinary_reads, "router restart reads", restart_reads)
 print(
     "total", len(gaps), "largest gap", max(gaps.items(), key=lambda p: p[1]), flush=True
 )

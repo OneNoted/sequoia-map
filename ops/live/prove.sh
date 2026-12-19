@@ -41,7 +41,7 @@ SEQUOIA_SERVER_IMAGE=ghcr.io/onenoted/sequoia-map-server@sha256:7bce9e122a0170c4
 SEQUOIA_INGEST_IMAGE=ghcr.io/onenoted/sequoia-map-ingest@sha256:bd3dcdf7df4e14f77b6d574a7fb4dca5577fe9889d3fb83f1039fa668f4d79bb
 SEQUOIA_EDGE_IMAGE=ghcr.io/onenoted/sequoia-map-edge@sha256:96a1ed8d6c02e741eec84496c4dc3c2ed349fb00aae75b00254571b542817bf4
 CONFIG
-echo '{"networks":{"default":{"external":true,"name":"map-proof-net"}}}' >network.json
+echo '{"networks":{"default":{"external":true,"name":"map-proof-net"}},"services":{"server":{"command":["sh","-c","if test -f /tmp/slow; then sleep 5; fi; exec /app/sequoia-server"]}}}' >network.json
 sed '/^      SEQUOIA_INGEST_BIND:/i\      INGEST_REQUIRE_SESSION_PROOF: "false"' "$dir/../../compose.yaml" >compose.yaml
 docker compose -p map-proof --env-file .env -f compose.yaml -f network.json up --pull never --wait --wait-timeout 90
 docker build -q -t "$registry/server:2" - <<'IMAGE'
@@ -107,7 +107,7 @@ set -eu
 case "$1" in
     daemon-reload) ;;
     enable) touch timer ;;
-    disable) rm -f timer; test ! -f fail-disable ;;
+    disable) test ! -f dynamic/map-live.yaml && test ! -f current.json; rm -f timer ;;
     *) exit 1 ;;
 esac
 TIMER

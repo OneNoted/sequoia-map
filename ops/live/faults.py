@@ -192,7 +192,6 @@ def intercept(path, step, mode, hit, switch):
 
 
 UNDO = (
-    "disable",
     "idle",
     "stage-server",
     "freeze-server",
@@ -210,8 +209,12 @@ UNDO = (
 )
 
 
-def undo(step):
+def undo(step, mode):
     def fail():
+        if mode == "kill":
+            assert Path("timer").exists()
+            print("killed", step, flush=True)
+            os.kill(os.getpid(), signal.SIGKILL)
         raise RuntimeError(f"injected {step}")
 
     if step == "idle":
@@ -223,7 +226,7 @@ def undo(step):
             lambda path, _: path.name == "staging" and path.parent.name == step[6:],
         )
     elif step.startswith("freeze-"):
-        after("freeze", fail, lambda kind: kind == step[7:])
+        after("freeze", fail, lambda kind, _: kind == step[7:])
     elif step.startswith("legacy-"):
         after(
             "command",
@@ -232,6 +235,17 @@ def undo(step):
         )
     elif step == "start":
         after("docker", fail, lambda action, *_: action == "start")
+    elif step == "migration" and mode == "kill":
+
+        def exited():
+            name = deploy.config["legacy"]["server"]
+            deadline = time.monotonic() + 8
+            while deploy.docker("inspect", "-f", "{{.State.ExitCode}}", name) == "0":
+                assert time.monotonic() < deadline
+                time.sleep(0.1)
+            fail()
+
+        after("docker", exited, lambda action, *_: action == "start")
     elif step in ("health", "territories", "page"):
         suffix = {
             "health": "/iris/health",

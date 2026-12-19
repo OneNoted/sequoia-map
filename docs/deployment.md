@@ -51,7 +51,9 @@ socket. Its admin socket and the handoff sockets stay on private host mounts.
 - Iris transfers its pending jobs, votes, reporter state, throttles and replay
   windows. Each writer needs the lock beside the SQLite file. While managed,
   the report table is behind a writable view. Legacy startup cannot index
-  that view. Undo restores the original table name in one transaction.
+  that view. Each new lease initializes or upgrades the schema and indexes
+  the table behind the view. Undo restores the original table name in one
+  transaction.
 - Caddy must reach both services before it can replace the old edge.
 
 **A warm swap can pause writing for up to 12 seconds** on a functioning
@@ -70,18 +72,23 @@ decision. A lost start or status reply cannot reverse it.
   opens its gate even if start never arrives. On expiry it unlinks the
   offer before checking the name again. If the rename won, it starts.
   If the unlink won, no late rename can succeed and the lease is released.
-- The frozen writer waits **8 seconds from freeze**. If it is still named
-  it retries the lease and reopens its gate with the saved in-memory state,
-  including its poll deadline. An early cancel and start can shorten this
-  pause. Neither is required.
+- The frozen writer waits **8 seconds from freeze**. It reacquires the
+  lease, removes any outstanding offers and checks the name again. If it
+  still owns the map, it resumes with its saved poll deadline. An early
+  cancel and start can shorten this pause. Neither is required.
+- A warm take consumes the snapshot loaded from its predecessor. A cold
+  take always recovers from storage, even on a previously active instance
+  or one whose offer expired. It skips the unused sequence reservation and
+  rebuilds the Iris registry without replaying old in-memory work.
 
 The 12-second budget includes the last possible offer, watchdog scheduling
 and reacquisition with a responsive database. The next update also depends
 on the feed and poll interval. No sync, timer tick or working control socket
 is required. A restarted router reads the same names. The
 [Traefik retry middleware](https://doc.traefik.io/traefik/reference/routing-configuration/http/middlewares/retry/)
-covers transport failures and 502 or 504 responses on GET and HEAD while
-the router restarts.
+retries GET and HEAD only if it cannot reach the router. Four connection
+attempts with a one-second dial limit and short backoff add at most five
+seconds. HTTP responses, including 502 and 504, pass through immediately.
 
 Old reads drain for at most 2 seconds after start. Stragglers are cut and
 EventSource reconnects. A retry gets a fresh request group. The admin call
@@ -159,21 +166,34 @@ commands use that path. The system package stays unchanged.
    the paused map while the original stack warms up. The override is removed
    only after the old edge serves a nonempty map, the page and Iris health.
 
+   Stay with the first cutover until the timer starts. If it is interrupted
+   after the real route goes live and before adoption finishes, run
+   `ssh sequoia 'bash /opt/sequoia-map/cutover.sh undo'`. This restores the
+   original stack or completes managed adoption if restoration fails. Check
+   the public map before attempting the cutover again.
+
 3. To undo **the first adoption**, before later schema migrations, run
 
    ```bash
    ssh sequoia 'bash /opt/sequoia-map/cutover.sh undo'
    ```
 
-   Undo disables the timer, waits for the deploy lock and for the router
-   to finish, and refuses after any later publication has been applied,
-   even after a rollback. Use normal rollback in that case. Undo freezes
+   Undo waits for the deploy lock and for the router to finish. It refuses
+   once a later publication has been applied, even after a rollback.
+   Use normal rollback in that case. Undo freezes
    the server first, then Iris, before either guard changes. Each guard
    is reversed under its database lock. The public override stays in place
    until the original edge serves a nonempty map, Iris health and the page.
-   If a step fails, the script stops the original apps, restores both managed
-   writers and re-enables the timer. A writer that might have been superseded
-   by a legacy process recovers from durable storage before writing again.
+   Allow up to a minute for a busy writer to freeze and a minute for legacy
+   startup and the first feed response. Managed reads continue with the last
+   map. Only a successful return to the original route disables the timer.
+
+   If a step fails, the script stops the original apps, resumes both managed
+   writers, activates the staged clients and checks the router before saving
+   the release. If undo is interrupted, the next timer tick does the same.
+   The staging file names the route so this also works between removing
+   `current.json` and removing the override. A writer that might have been
+   superseded by a legacy process recovers from storage before writing again.
 
 ### Normal rollback and checks
 
@@ -216,12 +236,15 @@ kills the deployer and restarts the router at warm and cold swap boundaries.
 It drops cancel requests and delays take, start and status replies. With the
 timer disabled it kills both controller processes and waits for the named
 writer and a fresh public territory owner before running sync or rollback.
-It also starts undo during a swap, fails each undo step, exercises an
-incompatible legacy migration and tries undo after a later release.
-The probe checks both leases, HTTP responses, cleanup and the largest
-gap between feed polls and public owner changes against 13 seconds with
-its one-second feed. It removes test containers, registry images and volumes
-on exit.
+It also kills a writer after new commits, reuses expired candidates, stalls
+a rename after candidate death and checks both empty and upgraded Iris
+databases. It slows legacy startup, fails and kills each undo step, exercises
+an incompatible legacy migration and tries undo after a later release.
+The probe checks both leases, HTTP responses, cleanup and the largest gap
+between polls and public owner changes against 13 seconds with its one-second
+feed. The deliberately incompatible legacy startup gets a separate 75-second
+bound. Failed reads during router restarts are counted separately. The
+probe removes test containers, registry images and volumes on exit.
 
 ## Client releases
 
