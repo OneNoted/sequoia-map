@@ -192,6 +192,26 @@ mod tests {
     }
 
     #[test]
+    fn distant_tags_use_spare_spacing_before_shrinking_or_shortening() {
+        let fit = TextFit {
+            glyphs: &atlas("LEAF.?"),
+            line_height: 1.0 / 0.6,
+            tracking_units: 0.07 / 0.6,
+        };
+        let tag = |width| super::super::fit_far_tag("LEAF", &fit, 60.0, width, 0.2);
+        let (text, height, tracking) = tag(150.0);
+        assert_eq!(text, "LEAF");
+        assert_eq!(height, 60.0);
+        assert!(tracking > 0.0 && tracking < fit.tracking_units);
+        let (text, height, tracking) = tag(130.0);
+        assert_eq!(text, "LEAF");
+        assert!((10.0..12.0).contains(&(height * 0.2)));
+        assert_eq!(tracking, 0.0);
+        assert_ne!(tag(110.0).0, "LEAF");
+        assert_eq!(tag(f32::INFINITY).2, fit.tracking_units);
+    }
+
+    #[test]
     fn hq_caption_shows_a_guild_name_the_atlas_covers() {
         let glyphs = atlas("?SEQaeioqu");
         assert_eq!(caption(&glyphs, &guild("Sequoia", "SEQ")), ("Sequoia", 4.0));

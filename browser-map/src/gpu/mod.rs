@@ -28,12 +28,12 @@ use sequoia_map_engine::label_layout::{
 };
 use sequoia_map_engine::minimap::MinimapLayout;
 use sequoia_map_engine::overlay_sizing::{
-    DynamicLabelSizing, STATIC_NAME_BASELINE_GAP_MULTIPLIER, STATIC_NAME_MIN_RENDERED_PX,
-    compute_dynamic_label_sizing, compute_far_zoom_tag_sizing,
+    DynamicLabelSizing, ResourceRow, STATIC_NAME_BASELINE_GAP_MULTIPLIER,
+    STATIC_NAME_MIN_RENDERED_PX, compute_dynamic_label_sizing, compute_far_zoom_tag_sizing,
     compute_overflowing_resource_icon_center_y_world, compute_resource_icon_center_y_world,
-    compute_resource_icon_label_lift_world, compute_resource_icon_size_world,
-    compute_static_label_sizing, compute_territory_ornament_sizing,
-    compute_territory_ornament_tint, dynamic_label_sizing, static_name_bottom_bound,
+    compute_resource_icon_size_world, compute_static_label_sizing,
+    compute_territory_ornament_sizing, compute_territory_ornament_tint, dynamic_label_sizing,
+    static_name_bottom_bound, tag_detail_progress,
 };
 use sequoia_map_engine::scene::{
     LABEL_VISIBILITY_MIN_SCALE, NextRefresh, Rebuild, TIMER_VISIBILITY_MIN_SCALE,
@@ -46,7 +46,6 @@ use sequoia_map_engine::time_format::write_hms;
 use sequoia_map_engine::viewport::{Viewport, WorldRect};
 use sequoia_shared::TreasuryLevel;
 use sequoia_shared::colors::hsl_to_rgb;
-use sequoia_shared::territory::Resources;
 use sequoia_shared::war_board::StageKind;
 
 use crate::frame::{Frame, FrameMetrics, FrameOutcome, InitError, InitStage};
@@ -219,21 +218,17 @@ fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
 }
 
-/// Whether a territory `sw` x `sh` CSS pixels on screen draws its resource icons: when they
-/// are on and it has some, and it is large enough for them unless the viewer keeps icons that
-/// do not fit.
-#[inline]
-fn resource_icons_visible_for_territory(
-    settings: &RenderSettings,
-    sw: f32,
-    sh: f32,
-    detail_layout_alpha: f32,
-    resources: &Resources,
-) -> bool {
-    settings.show_resource_icons
-        && resource_icons_drawable(resources)
-        && (settings.show_overflowing_tags_and_icons
-            || (sw > 55.0 && sh > 35.0 && detail_layout_alpha > 0.001))
+fn resource_row(ct: &ClientTerritory, settings: &RenderSettings, scale: f32) -> ResourceRow {
+    if !settings.show_resource_icons || !resource_icons_drawable(&ct.territory.resources) {
+        return ResourceRow::default();
+    }
+    let loc = &ct.territory.location;
+    ResourceRow::layout(
+        loc.width() as f32,
+        loc.height() as f32,
+        scale,
+        settings.show_overflowing_tags_and_icons,
+    )
 }
 
 #[inline]
@@ -261,7 +256,7 @@ fn timer_layout(
     sizing: DynamicLabelSizing,
     fresh: bool,
     detail_layout_alpha: f32,
-    resource_icons_visible: bool,
+    lift: f32,
 ) -> TimerLayout {
     let loc = &ct.territory.location;
     let ww = loc.width() as f32;
@@ -285,19 +280,7 @@ fn timer_layout(
         && !countdown
         && (settings.show_countdown || settings.granular_map_time || settings.compound_map_time)
         && time_size * px_per_world >= DYNAMIC_TIME_MIN_RENDERED_PX;
-    let lift =
-        compute_resource_icon_label_lift_world(hh, detail_layout_alpha, resource_icons_visible);
-    let mut name_bottom = static_name_bottom_bound(
-        true,
-        settings.show_names,
-        ww,
-        hh,
-        cy,
-        px_per_world,
-        settings.label_scales.static_tag(),
-        settings.label_scales.static_name(),
-        resource_icons_visible,
-    );
+    let mut name_bottom = static_name_bottom_bound(settings, ww, hh, cy, px_per_world, lift);
     if headquarters(ct)
         && let Some(bottom) =
             hq_static_label_bottom(ct, settings, HqCrown::from_settings(settings), px_per_world)
@@ -351,13 +334,13 @@ fn caption_metrics(ct: &ClientTerritory, settings: &RenderSettings, px_per_world
     let (ww, hh) = (loc.width() as f32, loc.height() as f32);
     let (sw, sh) = (ww * px_per_world, hh * px_per_world);
     let cy = loc.midpoint_y() as f32;
-    let icon_alpha =
-        compute_label_layout_metrics(f64::from(sw), f64::from(sh), false).detail_layout_alpha;
-    let icons_visible =
-        resource_icons_visible_for_territory(settings, sw, sh, icon_alpha, &ct.territory.resources);
+    let lift = resource_row(ct, settings, px_per_world).lift;
     let static_sizing = compute_static_label_sizing(ww, hh);
     let static_tag_size = static_sizing.as_ref().map_or(0.0, |sizing| {
         sizing.tag_size * settings.label_scales.static_tag()
+    });
+    let center_y = static_sizing.map_or(cy - lift, |sizing| {
+        sizing.tag_y(cy, px_per_world, settings, lift)
     });
     let claims_zoom = claim_label_zoom_active(f64::from(px_per_world));
     if settings.show_claim_labels && claims_zoom {
@@ -375,34 +358,19 @@ fn caption_metrics(ct: &ClientTerritory, settings: &RenderSettings, px_per_world
             settings.label_scales.static_tag(),
             settings.show_overflowing_tags_and_icons,
         );
-        let lift = compute_resource_icon_label_lift_world(hh, icon_alpha, icons_visible);
         let has_tag =
             !ct.territory.guild.is_unclaimed() && !ct.territory.guild.prefix.trim().is_empty();
         return Caption {
             size: sizing
                 .as_ref()
                 .map_or(static_tag_size, |sizing| sizing.font_height_world),
-            center_y: cy - lift,
+            center_y,
             drawn: sizing.is_some() && has_tag,
         };
     }
-    let Some(sizing) = static_sizing else {
-        return Caption {
-            size: 0.0,
-            center_y: cy,
-            drawn: false,
-        };
-    };
-    let detail_size = sizing.detail_size * settings.label_scales.static_name();
-    let lift =
-        compute_resource_icon_label_lift_world(hh, sizing.detail_layout_alpha, icons_visible);
     Caption {
         size: static_tag_size,
-        center_y: lerp_f32(
-            cy,
-            cy - (detail_size + 1.0) * 0.45,
-            sizing.detail_layout_alpha,
-        ) - lift,
+        center_y,
         drawn: static_tag_size * px_per_world >= STATIC_TAG_MIN_RENDERED_PX,
     }
 }
@@ -564,6 +532,27 @@ fn name_color_rgba(name_color: NameColor, guild_rgb: (u8, u8, u8)) -> [f32; 4] {
     }
 }
 
+fn tag_ink(
+    style: NameColor,
+    guild: (u8, u8, u8),
+    scale: f32,
+    opacity: f32,
+) -> ([f32; 4], [f32; 4]) {
+    let distant = 1.0 - tag_detail_progress(scale);
+    let mut fill = name_color_rgba(style, guild);
+    if style == NameColor::Guild && distant > 0.0 {
+        let luma = 0.2126 * fill[0] + 0.7152 * fill[1] + 0.0722 * fill[2];
+        if luma < 0.68 {
+            let amount = distant * (0.68 - luma) / (1.0 - luma);
+            for channel in &mut fill[..3] {
+                *channel = lerp_f32(*channel, 1.0, amount);
+            }
+        }
+    }
+    fill[3] = opacity;
+    (fill, [0.0, 0.0, 0.0, (0.70 + 0.26 * distant) * opacity])
+}
+
 /// The CSS font the glyph atlas is drawn and measured in.
 fn glyph_atlas_font(readable_font: bool) -> String {
     if readable_font {
@@ -636,6 +625,28 @@ fn fit_text_to_units_with_tracking<'a>(
         out.push_str(ellipsis);
         Cow::Owned(out)
     }
+}
+
+fn fit_far_tag<'a>(
+    tag: &'a str,
+    fit: &TextFit,
+    height: f32,
+    width: f32,
+    scale: f32,
+) -> (Cow<'a, str>, f32, f32) {
+    let available = width * fit.line_height / height;
+    let units = line_units_with_tracking(tag, fit.glyphs, 0.0);
+    if units <= available {
+        let gaps = (tag.chars().count().max(2) - 1) as f32;
+        let tracking = fit.tracking_units.min((available - units) / gaps);
+        return (Cow::Borrowed(tag), height, tracking);
+    }
+    let compact = width * fit.line_height / units;
+    if compact >= (10.0 / scale).max(height * (5.0 / 6.0)) {
+        return (Cow::Borrowed(tag), compact, 0.0);
+    }
+    let short = fit_text_to_units_with_tracking(tag, available, fit.glyphs, fit.tracking_units);
+    (short, height, fit.tracking_units)
 }
 
 #[expect(
@@ -1375,6 +1386,11 @@ impl GpuRenderer {
             let glyphs = &self.text.glyphs;
             let line_height = self.text.line_height;
             let tag_tracking_units = line_height * STATIC_TAG_LETTER_SPACING_EM;
+            let tag_fit = TextFit {
+                glyphs,
+                line_height,
+                tracking_units: tag_tracking_units,
+            };
             let name_tracking_units = line_height * STATIC_NAME_LETTER_SPACING_EM;
             let claim_label_zoom = claim_label_zoom_active(vp.scale);
             if settings.show_claim_labels && claim_label_zoom {
@@ -1433,6 +1449,16 @@ impl GpuRenderer {
                     if is_hq && hq.fills(scale) {
                         continue;
                     }
+                    let cy = loc.midpoint_y() as f32;
+                    let static_sizing = compute_static_label_sizing(ww, hh);
+                    let hq_placement = is_hq.then(|| hq_layout(ct, settings, hq, scale));
+                    let tag_y = hq_placement.map_or_else(
+                        || {
+                            let lift = resource_row(ct, settings, scale).lift;
+                            static_sizing.map_or(cy - lift, |s| s.tag_y(cy, scale, settings, lift))
+                        },
+                        |(layout, _)| layout.caption_y,
+                    );
                     if show_far_zoom_tags {
                         if ct.territory.guild.is_unclaimed() {
                             continue;
@@ -1449,55 +1475,30 @@ impl GpuRenderer {
                         ) else {
                             continue;
                         };
-                        let hq_placement = is_hq.then(|| hq_layout(ct, settings, hq, scale));
                         let (tag, font_height_world) = match hq_placement {
                             Some(_) => hq_caption(
                                 hq,
                                 &ct.territory.guild,
-                                &TextFit {
-                                    glyphs,
-                                    line_height,
-                                    tracking_units: tag_tracking_units,
-                                },
+                                &tag_fit,
                                 sizing.font_height_world,
                                 sizing.fit_width_world,
                                 FAR_ZOOM_CAPTION_MIN_PX / scale,
                             ),
                             None => (ct.territory.guild.prefix.trim(), sizing.font_height_world),
                         };
-                        let units_per_world = line_height / font_height_world.max(0.001);
-                        let fitted = fit_text_to_units_with_tracking(
+                        let (fitted, font_height_world, tracking) = fit_far_tag(
                             tag,
-                            sizing.max_width_world * units_per_world,
-                            glyphs,
-                            tag_tracking_units,
+                            &tag_fit,
+                            font_height_world,
+                            sizing.max_width_world,
+                            scale,
                         );
                         if fitted == "..." {
                             continue;
                         }
 
-                        let resource_icon_detail_layout_alpha =
-                            compute_label_layout_metrics(sw as f64, sh as f64, false)
-                                .detail_layout_alpha;
-                        let resource_icons_visible = resource_icons_visible_for_territory(
-                            settings,
-                            sw,
-                            sh,
-                            resource_icon_detail_layout_alpha,
-                            &ct.territory.resources,
-                        );
-                        let label_lift = compute_resource_icon_label_lift_world(
-                            hh,
-                            resource_icon_detail_layout_alpha,
-                            resource_icons_visible,
-                        );
-                        let tag_y = hq_placement
-                            .map_or(loc.midpoint_y() as f32 - label_lift, |(layout, _)| {
-                                layout.caption_y
-                            });
-                        let mut tag_color = name_color_rgba(settings.tag_color, ct.guild_color);
-                        tag_color[3] = 0.92 * sizing.alpha;
-                        let tag_halo_alpha = 0.68 * sizing.alpha;
+                        let (tag_color, tag_halo) =
+                            tag_ink(settings.tag_color, ct.guild_color, scale, sizing.alpha);
                         push_text_line(
                             instances,
                             glyphs,
@@ -1507,18 +1508,17 @@ impl GpuRenderer {
                             tag_y,
                             font_height_world,
                             sizing.max_width_world,
-                            tag_tracking_units,
+                            tracking,
                             tag_color,
-                            [0.0, 0.0, 0.0, tag_halo_alpha],
+                            tag_halo,
                         );
                         continue;
                     }
 
-                    let Some(sizing) = compute_static_label_sizing(ww, hh) else {
+                    let Some(sizing) = static_sizing else {
                         continue;
                     };
                     let cx = loc.midpoint_x() as f32;
-                    let cy = loc.midpoint_y() as f32;
                     let detail_layout_alpha = sizing.detail_layout_alpha;
                     let tag_size = sizing.tag_size * static_tag_scale;
                     let detail_size = sizing.detail_size * static_name_scale;
@@ -1535,35 +1535,11 @@ impl GpuRenderer {
                     } else {
                         (ww * overflow - tag_padding).max(STATIC_TAG_MIN_WIDTH_WORLD)
                     };
-                    let resource_icon_detail_layout_alpha =
-                        compute_label_layout_metrics(sw as f64, sh as f64, false)
-                            .detail_layout_alpha;
-                    let resource_icons_visible = resource_icons_visible_for_territory(
-                        settings,
-                        sw,
-                        sh,
-                        resource_icon_detail_layout_alpha,
-                        &ct.territory.resources,
-                    );
-                    let label_lift = compute_resource_icon_label_lift_world(
-                        hh,
-                        detail_layout_alpha,
-                        resource_icons_visible,
-                    );
-                    let base_tag_y =
-                        lerp_f32(cy, cy - (detail_size + 1.0) * 0.45, detail_layout_alpha)
-                            - label_lift;
-                    let hq_placement = is_hq.then(|| hq_layout(ct, settings, hq, px_per_world));
-                    let tag_y = hq_placement.map_or(base_tag_y, |(layout, _)| layout.caption_y);
                     let (tag, caption_size) = match hq_placement {
                         Some(_) => hq_caption(
                             hq,
                             &ct.territory.guild,
-                            &TextFit {
-                                glyphs,
-                                line_height,
-                                tracking_units: tag_tracking_units,
-                            },
+                            &tag_fit,
                             tag_size,
                             tag_max_w,
                             STATIC_TAG_MIN_RENDERED_PX / px_per_world,
@@ -1572,13 +1548,8 @@ impl GpuRenderer {
                     };
                     let tag_px = tag_size * px_per_world;
                     if tag_px >= STATIC_TAG_MIN_RENDERED_PX {
-                        let tag_color = {
-                            let mut c = name_color_rgba(settings.tag_color, ct.guild_color);
-                            c[3] = 1.0;
-                            c
-                        };
-                        let tag_halo_boost = 1.0 - smoothstep_f32(9.6, 13.8, tag_px);
-                        let tag_halo_alpha = (0.70 - tag_halo_boost * 0.22).clamp(0.42, 0.76);
+                        let (tag_color, tag_halo) =
+                            tag_ink(settings.tag_color, ct.guild_color, scale, 1.0);
 
                         // A tag wider than its territory is narrowed to fit, unless the viewer
                         // keeps it whole.
@@ -1598,7 +1569,7 @@ impl GpuRenderer {
                             tag_draw_w,
                             tag_tracking_units,
                             tag_color,
-                            [0.0, 0.0, 0.0, tag_halo_alpha],
+                            tag_halo,
                         );
                     }
 
@@ -1739,13 +1710,6 @@ impl GpuRenderer {
                 let cooldown_px = cooldown_size * px_per_world;
 
                 let cx = loc.midpoint_x() as f32;
-                let resource_icons_visible = resource_icons_visible_for_territory(
-                    settings,
-                    sw,
-                    sh,
-                    detail_layout_alpha,
-                    &ct.territory.resources,
-                );
                 let layout = timer_layout(
                     ct,
                     settings,
@@ -1753,7 +1717,7 @@ impl GpuRenderer {
                     sizing,
                     state.is_fresh,
                     detail_layout_alpha,
-                    resource_icons_visible,
+                    resource_row(ct, settings, scale).lift,
                 );
                 if let Some(time_y) = layout.time_y {
                     if settings.granular_map_time {
@@ -1878,15 +1842,6 @@ impl GpuRenderer {
             let px_per_world = scale.max(0.0001);
             let cx = loc.midpoint_x() as f32;
             let expanded_hq_crown = is_hq && hq.fills(scale);
-            let resource_icon_detail_layout_alpha =
-                compute_label_layout_metrics(sw as f64, sh as f64, false).detail_layout_alpha;
-            let resource_icons_visible = resource_icons_visible_for_territory(
-                settings,
-                sw,
-                sh,
-                resource_icon_detail_layout_alpha,
-                &ct.territory.resources,
-            );
             if settings.show_territory_ornaments {
                 let use_sequoia_ornament =
                     is_sequoia_guild(&ct.territory.guild.name, &ct.territory.guild.prefix);
@@ -1975,7 +1930,8 @@ impl GpuRenderer {
                 continue;
             }
 
-            if !resource_icons_visible {
+            let row = resource_row(ct, settings, scale);
+            if row.opacity <= 0.0 {
                 continue;
             }
 
@@ -1989,7 +1945,8 @@ impl GpuRenderer {
             if state.is_fresh {
                 next_change_secs = next_change_secs.min(acquired_secs + COOLDOWN_SECS);
             }
-            let detail_layout_alpha = resource_icon_detail_layout_alpha;
+            let detail_layout_alpha =
+                compute_label_layout_metrics(sw.into(), sh.into(), false).detail_layout_alpha;
             let overflowing = settings.show_overflowing_tags_and_icons;
             let sizing = match compute_dynamic_label_sizing(
                 ww,
@@ -2011,7 +1968,7 @@ impl GpuRenderer {
                 sizing,
                 state.is_fresh,
                 detail_layout_alpha,
-                resource_icons_visible,
+                row.lift,
             );
 
             // Keep resource icons on the same world-space sizing model as the text overlays.
@@ -2069,7 +2026,7 @@ impl GpuRenderer {
                         icon_size_world,
                     ],
                     uv_rect: uv,
-                    tint: [1.0, 1.0, 1.0, 1.0],
+                    tint: [1.0, 1.0, 1.0, row.opacity],
                 });
                 dx += icon_gap_world;
             }
@@ -2514,6 +2471,21 @@ mod tests {
         SEQUOIA_ORNAMENT_FALLBACK_GOLD, derive_sequoia_ornament_gold,
         is_sequoia_ornament_neutral_highlight, ornament_mask_alpha,
     };
+
+    #[test]
+    fn distant_tags_brighten_dark_guilds_and_keep_custom_colors_and_fade() {
+        use super::{NameColor, name_color_rgba, tag_ink};
+
+        let guild = (10, 36, 78);
+        let (near, _) = tag_ink(NameColor::Guild, guild, 0.60, 1.0);
+        let (far, halo) = tag_ink(NameColor::Guild, guild, 0.15, 0.5);
+        assert_eq!(near[..3], name_color_rgba(NameColor::Guild, guild)[..3]);
+        assert!(far[0] > near[0] && far[0] < far[1] && far[1] < far[2]);
+        assert_eq!(far[3], 0.5);
+        assert!(halo[3] <= 0.5);
+        let (custom, _) = tag_ink(NameColor::Copper, guild, 0.15, 1.0);
+        assert_eq!(custom[..3], name_color_rgba(NameColor::Copper, guild)[..3]);
+    }
 
     #[test]
     fn derives_sequoia_gold_from_existing_warm_accents() {

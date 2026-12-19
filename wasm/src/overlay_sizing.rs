@@ -1,3 +1,5 @@
+use crate::settings::RenderSettings;
+
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub const STATIC_NAME_BASELINE_GAP_MULTIPLIER: f32 = 1.0;
 pub const STATIC_NAME_MIN_RENDERED_PX: f32 = 12.0;
@@ -41,9 +43,30 @@ const ORNAMENT_TINT_LIGHTEN_DARK_BOOST: f32 = 0.12;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StaticLabelSizing {
+    height: f32,
     pub detail_layout_alpha: f32,
     pub tag_size: f32,
     pub detail_size: f32,
+}
+
+pub fn tag_detail_progress(scale: f32) -> f32 {
+    let end = crate::claim_labels::CLAIM_LABEL_MAX_SCALE as f32;
+    smoothstep_f32(end * 0.7, end, scale)
+}
+
+impl StaticLabelSizing {
+    pub fn tag_y(self, cy: f32, scale: f32, settings: &RenderSettings, icon_lift: f32) -> f32 {
+        let shift = (self.detail_size * settings.label_scales.static_name() + 1.0) * 0.45;
+        let lift = shift * self.detail_layout_alpha * tag_detail_progress(scale) + icon_lift;
+        if settings.show_overflowing_tags_and_icons {
+            return cy - lift;
+        }
+        let mut line = self.tag_size * settings.label_scales.static_tag();
+        if settings.show_far_zoom_territory_tags && scale < FAR_ZOOM_TAG_HOLD_SCALE {
+            line = (line * FAR_ZOOM_TAG_HOLD_SCALE).max(FAR_ZOOM_TAG_MIN_RENDERED_PX) / scale;
+        }
+        cy - lift.min(((self.height - line) * 0.5).max(0.0))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -117,6 +140,7 @@ pub fn compute_static_label_sizing(ww: f32, hh: f32) -> Option<StaticLabelSizing
     let detail_layout_alpha = (detail_layout_x * detail_layout_y).sqrt();
 
     Some(StaticLabelSizing {
+        height: hh,
         detail_layout_alpha,
         tag_size: STATIC_TAG_SIZE_WORLD,
         detail_size: STATIC_NAME_SIZE_WORLD,
@@ -188,23 +212,15 @@ pub fn compute_far_zoom_tag_sizing(
     })
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "This pure layout calculation takes independent geometry, scale and visibility inputs."
-)]
 pub fn static_name_bottom_bound(
-    use_static_gpu_labels: bool,
-    static_show_names: bool,
+    settings: &RenderSettings,
     ww: f32,
     hh: f32,
     cy: f32,
     px_per_world: f32,
-    tag_scale: f32,
-    name_scale: f32,
-    resource_icons_enabled: bool,
+    icon_lift: f32,
 ) -> Option<f32> {
-    if !use_static_gpu_labels || !static_show_names {
+    if !settings.show_names {
         return None;
     }
 
@@ -213,15 +229,13 @@ pub fn static_name_bottom_bound(
     if detail_layout_alpha <= 0.02 {
         return None;
     }
-    let tag_size = sizing.tag_size * tag_scale.clamp(0.5, 4.0);
-    let detail_size = sizing.detail_size * name_scale.clamp(0.5, 4.0);
+    let tag_size = sizing.tag_size * settings.label_scales.static_tag();
+    let detail_size = sizing.detail_size * settings.label_scales.static_name();
     if detail_size * px_per_world < STATIC_NAME_MIN_RENDERED_PX {
         return None;
     }
 
-    let label_lift =
-        compute_resource_icon_label_lift_world(hh, detail_layout_alpha, resource_icons_enabled);
-    let tag_y = lerp_f32(cy, cy - (detail_size + 1.0) * 0.45, detail_layout_alpha) - label_lift;
+    let tag_y = sizing.tag_y(cy, px_per_world, settings, icon_lift);
     let name_y = tag_y + tag_size * 0.5 + detail_size * STATIC_NAME_BASELINE_GAP_MULTIPLIER;
     Some(name_y + detail_size * 0.5)
 }
@@ -274,23 +288,34 @@ pub fn compute_resource_icon_size_world(icon_scale: f32) -> f32 {
     (RESOURCE_ICON_SIZE_WORLD * icon_scale.max(0.0)).max(1.0)
 }
 
-pub fn compute_resource_icon_label_lift_world(
-    territory_height: f32,
-    detail_layout_alpha: f32,
-    resource_icons_enabled: bool,
-) -> f32 {
-    if !resource_icons_enabled {
-        return 0.0;
-    }
+#[derive(Default)]
+pub struct ResourceRow {
+    pub lift: f32,
+    pub opacity: f32,
+}
 
-    let alpha = detail_layout_alpha.clamp(0.0, 1.0);
-    if alpha <= 0.001 {
-        return 0.0;
+impl ResourceRow {
+    pub fn layout(ww: f32, hh: f32, scale: f32, overflowing: bool) -> Self {
+        let sw = ww * scale;
+        let sh = hh * scale;
+        let (progress, opacity) = if overflowing {
+            let layout =
+                crate::label_layout::compute_label_layout_metrics(sw.into(), sh.into(), false);
+            (layout.detail_layout_alpha, 1.0)
+        } else {
+            let room = (sw / 55.0).min(sh / 35.0);
+            (
+                smoothstep_f32(0.65, 1.0, room),
+                smoothstep_f32(1.0, 1.12, room),
+            )
+        };
+        let lift =
+            (hh * RESOURCE_ICON_LABEL_LIFT_BOX_FRACTION).min(RESOURCE_ICON_LABEL_LIFT_MAX_WORLD);
+        Self {
+            lift: lift * progress,
+            opacity,
+        }
     }
-
-    (territory_height.max(0.0) * RESOURCE_ICON_LABEL_LIFT_BOX_FRACTION)
-        .min(RESOURCE_ICON_LABEL_LIFT_MAX_WORLD)
-        * alpha
 }
 
 /// The centre of a territory's row of resource icons: no higher than `base_center_y`, below
@@ -413,11 +438,10 @@ pub fn teammate_head_px(min_px: f64, scale: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_dynamic_label_sizing, compute_far_zoom_tag_sizing,
+        ResourceRow, compute_dynamic_label_sizing, compute_far_zoom_tag_sizing,
         compute_overflowing_resource_icon_center_y_world, compute_resource_icon_center_y_world,
-        compute_resource_icon_label_lift_world, compute_static_label_sizing,
-        compute_territory_ornament_sizing, compute_territory_ornament_tint, dynamic_label_sizing,
-        teammate_head_px,
+        compute_static_label_sizing, compute_territory_ornament_sizing,
+        compute_territory_ornament_tint, dynamic_label_sizing, teammate_head_px,
     };
 
     fn assert_close(actual: f32, expected: f32) {
@@ -609,19 +633,40 @@ mod tests {
 
     #[test]
     fn resource_icon_label_lift_moves_labels_toward_upper_quadrant() {
-        let lift = compute_resource_icon_label_lift_world(80.0, 1.0, true);
-        assert_close(lift, 17.6);
-        assert_close(compute_resource_icon_label_lift_world(80.0, 0.5, true), 8.8);
-        assert_close(
-            compute_resource_icon_label_lift_world(80.0, 1.0, false),
-            0.0,
-        );
+        let row = |scale| ResourceRow::layout(110.0, 80.0, scale, false);
+        assert_close(row(0.3).lift, 0.0);
+        assert_close(row(0.4125).lift, 8.8);
+        assert_close(row(0.5).lift, 17.6);
+        assert_close(row(0.5).opacity, 0.0);
+        assert_close(row(0.53).opacity, 0.5);
+        assert_close(row(0.56).opacity, 1.0);
+        assert_close(ResourceRow::layout(110.0, 80.0, 0.1, true).opacity, 1.0);
     }
 
     #[test]
     fn resource_icon_label_lift_is_capped_for_large_territories() {
-        let lift = compute_resource_icon_label_lift_world(220.0, 1.0, true);
-        assert_close(lift, 26.0);
+        assert_close(ResourceRow::layout(220.0, 220.0, 1.0, false).lift, 26.0);
+    }
+
+    #[test]
+    fn zoom_moves_tags_continuously_as_icons_and_details_appear() {
+        let settings = crate::settings::tests::settings();
+        for (w, h) in [(204.0, 150.0), (90.0, 60.0), (220.0, 54.0)] {
+            let sizing = compute_static_label_sizing(w, h).unwrap();
+            let offset = |scale| {
+                let row = ResourceRow::layout(w, h, scale, false);
+                let y = sizing.tag_y(0.0, scale, &settings, row.lift);
+                let line = (sizing.tag_size * scale).max(12.0).min(h * scale);
+                assert!((h * 0.5 + y) * scale >= line * 0.5 - 1e-4);
+                y * scale
+            };
+            let mut last = offset(0.1);
+            for step in 101..=800 {
+                let current = offset(step as f32 / 1000.0);
+                assert!((0.0..0.25).contains(&(last - current)));
+                last = current;
+            }
+        }
     }
 
     #[test]
