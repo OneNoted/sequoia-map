@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -13,14 +14,16 @@ from pathlib import Path
 
 ROOT = Path.cwd()
 STATE = ROOT / "state"
-LIVE = "ghcr.io/onenoted/sequoia-map-server:live"
+REPO = "OneNoted/sequoia-map"
+IMAGES = "ghcr.io/onenoted/sequoia-map-"
+LIVE = IMAGES + "server:live"
 KINDS = ("server", "ingest", "edge")
 STORE = "client-releases"
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def run(*args):
-    return subprocess.check_output(args, text=True).strip()
+    return subprocess.check_output(args, text=True, timeout=120).strip()
 
 
 def docker(*args):
@@ -70,12 +73,36 @@ def pull(ref):
         docker("pull", "-q", ref)
 
 
-def published():
-    source = config.get("source", LIVE)
-    docker("pull", "-q", source)
-    return json.loads(
-        docker("image", "inspect", "-f", '{{index .Config.Labels "io.sequoia.release"}}', source)
+def verify(payload, bundle, commit):
+    write(ROOT / "release.json", payload + "\n")
+    write(ROOT / "bundle.json", bundle)
+    run(
+        "gh", "attestation", "verify", "release.json", "--bundle", "bundle.json",
+        "--repo", REPO, "--deny-self-hosted-runners",
+        "--cert-identity", f"https://github.com/{REPO}/.github/workflows/deploy-images.yml@refs/heads/main",
+        "--source-ref", "refs/heads/main", "--source-digest", commit,
     )
+
+
+def published():
+    labels = json.loads(docker("buildx", "imagetools", "inspect", LIVE,
+                               "--format", "{{json .Image.Config.Labels}}"))
+    payload = labels["io.sequoia.release"]
+    release = json.loads(payload)
+    if not re.fullmatch("[0-9a-f]{40}", release["commit"]):
+        raise ValueError("invalid release commit")
+    verify(payload, labels["io.sequoia.bundle"], release["commit"])
+    images = release["images"]
+    if set(images) != set(KINDS) or any(
+        not re.fullmatch(re.escape(IMAGES + kind) + "@sha256:[0-9a-f]{64}", images[kind])
+        for kind in KINDS
+    ):
+        raise ValueError("invalid release image")
+    return release
+
+
+def publication(release):
+    return [release["run"], release["attempt"]]
 
 
 def clients(release):
@@ -259,7 +286,7 @@ def adopt():
     current = client_command(name, "status")["current"]
     client_command(name, "activate", release.pop("staged"), "--expect", current or "none")
     write(ROOT / "current.json", json.dumps(release))
-    write(ROOT / "seen.json", json.dumps(release["commit"]))
+    write(ROOT / "seen.json", json.dumps(publication(release)))
 
 
 def apply(release):
@@ -332,10 +359,13 @@ if __name__ == "__main__":
             case ["adopt"]:
                 adopt()
             case ["sync"]:
-                release = published()
-                if release["commit"] != read(ROOT / "seen.json"):
+                try:
+                    release = published()
+                except Exception as error:
+                    sys.exit(f"Ignored live release: {error}")
+                if publication(release) > read(ROOT / "seen.json"):
                     deploy(release)
-                    write(ROOT / "seen.json", json.dumps(release["commit"]))
+                    write(ROOT / "seen.json", json.dumps(publication(release)))
             case ["rollback"]:
                 deploy(read(ROOT / "previous.json"), rollback=True)
             case _:
