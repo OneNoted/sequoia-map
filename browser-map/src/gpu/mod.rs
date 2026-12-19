@@ -1481,10 +1481,13 @@ impl GpuRenderer {
             ..Default::default()
         });
 
-        let tile_mips = mipmaps::MipChain::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let atlas_mips = mipmaps::MipChain::exact(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let terrain =
-            terrain::Terrain::new(&device, tile_bind_group_layout, tile_sampler, tile_mips);
+        let atlas_mips = mipmaps::MipChain::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let terrain = terrain::Terrain::new(
+            &device,
+            tile_bind_group_layout,
+            tile_sampler,
+            atlas_mips.clone(),
+        );
 
         let tile_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tile-pl"),
@@ -2723,7 +2726,6 @@ impl GpuRenderer {
                 .ok()?;
         }
         upload(&halo_texture);
-        // Integer means, as the levels were made on the CPU before.
         mips.generate(device, queue, &fill_texture);
         mips.generate(device, queue, &halo_texture);
 
