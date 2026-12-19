@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import deploy as controller
@@ -140,7 +141,11 @@ if len(sys.argv) > 1:
     action = sys.argv[1]
     if action == "restore":
         if Path("fail-undo").exists():
-            faults.undo(*Path("fail-undo").read_text().split())
+            step, mode = Path("fail-undo").read_text().split()
+            if mode == "adoption":
+                faults.adoption(step)
+            else:
+                faults.undo(step, mode)
         controller.main(sys.argv[1:])
         sys.exit(0)
     if action == "matrix":
@@ -174,6 +179,8 @@ def publish(kind):
         tag = 2 if service == kind else 1
         if kind == "client" and service == "server":
             tag = 3
+        if kind == "bad-edge":
+            tag = {"server": 2, "ingest": 1, "edge": "bad"}[service]
         repo = registry + "/" + service
         image = f"{repo}:{tag}"
         if image not in digests:
@@ -182,7 +189,7 @@ def publish(kind):
             )
             digests[image] = next(ref for ref in names if ref.startswith(repo + "@"))
         refs[service] = digests[image]
-    api_key = "updated" if kind == "server" else "original"
+    api_key = "updated" if kind in ("server", "bad-edge") else "original"
     release = {
         "commit": hashlib.sha1(kind.encode()).hexdigest(),
         "images": refs,
@@ -598,6 +605,10 @@ def failed_undo(step, mode="fail"):
                 process.stderr,
             )
             deploy("sync")
+        elif mode == "adoption":
+            assert "injected adoption " + step in process.stderr, process.stderr
+            assert Path("timer").exists() and Path("dynamic/map-live.yaml").exists()
+            deploy("sync")
         elif step == "later":
             assert "later release was applied" in process.stderr, process.stderr
         elif step == "migration":
@@ -750,6 +761,162 @@ def late_rename(kind):
         )
     assert resumed == [active(kind)]
     controller.cleanup()
+
+
+def cold_rename(kind):
+    state = consistent()
+    old = active(kind)
+    name = controller.candidate(kind)
+    controller.write(Path("pending"), state["release"]["commit"])
+    controller.start(state["release"], kind, name)
+    path = Path("state", kind, name + ".sock")
+    started = time.monotonic()
+    docker("kill", old)
+
+    def restart():
+        docker("kill", name)
+        assert path.with_suffix(".ready").read_text() == name
+        docker("start", old)
+        deadline = time.monotonic() + 3
+        while not controller.healthy(kind, old):
+            assert time.monotonic() < deadline
+            time.sleep(0.03)
+
+    try:
+        faults.intercept(
+            path, "take", "rename", restart, lambda: controller.switch(kind, name)
+        )
+    except subprocess.CalledProcessError as error:
+        assert "rename" in error.output and name + ".ready" in error.output, (
+            error.output
+        )
+    else:
+        raise AssertionError("late rename succeeded")
+    assert time.monotonic() - started < 5
+
+    def tick():
+        assert active(kind) == old
+        writers()
+        owner = api("/api/territories")["Probe"]["guild"]["uuid"]
+        valid(client().get("/iris/health"))
+        while api("/api/territories")["Probe"]["guild"]["uuid"] == owner:
+            assert time.monotonic() - started < 8
+            time.sleep(0.05)
+        deploy("sync")
+        assert consistent() == state
+
+    observe(kind + " cold rename", tick)
+
+
+@contextlib.contextmanager
+def locked(table):
+    with subprocess.Popen(
+        [
+            "docker",
+            "exec",
+            "-i",
+            "map-proof-postgres-1",
+            "psql",
+            "-U",
+            "sequoia",
+            "-XAtq",
+            "-v",
+            "ON_ERROR_STOP=1",
+        ],
+        text=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as proc:
+        try:
+            print(
+                f"BEGIN; LOCK {table} IN ACCESS EXCLUSIVE MODE; SELECT 1;",
+                file=proc.stdin,
+                flush=True,
+            )
+            assert proc.stdout.readline().strip() == "1"
+            yield
+        finally:
+            proc.communicate("ROLLBACK;\n", timeout=5)
+            assert proc.returncode == 0
+
+
+def lose_lease(step):
+    old = active("server")
+    name = controller.candidate("server")
+    controller.start(consistent()["release"], "server", name)
+    offer = Path("state/server", name + ".ready")
+
+    def blocked(table):
+        deadline = time.monotonic() + 2
+        while (
+            sql(f"""SELECT count(*) FROM pg_locks JOIN pg_stat_activity USING(pid)
+            WHERE application_name='{name}' AND relation='{table}'::regclass AND NOT granted""")
+            == "0"
+        ):
+            assert time.monotonic() < deadline, step
+
+    def terminate():
+        assert (
+            sql(f"""SELECT pg_terminate_backend(pid, 1000)
+            FROM pg_locks JOIN pg_stat_activity USING(pid)
+            WHERE application_name='{name}' AND locktype='advisory'
+            AND classid=0 AND objid=1936548176 AND granted""")
+            == "t"
+        )
+
+    deadline = time.monotonic() + 10
+    while not controller.command("server", old, "freeze"):
+        assert time.monotonic() < deadline
+        time.sleep(0.04)
+    with ThreadPoolExecutor(max_workers=1) as pool, contextlib.ExitStack() as locks:
+        table = "map_writer" if step == "acquire" else "history_meta"
+        with locked(table):
+            take = pool.submit(controller.command, "server", name, "take")
+            blocked(table)
+            if step == "verify":
+                locks.enter_context(locked("map_writer"))
+            else:
+                terminate()
+                if step == "recover":
+                    controller.command("server", old, "start")
+        if step == "verify":
+            blocked("map_writer")
+            assert offer.read_text() == name
+            terminate()
+    error = take.exception()
+    assert isinstance(error, RuntimeError) and "refused take" in str(error), error
+    assert not offer.exists()
+    controller.command("server", old, "start")
+    assert active("server") == old
+    writers()
+    controller.cleanup()
+
+
+def failed_publication():
+    def swaps():
+        logs = subprocess.check_output(
+            ["docker", "logs", controller.router], stderr=subprocess.STDOUT, text=True
+        )
+        return re.findall(r"server: (\S+) -> (\S+)", logs)
+
+    state = consistent()
+    old = active("server")
+    count = len(swaps())
+    publish("bad-edge")
+    deploy("sync", success=False)
+    assert consistent() == state
+    for _ in range(2):
+        result = deploy("sync")
+        assert (
+            "Skipped publication" in result.stdout
+            and "edge failed readiness check" in result.stdout
+        ), result
+    forward, back = swaps()[count:]
+    assert forward[0] == old and forward[1] != old and back == forward[::-1]
+    publish("server")
+    deploy("sync")
+    assert active("server") != old and consistent()["seen"] > state["seen"]
+    deploy("rollback")
 
 
 def reuse(kind, expired):
@@ -1110,6 +1277,7 @@ def unmanaged():
 
 
 def kill_at(action):
+    publish("server")
     prior = active("server")
     result = deploy(action, success=False)
     assert "killed " + action in result.stdout, (result.stdout, result.stderr)
@@ -1117,6 +1285,7 @@ def kill_at(action):
 
 
 def interrupted():
+    publish("server")
     old = active("server")
     result = deploy("interrupted", success=False)
     assert result.returncode == -signal.SIGKILL and active("server") != old
@@ -1189,6 +1358,43 @@ def crash_loop():
         time.sleep(0.1)
     deploy("sync")
     assert active("server") != old
+
+
+def undo_dead(kind, fault):
+    name = active(kind)
+    obstacle = Path("state", kind, "blocked.ready")
+    if fault == "restarting":
+        obstacle.mkdir()
+        docker("restart", "-t", "1", name)
+        deadline = time.monotonic() + 10
+        while (
+            controller.container_status(name) != "restarting"
+            or int(docker("inspect", "-f", "{{.RestartCount}}", name)) < 2
+        ):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    else:
+        docker("kill", name)
+        if fault == "missing":
+            docker("rm", "-v", name)
+            Path("state", kind, name + ".sock").unlink(missing_ok=True)
+    started = time.monotonic()
+    try:
+        subprocess.run(["bash", "cutover.sh", "undo"], check=True, timeout=90)
+        elapsed = time.monotonic() - started
+        assert elapsed < 60
+        assert not Path("current.json").exists() and not Path("timer").exists()
+        assert not Path("dynamic/map-live.yaml").exists()
+        assert not controller.command(kind, name, "status")
+        time.sleep(0.5)
+        response = valid(client().get("/api/territories"))
+        assert "X-Map-Router" not in response.headers and response.json()["Probe"]
+        valid(client().get("/iris/health"))
+        print("undo", kind, fault, round(elapsed, 3), flush=True)
+    finally:
+        if obstacle.exists():
+            obstacle.rmdir()
+    cutover(False)
 
 
 def undo_mid_swap():
@@ -1265,6 +1471,11 @@ def undo_and_adopt():
 
 
 observe("undo during swap and pg_dump", undo_and_adopt)
+for step in faults.ADOPTION:
+    observe("adoption " + step, functools.partial(failed_undo, step, "adoption"))
+for kind in ("server", "ingest"):
+    for fault in ("killed", "restarting", "missing"):
+        undo_dead(kind, fault)
 
 reporters = [reporter(), reporter()]
 report()
@@ -1323,9 +1534,13 @@ print(f"{len(jobs)} quorum reports delivered in order, zero errors")
 
 blocked_commit()
 before_faults = identities()
+observe("failed publication", failed_publication)
+for step in ("acquire", "recover", "verify"):
+    observe("lost lease " + step, functools.partial(lose_lease, step))
 observe("empty and migrated ingest", schema)
 for kind in ("server", "ingest"):
     observe(kind + " late rename", functools.partial(late_rename, kind))
+    cold_rename(kind)
     for expired in (False, True):
         observe(
             kind + (" expired" if expired else " return"),

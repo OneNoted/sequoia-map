@@ -58,6 +58,10 @@ docker build -q -t "$registry/edge:2" - <<'IMAGE'
 FROM map-proof-edge:1
 RUN sed -i '/X-Frame-Options/a\        X-Probe "updated"' /etc/caddy/Caddyfile
 IMAGE
+docker build -q -t "$registry/edge:bad" - <<'IMAGE'
+FROM map-proof-edge:1
+RUN sed -i 's/respond @metrics 403/respond @metrics 503/' /etc/caddy/Caddyfile
+IMAGE
 docker build -q -t "$registry/server:3" - <<IMAGE
 FROM map-proof-server:1
 RUN sed -i 's|</title>| updated</title>|' /app/client/dist/index.html
@@ -65,7 +69,7 @@ IMAGE
 for kind in server ingest edge; do
     docker tag "map-proof-$kind:1" "$registry/$kind:1"
 done
-for tag in server:1 server:2 server:3 ingest:1 ingest:2 edge:1 edge:2; do
+for tag in server:1 server:2 server:3 ingest:1 ingest:2 edge:1 edge:2 edge:bad; do
     docker push -q "$registry/$tag"
 done
 mkdir dynamic

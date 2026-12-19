@@ -174,7 +174,7 @@ def intercept(path, step, mode, hit, switch):
                         return
                     if mode == "timeout":
                         time.sleep(3.75)
-                    if mode == "undo":
+                    if mode in ("undo", "rename"):
                         connection.sendall(reply)
                     return
                 connection.sendall(reply)
@@ -264,3 +264,47 @@ def undo(step, mode):
             return unlink(path, *args, **kwargs)
 
         Path.unlink = remove
+
+
+ADOPTION = (
+    "mark",
+    "unstage-server",
+    "unstage-ingest",
+    "start-server",
+    "start-ingest",
+    "activate",
+    "check",
+    "save",
+)
+
+
+def adoption(step):
+    undo("route", "fail")
+
+    def fail(*args):
+        raise RuntimeError(f"injected adoption {step}")
+
+    def arm():
+        if step.startswith("unstage-"):
+            after("sync_directory", fail, lambda path: path.name == step[8:])
+        elif step.startswith("start-"):
+            after(
+                "command",
+                fail,
+                lambda kind, _, action: action == "start" and kind == step[6:],
+            )
+        elif step in ("mark", "save"):
+            save = deploy.save
+
+            def interrupt(path, state):
+                if path == "current.json" and bool(state.get("adopting")) == (
+                    step == "mark"
+                ):
+                    fail()
+                save(path, state)
+
+            deploy.save = interrupt
+        else:
+            setattr(deploy, step, fail)
+
+    after("stop_legacy", arm)
