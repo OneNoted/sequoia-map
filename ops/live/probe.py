@@ -1,6 +1,8 @@
 import base64
 import collections
+import contextlib
 import datetime
+import functools
 import hashlib
 import itertools
 import json
@@ -17,6 +19,7 @@ import uuid
 from pathlib import Path
 
 import deploy as controller
+import faults
 import h2.connection
 import h2.settings
 import httpx
@@ -133,7 +136,18 @@ if len(sys.argv) > 1:
 
         controller.activate = fail
     action = sys.argv[1]
-    if action in ("interrupted", "ping", "freeze", "load", "drain", "start", "started"):
+    if action == "matrix":
+        kind, step, mode, action = sys.argv[2:]
+        faults.inject(kind, step, mode)
+    elif action in (
+        "interrupted",
+        "ping",
+        "freeze",
+        "load",
+        "drain",
+        "start",
+        "started",
+    ):
         switch = controller.switch
         controller.switch = lambda kind, name: interrupt_switch(kind, name, sys.argv[1])
         action = "sync"
@@ -446,7 +460,7 @@ def watch(stop_event, samples):
     with http() as viewer:
         while not stop_event.is_set():
             try:
-                response = viewer.get("/api/territories", timeout=2)
+                response = viewer.get("/api/territories", timeout=12)
                 samples[response.status_code] += 1
                 valid(response).json()["Probe"]
             except (httpx.HTTPError, AssertionError, KeyError, ValueError) as error:
@@ -477,9 +491,42 @@ def cutover(fail):
     assert list(samples) == [200], samples
 
 
-cutover(True)
+@contextlib.contextmanager
+def dumping():
+    sql("CREATE TABLE dump_pad AS SELECT repeat('x', 8388608) AS pad")
+    proc = subprocess.Popen(
+        [
+            "docker",
+            "exec",
+            "map-proof-postgres-1",
+            "pg_dump",
+            "-U",
+            "sequoia",
+            "sequoia",
+        ],
+        stdout=subprocess.PIPE,
+    )
+    locks = """SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING(pid)
+        WHERE a.application_name='pg_dump' AND mode='AccessShareLock' AND granted
+        AND relation IN ('history_meta'::regclass, 'history_checkpoint'::regclass, 'canonical_report'::regclass)"""
+    try:
+        until = time.monotonic() + 10
+        while int(sql(locks)) < 3:
+            assert proc.poll() is None and time.monotonic() < until
+            time.sleep(0.1)
+        yield
+        assert proc.poll() is None and int(sql(locks)) >= 3
+    finally:
+        proc.communicate(timeout=20)
+        assert proc.returncode == 0
+        sql("DROP TABLE dump_pad")
+
+
+with dumping():
+    cutover(True)
 last_legacy = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
-cutover(False)
+with dumping():
+    cutover(False)
 time.sleep(1.5)
 first_live = int(api("/api/territories")["Probe"]["guild"]["uuid"].split("-")[1])
 handover = sql(f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int FROM history_fact f
@@ -583,6 +630,34 @@ def live_viewer(end, samples):
                     end.wait(0.25)
 
 
+def consistent():
+    state = controller.read(Path("current.json"))
+    names = controller.names()
+    assert state["names"] == names and not Path("pending").exists(), (
+        state["names"],
+        names,
+    )
+    assert set(names.values()) == set(
+        docker(
+            "ps",
+            "-a",
+            "--filter",
+            "label=io.sequoia.controller=proof-live",
+            "--format",
+            "{{.Names}}",
+        ).splitlines()
+    )
+    assert all(controller.healthy(kind, name) for kind, name in names.items())
+    assert (
+        sql("""SELECT w.instance FROM map_writer w JOIN pg_locks l ON l.pid=w.backend
+        WHERE l.locktype='advisory' AND l.classid=0 AND l.objid=1936548176 AND l.granted""")
+        == names["server"]
+    )
+    assert api("/api/territories")["Probe"]
+    valid(client().get("/iris/health"))
+    return state
+
+
 def observe(label, inject):
     end = threading.Event()
     samples = collections.Counter()
@@ -611,19 +686,63 @@ def observe(label, inject):
         ]
         gap = max((b - a for a, b in itertools.pairwise(ticks)), default=0)
         print(label, samples, "max gap", round(gap, 3), flush=True)
-    assert samples[200] and samples["frames"] and gap < 13.5
-    if label not in ("dead sync", "hung rollback", "crash loop"):
-        assert not (set(samples) - {200, "frames", "reconnects"}), samples
-    assert {active(kind) for kind in controller.KINDS} == set(
-        docker(
-            "ps",
-            "-a",
-            "--filter",
-            "label=io.sequoia.controller=proof-live",
-            "--format",
-            "{{.Names}}",
-        ).splitlines()
+    assert samples[200] and samples["frames"] and gap <= 13
+    assert not (set(samples) - {200, "frames", "reconnects"}), samples
+    consistent()
+
+
+def fault_case(kind, cold, step, mode):
+    if cold:
+        old = active(kind)
+        docker("update", "--restart", "no", old)
+        docker("kill", old)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            __file__,
+            "matrix",
+            kind,
+            step,
+            mode,
+            "sync" if cold else "rollback",
+        ],
+        check=False,
+        timeout=100,
+        capture_output=True,
+        text=True,
     )
+    assert f"injected {kind} {step} {mode}" in result.stdout, (
+        result.stdout,
+        result.stderr,
+    )
+    if mode == "kill":
+        assert result.returncode == -signal.SIGKILL
+    deploy("sync")
+    state = consistent()
+    deploy("rollback")
+    assert consistent()["release"]["commit"] == state["previous"]["commit"]
+
+
+def matrix():
+    cases = collections.Counter()
+    for kind in controller.KINDS:
+        publish("before")
+        deploy("sync")
+        publish(kind)
+        deploy("sync")
+        for cold in (False, True):
+            for step in faults.steps(kind, cold):
+                modes = ["fail", "kill"]
+                if step in ("take", "start", "status"):
+                    modes.append("timeout")
+                for mode in modes:
+                    label = f"{kind} {'cold' if cold else 'warm'} {step} {mode}"
+                    observe(
+                        label, functools.partial(fault_case, kind, cold, step, mode)
+                    )
+                    cases[kind, cold, mode] += 1
+        print("matrix", sum(cases.values()), cases, flush=True)
 
 
 def reject():
@@ -712,12 +831,16 @@ def interrupted():
     assert controller.read(Path("current.json"))["names"] == controller.names()
 
 
-def replace(action, paused=False):
+def miss():
     old = active("server")
-    docker("update", "--restart", "no", old)
-    docker("pause" if paused else "kill", old)
-    deploy(action)
-    assert active("server") != old
+    docker("pause", old)
+    try:
+        result = deploy("sync", success=False)
+        assert "refusing automatic replacement" in result.stderr, result.stderr
+        assert active("server") == old
+        assert docker("inspect", "-f", "{{.State.Status}}", old) == "paused"
+    finally:
+        docker("unpause", old)
 
 
 def blocked_commit():
@@ -787,10 +910,19 @@ with stalled("GET", "/api/events"):
 publish("ingest")
 with stalled("POST", "/iris/v1/attest/challenge"):
     observe("stalled upload", lambda: deploy("sync"))
-observe("dead sync", lambda: replace("sync"))
-observe("hung rollback", lambda: replace("rollback", True))
+miss()
 observe("crash loop", crash_loop)
+matrix()
 after_faults = identities()
 assert all(
     before_faults[key] == after_faults[key] for key in ("db", "backup", "router")
 )
+
+with dumping():
+    unchanged = identities()
+    subprocess.run(["bash", "cutover.sh", "undo"], check=True, timeout=100)
+    assert unchanged == identities()
+    assert not Path("dynamic/map-live.yaml").exists()
+    assert sql("SELECT count(*) FROM _sqlx_migrations WHERE version=1000000") == "0"
+    assert api("/api/territories")["Probe"]
+    print("undo during pg_dump", flush=True)

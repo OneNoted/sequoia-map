@@ -55,27 +55,38 @@ socket. Its admin socket and the handoff sockets stay on private host mounts.
 - Caddy must reach both services before it can replace the old edge.
 
 **A swap can pause territory writing for at most 12 seconds** on a functioning
-host and database. The shared budget from freeze through start is 8 seconds,
-including at most 2 seconds to move streams. A failure restores the old active
-name and allows 3.5 seconds to resume it. Before freeze the old writer keeps
-running while POSTs get up to 2 seconds to finish. Busy writers can defer an
-attempt for 10 seconds. Old reads drain for at most 2 seconds after start.
-Stragglers are cut and EventSource reconnects. The admin call times out at
-40 seconds. An already dead writer, a host failure or a database outage has
-a separate recovery time, including the timer interval and container startup.
-On a transport error the router can wait up to 4 seconds for a replacement
-and retry a bodyless GET or HEAD once. It never retries a POST.
+host and database. The router owns the handoff even if the deployer exits.
+Before freeze, POSTs get up to 2 seconds to finish. A busy writer keeps
+running and can defer an attempt for 10 seconds. Freeze through start shares
+8 seconds, including up to 2 seconds to move streams. The candidate must
+hold the lease and acknowledge it with its write gate closed before the router
+records its name. Only then can it start writing. On an ambiguous reply the
+router allows another half second to resolve ownership. The candidate either
+confirms it is already writing and receives traffic, or releases the unused
+lease so the original can resume within the remaining 3.5 seconds.
 
-Sync checks the local release before contacting the registry. If an active
-process cannot answer, sync and rollback stop its restart loop,
-stop the container and take over from durable storage without a freeze.
-Recovery skips the unused sequence reservation. Only a cooperative handoff
-can preserve an in-memory queue. The controller records the committed release,
-previous release, last publication and names together in `current.json`.
-Both that file and the per-service `active` files are synced and atomically
-renamed. After interruption the next run reconciles the router with that
-commit, removes unreferenced managed containers and retries. Only controller
-image references outside the current and previous releases are removed.
+Old reads drain for at most 2 seconds after start. Stragglers are cut and
+EventSource reconnects. A retry gets a fresh request group. The admin call
+times out at 40 seconds. An already dead writer, a host failure or a database
+outage has a separate recovery time, including the timer interval and container
+startup. On a transport error the router can wait up to 8 seconds for a
+replacement and retry a bodyless GET or HEAD once. It never retries a POST.
+
+Sync checks the local release before contacting the registry. Only a missing,
+exited, dead or restarting container qualifies for automatic replacement.
+If a running service misses a probe, sync reports the instance and exits.
+Inspect its logs or use rollback for a cooperative handoff. A cold start uses
+durable storage and skips the unused sequence reservation. Only a cooperative
+handoff can preserve an in-memory queue.
+
+The controller records the committed release, previous release, last publication
+and names together in `current.json`. Both that file and the per-service `active`
+files are synced and atomically renamed. After interruption sync and rollback
+wait for any router operation to finish, restore the committed release and
+remove unreferenced managed containers. If a committed target has stopped,
+the controller starts a fresh instance of that release and verifies the switch
+before recording its replacement. Only controller image references outside
+the current and previous releases are removed.
 
 Keep migrations, API contracts and handoff formats backwards compatible across
 the rollback pair. Never edit a deployed migration. Legacy history conversion
@@ -90,7 +101,10 @@ project network and volumes. Check that the old gateway has no active reporters.
 It cannot export an in-memory queue. Keep the three original application
 containers for undo. Wait for the first successful **Publish Live Release** on
 main, then use that checkout. The host needs Python 3.13, Compose, Buildx,
-curl with HTTP/2 and a GitHub CLI with attestation verification.
+curl with HTTP/2, tar and sha256sum on Linux amd64. Preparation downloads the
+[pinned GitHub CLI](../ops/live/install-gh.sh), verifies the archive checksum
+and installs the executable at `/opt/sequoia-map/gh`. The timer and manual
+commands use that path. The system package stays unchanged.
 
 1. Install the resident router and tools in a fresh private directory.
 
@@ -98,18 +112,22 @@ curl with HTTP/2 and a GitHub CLI with attestation verification.
    mkdir -p .data
    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o .data/router ops/live/router.go
    ssh sequoia 'install -d -m 700 /opt/sequoia-map'
-   scp .data/router ops/live/{deploy.py,prepare.sh,cutover.sh,route.yaml,map-release.service,map-release.timer} sequoia:/opt/sequoia-map/
+   scp .data/router ops/live/{deploy.py,prepare.sh,install-gh.sh,cutover.sh,route.yaml,map-release.service,map-release.timer} sequoia:/opt/sequoia-map/
    ssh sequoia 'bash /opt/sequoia-map/prepare.sh'
    ```
 
    Preparation verifies the published release and checks the seeded private
-   endpoint while the original containers keep serving. To abandon staging
+   endpoint while the original containers keep serving. The standby installs
+   dormant history triggers once. They enforce the writer fence only while
+   the managed migration record exists. To abandon staging
    before cutover, remove the three containers named in `state/*/active` and
    `map-live-router`. Keep the named volumes.
 
 2. Run the cutover. A header-only canary first checks the real TLS proxy path
-   to the router. The script confirms the public route before stopping the
-   original apps. After the old server exits, recovery reads the final committed
+   to the router. The script refreshes the standby from the live server just
+   before publishing the route, confirms it over TLS, stops the legacy edge
+   and ingest, then seeds again before stopping the legacy server. After the
+   old server exits, recovery reads the final committed
    owners and sequence ceiling in PostgreSQL, including any poll after the seed
    read. Existing legacy streams reconnect once. The timer starts last.
 
@@ -130,8 +148,11 @@ curl with HTTP/2 and a GitHub CLI with attestation verification.
    ```
 
    This disables the timer, freezes both writers, reverses only their adoption
-   guards, starts the original apps and returns traffic to them. Keep the
-   private directory and staged containers until the public route is confirmed.
+   guards, starts the original apps and returns traffic to them. Entering and
+   leaving managed mode change rows in PostgreSQL. Neither requires dropping
+   triggers or waiting for pg_dump. If a writer cannot freeze, restoration
+   stops with the route intact. Keep the private directory and staged
+   containers until the public route is confirmed.
 
 ### Normal rollback and checks
 
@@ -146,7 +167,7 @@ Keep the host settings in the root-only `/opt/sequoia-map/.env`.
 
 ### Reproduce the live probe
 
-Use an isolated Linux Docker host with Compose, Buildx, Go, jq, OpenSSL, gh,
+Use an isolated Linux Docker host with Compose, Buildx, Go, jq, OpenSSL,
 curl, Python 3.11+, cryptography and httpx with HTTP/2. Tag the three images
 from this checkout `map-proof-server:1`, `map-proof-ingest:1` and
 `map-proof-edge:1` using the root Dockerfile, services/sequoia-ingest/Dockerfile
@@ -168,8 +189,12 @@ and rollbacks over TLS with HTTP/2, a continuous event stream, new streams,
 pages, CSS, territory reads and paired signed reports. A local feed gives
 each poll a distinct owner and repeats the final legacy poll at adoption.
 The probe checks PostgreSQL history, archive order, cadence and container
-identity. It injects process deaths and stalled clients, then removes test
-containers, registry images and volumes on exit.
+identity. A real pg_dump holds its table locks through adoption and undo.
+For each service the [fault matrix](../ops/live/faults.py) injects failures and
+deployer kills during warm handoff and cold replacement. It also delays lease,
+start and status replies past their deadlines. Each case runs sync and rollback,
+checks the active writer, polls and public map, and checks for leftover
+containers. The probe removes test containers, registry images and volumes on exit.
 
 ## Client releases
 

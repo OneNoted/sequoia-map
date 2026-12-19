@@ -479,7 +479,8 @@ func (s *service) swap(name string, cold bool) error {
 			time.Sleep(40 * time.Millisecond)
 		}
 	} else {
-		resp, err := upstream.RoundTrip(&http.Request{Method: "GET", URL: next.url.JoinPath("metrics"), Header: make(http.Header)})
+		req, _ := http.NewRequest("GET", next.url.String()+"/metrics", nil)
+		resp, err := upstream.RoundTrip(req)
 		if err != nil {
 			return err
 		}
@@ -538,6 +539,7 @@ func main() {
 			return
 		}
 		if err := s.swap(name, q.Get("cold") == "1"); err != nil {
+			log.Printf("%s: swap %s: %v", s.kind, name, err)
 			http.Error(w, err.Error(), 503)
 			return
 		}
