@@ -20,10 +20,11 @@ confirm() {
 
 undo() {
     test -f "$route"
-    if ! systemctl disable --now map-release.timer || ! python3 deploy.py restore "$route"; then
+    if ! python3 deploy.py restore "$route"; then
         systemctl enable --now map-release.timer
         return 1
     fi
+    systemctl disable --now map-release.timer
 }
 
 if [[ "${1:-}" == undo ]]; then

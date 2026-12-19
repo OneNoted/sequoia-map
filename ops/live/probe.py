@@ -903,10 +903,7 @@ def kill_at(action):
     prior = active("server")
     result = deploy(action, success=False)
     assert "killed " + action in result.stdout, (result.stdout, result.stderr)
-    if action in ("start", "started"):
-        assert active("server") != prior and controller.stopped(prior)
-    else:
-        assert active("server") == prior
+    assert active("server") == prior and not controller.stopped(prior)
 
 
 def interrupted():

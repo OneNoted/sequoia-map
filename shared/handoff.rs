@@ -26,14 +26,26 @@ const COMMAND: Duration = Duration::from_secs(3);
 const OFFER: Duration = Duration::from_secs(4);
 const FREEZE: Duration = Duration::from_secs(8);
 
+enum State<L> {
+    Cold,
+    Frozen(Instant),
+    Loaded(Vec<u8>),
+    Leased { _lease: L, offer_until: Instant },
+}
+
 struct Control<S: Service> {
     service: S,
     name: String,
     offer: PathBuf,
     paused: Option<OwnedRwLockWriteGuard<()>>,
-    lease: Option<S::Lease>,
-    deadline: Instant,
-    loaded: bool,
+    state: State<S::Lease>,
+}
+
+fn unlink(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 impl<S: Service> Control<S> {
@@ -42,26 +54,29 @@ impl<S: Service> Control<S> {
             && fs::read_to_string(Path::new(ROOT).join("active"))? == self.name)
     }
 
-    async fn acquire(&mut self) -> Result<()> {
-        let lease = self.service.acquire().await?;
-        if !self.loaded {
-            self.service.recover().await?;
-            self.loaded = true;
-        }
-        self.lease = Some(lease);
-        Ok(())
-    }
-
     async fn start(&mut self) -> Result<()> {
         if !self.active()? {
             return Err(Error::other("not the active instance"));
         }
-        if self.lease.is_none() {
-            self.acquire().await?;
+        if !matches!(self.state, State::Leased { .. }) {
+            let lease = self.service.acquire().await?;
+            if matches!(self.state, State::Frozen(_)) {
+                for entry in fs::read_dir(ROOT)? {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "ready") {
+                        unlink(&path)?;
+                    }
+                }
+            } else {
+                self.service.recover().await?;
+            }
             if !self.active()? {
-                self.lease.take();
                 return Err(Error::other("ownership changed"));
             }
+            self.state = State::Leased {
+                _lease: lease,
+                offer_until: Instant::now(),
+            };
         }
         self.service.drain(false);
         self.paused.take();
@@ -70,13 +85,9 @@ impl<S: Service> Control<S> {
     }
 
     fn withdraw(&mut self) -> Result<()> {
-        match fs::remove_file(&self.offer) {
-            Ok(()) => (),
-            Err(e) if e.kind() == ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
-        }
+        unlink(&self.offer)?;
         if !self.active()? {
-            self.lease.take();
+            self.state = State::Cold;
         }
         Ok(())
     }
@@ -85,10 +96,14 @@ impl<S: Service> Control<S> {
         if self.paused.is_none() {
             return Ok(());
         }
-        if self.lease.is_some() && Instant::now() >= self.deadline {
-            self.withdraw()?;
+        match self.state {
+            State::Frozen(until) if Instant::now() < until => return Ok(()),
+            State::Leased { offer_until, .. } if Instant::now() >= offer_until => {
+                self.withdraw()?
+            }
+            _ => (),
         }
-        if (self.lease.is_some() || Instant::now() >= self.deadline) && self.active()? {
+        if self.active()? {
             self.start().await?;
         }
         Ok(())
@@ -102,21 +117,33 @@ impl<S: Service> Control<S> {
                     return Ok(b"busy\n".to_vec());
                 };
                 reply.extend(self.service.save().await?);
-                self.deadline = Instant::now() + FREEZE;
-                self.lease.take();
+                self.state = State::Frozen(Instant::now() + FREEZE);
                 self.paused = Some(guard);
-                self.loaded = true;
                 tracing::info!(instance = %self.name, "released writer");
             }
-            "load" if self.paused.is_some() && self.lease.is_none() && !self.active()? => {
-                self.loaded = false;
-                let bootstrap = body.starts_with(b"bootstrap\n");
-                self.service.load(body).await?;
-                self.loaded = !bootstrap;
-            }
-            "take" if self.paused.is_some() && self.lease.is_none() && !self.active()? => {
-                self.deadline = Instant::now() + OFFER;
-                self.acquire().await?;
+            "load" | "take"
+                if self.paused.is_some()
+                    && !matches!(self.state, State::Leased { .. })
+                    && !self.active()? =>
+            {
+                let previous = std::mem::replace(&mut self.state, State::Cold);
+                if action == "load" {
+                    let bootstrap = body.starts_with(b"bootstrap\n");
+                    self.service.load(body).await?;
+                    if !bootstrap {
+                        self.state = State::Loaded(fs::read(Path::new(ROOT).join("active"))?);
+                    }
+                    return Ok(reply);
+                }
+                let offer_until = Instant::now() + OFFER;
+                let lease = self.service.acquire().await?;
+                if !matches!(previous, State::Loaded(owner) if owner == body && !body.is_empty()) {
+                    self.service.recover().await?;
+                }
+                self.state = State::Leased {
+                    _lease: lease,
+                    offer_until,
+                };
                 let mut file = fs::File::create(&self.offer)?;
                 file.write_all(self.name.as_bytes())?;
                 file.sync_all()?;
@@ -125,7 +152,7 @@ impl<S: Service> Control<S> {
             "start" if self.paused.is_some() => self.start().await?,
             "drain" if self.paused.is_some() => self.service.drain(true),
             "legacy" if self.paused.is_some() && !self.active()? => {
-                self.loaded = false;
+                self.state = State::Cold;
                 self.service.legacy().await?;
             }
             "status" if self.paused.is_some() => return Ok(b"paused\n".to_vec()),
@@ -159,9 +186,7 @@ pub async fn listen(service: impl Service) -> Result<()> {
         service,
         offer: root.join(format!("{name}.ready")),
         name,
-        lease: None,
-        deadline: Instant::now(),
-        loaded: false,
+        state: State::Cold,
     };
     control.withdraw()?;
     if control.active()? {

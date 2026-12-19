@@ -393,11 +393,13 @@ func (s *service) transfer(old, next *instance, cold bool) (err error) {
 			s.command(old, "start", nil, time.Now().Add(commandLimit))
 		}
 	}()
+	var predecessor []byte
 	if !cold {
 		data, e := s.command(old, "freeze", nil, deadline)
 		if e != nil {
 			return e
 		}
+		predecessor = []byte(old.name)
 		if _, err = s.command(next, "load", data, deadline); err != nil {
 			return err
 		}
@@ -423,7 +425,7 @@ func (s *service) transfer(old, next *instance, cold bool) (err error) {
 	if time.Until(deadline) < 3*time.Second {
 		return errors.New("handoff budget exhausted")
 	}
-	if _, err = s.command(next, "take", nil, deadline); err == nil {
+	if _, err = s.command(next, "take", predecessor, deadline); err == nil {
 		err = s.record(next)
 	}
 	if err != nil {

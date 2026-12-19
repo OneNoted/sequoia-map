@@ -474,16 +474,20 @@ def adopt():
     docker("stop", "-t", "2", legacy["edge"], legacy["ingest"])
     seed()
     docker("stop", "-t", "1", legacy["server"])
+    finish_adoption(state)
+
+
+def finish_adoption(state):
     resume()
     activate(state["release"]["staged"])
     check()
     save("current.json", state)
 
 
-def freeze(kind):
-    write(STATE / kind / "staging", "")
+def freeze(kind, route):
+    write(STATE / kind / "staging", str(route))
     name = active(kind)
-    deadline = time.monotonic() + 4
+    deadline = time.monotonic() + 60
     while command(kind, name, "status") and not command(kind, name, "freeze"):
         if time.monotonic() >= deadline:
             raise TimeoutError(f"{name} did not stop")
@@ -504,25 +508,23 @@ def restore(route):
         state = initial_state()
     legacy = config["legacy"]
     try:
-        freeze("server")
-        freeze("ingest")
+        freeze("server", route)
+        freeze("ingest", route)
         for kind in ("server", "ingest"):
             command(kind, active(kind), "legacy")
         docker("start", legacy["server"], legacy["ingest"], legacy["edge"])
         url = endpoint(legacy["edge"], 80)
-        ready(url + "/api/territories", lambda data: bool(json.loads(data)), timeout=4)
-        ready(url + "/iris/health", timeout=4)
-        ready(url + "/", lambda data: b"<html" in data.lower(), timeout=4)
+        ready(url + "/api/territories", lambda data: bool(json.loads(data)))
+        ready(url + "/iris/health")
+        ready(url + "/", lambda data: b"<html" in data.lower())
         (ROOT / "current.json").unlink(missing_ok=True)
         sync_directory(ROOT)
         route.unlink()
     except BaseException:
-        try:
-            save("current.json", state)
-        finally:
-            stop_legacy()
-            resume()
+        stop_legacy()
+        finish_adoption(state)
         raise
+    sync_directory(route.parent)
 
 
 def check():
@@ -543,9 +545,7 @@ def reconcile(state, rollback=False):
         probe = live == committed and not pending.exists() and not rollback
         if probe and healthy(kind, live):
             continue
-        if stopped(live, missed_probe=probe) or (
-            live != committed and stopped(committed)
-        ):
+        if stopped(committed, missed_probe=probe):
             write(pending, state["release"]["commit"])
             name = candidate(kind)
             start(state["release"], kind, name)
@@ -612,13 +612,16 @@ def main(args):
             case ["sync"] | ["rollback"]:
                 state = read(ROOT / "current.json")
                 if not state:
-                    sys.exit("adoption is not complete")
+                    staging = STATE / "server" / "staging"
+                    if not staging.exists() or not Path(staging.read_text()).is_file():
+                        sys.exit("adoption is not complete")
+                    state = initial_state()
                 if any(
                     (STATE / kind / "staging").exists() for kind in ("server", "ingest")
                 ):
                     idle()
                     stop_legacy()
-                    resume()
+                    finish_adoption(state)
                 reconcile(state, rollback=args == ["rollback"])
                 if args == ["rollback"]:
                     if not state["previous"]:

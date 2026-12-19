@@ -134,6 +134,8 @@ impl Service for AppState {
         }
         drop(live);
         self.next_seq.store(floor, Ordering::Relaxed);
+        self.next_poll.store(0, Ordering::Relaxed);
+        self.ingest_overrides.write().await.clear();
         *self.history.lock().await = writer;
         Ok(())
     }

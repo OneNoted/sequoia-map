@@ -24,14 +24,19 @@ http:
   middlewares:
     map-retry:
       retry:
-        attempts: 16
-        status: ["502", "504"]
+        attempts: 4
         initialInterval: 100ms
+        timeout: 3500ms
     map-redirect:
       redirectScheme:
         scheme: https
+  serversTransports:
+    map-router:
+      forwardingTimeouts:
+        dialTimeout: 1s
   services:
     map-live:
       loadBalancer:
+        serversTransport: map-router
         servers:
           - url: http://map-live-router:8080

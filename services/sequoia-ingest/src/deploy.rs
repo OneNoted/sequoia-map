@@ -48,7 +48,7 @@ fn deadlines<T: Copy, U>(data: &HashMap<String, T>, convert: fn(T) -> U) -> Hash
         .collect()
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Handoff {
     reporters: HashMap<String, ReporterRecord>,
     token_index: HashMap<String, String>,
@@ -90,6 +90,10 @@ impl AppState {
         .map_err(std::io::Error::other)?;
         if managed != (current != 0) {
             let sql = if managed {
+                sqlx::query(CREATE_REPORTS)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(std::io::Error::other)?;
                 "ALTER TABLE raw_reports RENAME TO managed_reports;
                  CREATE VIEW raw_reports AS SELECT * FROM managed_reports;
                  CREATE TRIGGER record_report INSTEAD OF INSERT ON raw_reports BEGIN
@@ -117,6 +121,9 @@ impl Service for AppState {
     async fn acquire(&self) -> Result<Self::Lease> {
         let lease = writer(&self.cfg.db_url)?;
         self.writer_mode(true).await?;
+        initialize_db(&self.db, true)
+            .await
+            .map_err(std::io::Error::other)?;
         Ok(lease)
     }
 
@@ -126,6 +133,7 @@ impl Service for AppState {
     }
 
     async fn recover(&self) -> Result<()> {
+        self.restore_state(Handoff::default()).await;
         bootstrap_reporters(self)
             .await
             .map_err(std::io::Error::other)
@@ -159,7 +167,13 @@ impl Service for AppState {
     }
 
     async fn load(&self, bytes: Vec<u8>) -> Result<()> {
-        let snapshot: Handoff = serde_json::from_slice(&bytes)?;
+        self.restore_state(serde_json::from_slice(&bytes)?).await;
+        Ok(())
+    }
+}
+
+impl AppState {
+    async fn restore_state(&self, snapshot: Handoff) {
         *self.reporters.write().await = snapshot.reporters;
         *self.token_index.write().await = snapshot.token_index;
         *self.identities.write().await = snapshot.identities;
@@ -174,6 +188,5 @@ impl Service for AppState {
         *self.ip_windows.write().await = windows(&snapshot.ips, restore);
         *self.reporter_windows.write().await = windows(&snapshot.rates, restore);
         *self.session_verifier_fail_open_until.write().await = snapshot.grace.map(restore);
-        Ok(())
     }
 }

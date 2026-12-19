@@ -614,7 +614,7 @@ async fn main() -> anyhow::Result<()> {
         .connect(&cfg.db_url)
         .await?;
     if _writer.is_some() {
-        initialize_db(&db).await?;
+        initialize_db(&db, false).await?;
     }
 
     let state = AppState {
@@ -2806,7 +2806,16 @@ async fn purge_expired(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-async fn initialize_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+const CREATE_REPORTS: &str = "CREATE TABLE IF NOT EXISTS raw_reports (\
+         id INTEGER PRIMARY KEY AUTOINCREMENT,\
+         kind TEXT NOT NULL,\
+         reporter_id TEXT NOT NULL,\
+         ip_address TEXT NOT NULL,\
+         received_at TEXT NOT NULL,\
+         payload TEXT NOT NULL\
+         )";
+
+async fn initialize_db(pool: &SqlitePool, managed: bool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS reporters (\
          reporter_id TEXT PRIMARY KEY,\
@@ -2896,24 +2905,13 @@ async fn initialize_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .await
     .ok();
 
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS raw_reports (\
-         id INTEGER PRIMARY KEY AUTOINCREMENT,\
-         kind TEXT NOT NULL,\
-         reporter_id TEXT NOT NULL,\
-         ip_address TEXT NOT NULL,\
-         received_at TEXT NOT NULL,\
-         payload TEXT NOT NULL\
-         )",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_raw_reports_received_at ON raw_reports (received_at)",
-    )
-    .execute(pool)
-    .await?;
+    let index = if managed {
+        "CREATE INDEX IF NOT EXISTS idx_raw_reports_received_at ON managed_reports (received_at)"
+    } else {
+        sqlx::query(CREATE_REPORTS).execute(pool).await?;
+        "CREATE INDEX IF NOT EXISTS idx_raw_reports_received_at ON raw_reports (received_at)"
+    };
+    sqlx::query(index).execute(pool).await?;
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS reporter_identities (\
@@ -3496,7 +3494,7 @@ mod tests {
     #[tokio::test]
     async fn identity_cache_round_trip_preserves_persisted_metadata() {
         let state = test_state_with_active_reporters(false, 0, 2, 1).await;
-        initialize_db(&state.db).await.unwrap();
+        initialize_db(&state.db, false).await.unwrap();
         let now = Utc::now();
         super::persist_identity(
             &state,
@@ -3959,7 +3957,7 @@ mod tests {
         .await
         .expect("insert legacy reporter row");
 
-        initialize_db(&db).await.expect("migrate schema");
+        initialize_db(&db, false).await.expect("migrate schema");
 
         let (_last_seen, last_attested_at): (String, String) = sqlx::query_as(
             "SELECT last_seen, last_attested_at FROM reporters WHERE reporter_id = ?",
