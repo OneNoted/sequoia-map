@@ -256,8 +256,7 @@ def start(release, kind, name):
         ready(url + "/", lambda body: b"<html" in body.lower())
 
 
-def cleanup():
-    keep = {active(kind) for kind in KINDS}
+def remove_unused(keep):
     names = docker(
         "ps",
         "-a",
@@ -271,6 +270,10 @@ def cleanup():
         for kind in KINDS:
             for suffix in ("sock", "ready"):
                 (STATE / kind / f"{name}.{suffix}").unlink(missing_ok=True)
+
+
+def cleanup():
+    remove_unused(set(names().values()))
     state = read(ROOT / "current.json")
     refs = set(read(ROOT / "pulled.json", []))
     retain = set(state["release"]["images"].values())
@@ -441,47 +444,85 @@ def seed():
     command("server", active("server"), "load", b"bootstrap\n" + data)
 
 
-def adopt():
+def initial_state():
     release = read(ROOT / "bootstrap.json")
+    return {
+        "release": release,
+        "previous": None,
+        "seen": publication(release),
+        "names": names(),
+    }
+
+
+def resume():
+    for kind in ("server", "ingest"):
+        (STATE / kind / "staging").unlink(missing_ok=True)
+        sync_directory(STATE / kind)
+    for kind in ("server", "ingest"):
+        command(kind, active(kind), "start")
+
+
+def stop_legacy():
+    legacy = config["legacy"]
+    docker("stop", "-t", "2", legacy["edge"], legacy["ingest"])
+    docker("stop", "-t", "1", legacy["server"])
+
+
+def adopt():
+    state = initial_state()
     legacy = config["legacy"]
     docker("stop", "-t", "2", legacy["edge"], legacy["ingest"])
     seed()
     docker("stop", "-t", "1", legacy["server"])
-    for kind in ("server", "ingest"):
-        (STATE / kind / "staging").unlink()
-        sync_directory(STATE / kind)
-        command(kind, active(kind), "start")
-    activate(release["staged"])
+    resume()
+    activate(state["release"]["staged"])
     check()
-    save(
-        "current.json",
-        {
-            "release": release,
-            "previous": None,
-            "seen": publication(release),
-            "names": names(),
-        },
-    )
+    save("current.json", state)
 
 
-def restore():
-    for kind in ("ingest", "server"):
-        write(STATE / kind / "staging", "")
-        name = active(kind)
-        deadline = time.monotonic() + 20
-        while command(kind, name, "status") and not command(kind, name, "freeze"):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("writer did not stop")
-            time.sleep(0.1)
-        command(kind, name, "legacy")
+def freeze(kind):
+    write(STATE / kind / "staging", "")
+    name = active(kind)
+    deadline = time.monotonic() + 4
+    while command(kind, name, "status") and not command(kind, name, "freeze"):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{name} did not stop")
+        time.sleep(0.1)
+
+
+def restore(route):
+    idle()
+    state = read(ROOT / "current.json")
+    if state:
+        if state["seen"] != publication(read(ROOT / "bootstrap.json")):
+            sys.exit(
+                "Cannot undo adoption after a later release was applied. Use rollback."
+            )
+        if (ROOT / "pending").exists():
+            reconcile(state)
+    else:
+        state = initial_state()
     legacy = config["legacy"]
-    docker("start", legacy["server"], legacy["ingest"], legacy["edge"])
-    url = endpoint(legacy["edge"], 80)
-    ready(url + "/api/territories", lambda data: bool(json.loads(data)))
-    ready(url + "/iris/health")
-    ready(url + "/", lambda data: b"<html" in data.lower())
-    (ROOT / "current.json").unlink(missing_ok=True)
-    sync_directory(ROOT)
+    try:
+        freeze("server")
+        freeze("ingest")
+        for kind in ("server", "ingest"):
+            command(kind, active(kind), "legacy")
+        docker("start", legacy["server"], legacy["ingest"], legacy["edge"])
+        url = endpoint(legacy["edge"], 80)
+        ready(url + "/api/territories", lambda data: bool(json.loads(data)), timeout=4)
+        ready(url + "/iris/health", timeout=4)
+        ready(url + "/", lambda data: b"<html" in data.lower(), timeout=4)
+        (ROOT / "current.json").unlink(missing_ok=True)
+        sync_directory(ROOT)
+        route.unlink()
+    except BaseException:
+        try:
+            save("current.json", state)
+        finally:
+            stop_legacy()
+            resume()
+        raise
 
 
 def check():
@@ -495,6 +536,7 @@ def reconcile(state, rollback=False):
     pending = ROOT / "pending"
     if pending.exists():
         idle()
+        remove_unused(set(names().values()) | set(state["names"].values()))
     for kind in KINDS:
         live = active(kind)
         committed = state["names"][kind]
@@ -565,14 +607,18 @@ def main(args):
                 seed()
             case ["adopt"]:
                 adopt()
-            case ["restore"]:
-                restore()
+            case ["restore", route]:
+                restore(Path(route))
             case ["sync"] | ["rollback"]:
+                state = read(ROOT / "current.json")
+                if not state:
+                    sys.exit("adoption is not complete")
                 if any(
                     (STATE / kind / "staging").exists() for kind in ("server", "ingest")
                 ):
-                    sys.exit("adoption is not complete")
-                state = read(ROOT / "current.json")
+                    idle()
+                    stop_legacy()
+                    resume()
                 reconcile(state, rollback=args == ["rollback"])
                 if args == ["rollback"]:
                     if not state["previous"]:

@@ -420,7 +420,7 @@ func (s *service) transfer(old, next *instance, cold bool) (err error) {
 			old.streams.finish(time.Now())
 		}
 	}
-	if time.Until(deadline) <= 0 {
+	if time.Until(deadline) < 3*time.Second {
 		return errors.New("handoff budget exhausted")
 	}
 	if _, err = s.command(next, "take", nil, deadline); err == nil {
