@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import fcntl
 import hashlib
+import http.client
+import ipaddress
 import json
 import os
 import re
@@ -67,8 +69,10 @@ def endpoint(name, port):
         "{{(index .NetworkSettings.Networks " + json.dumps(network) + ").IPAddress}}",
         name,
     )
-    if not ip or ip == "<no value>":
-        raise RuntimeError(f"{name} has no address on {network}")
+    try:
+        ip = ipaddress.IPv4Address(ip)
+    except ValueError as error:
+        raise RuntimeError(f"{name} has no address on {network}") from error
     return f"http://{ip}:{port}"
 
 
@@ -79,7 +83,7 @@ def ready(url, check=lambda body: True, timeout=60):
             with HTTP.open(url, timeout=3) as response:
                 if check(response.read()):
                     return
-        except OSError:
+        except (OSError, http.client.HTTPException):
             pass
         if time.monotonic() >= deadline:
             raise RuntimeError(f"not ready: {url}")
@@ -345,7 +349,12 @@ def healthy(kind, name):
         ):
             pass
         return command(kind, name, "status", timeout=2)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
+    except (
+        OSError,
+        http.client.HTTPException,
+        RuntimeError,
+        subprocess.SubprocessError,
+    ):
         return False
 
 
