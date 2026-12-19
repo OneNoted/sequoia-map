@@ -233,7 +233,7 @@ def fingerprint(release, kind):
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
-def start(release, kind, name):
+def launch(release, kind, name):
     pull(release["images"][kind])
     run(
         *compose(release, kind, name),
@@ -248,6 +248,10 @@ def start(release, kind, name):
         kind,
     )
     docker("update", "--restart", "unless-stopped", name)
+
+
+def start(release, kind, name):
+    launch(release, kind, name)
     url = endpoint(name, {"edge": 80, "server": 3000, "ingest": 3010}[kind])
     ready(url + ("/health" if kind == "ingest" else "/api/health"))
     if kind == "edge":
@@ -325,6 +329,8 @@ def command(kind, name, action, body=b"", timeout=4):
         conn.shutdown(socket.SHUT_WR)
         with conn.makefile("rb") as reader:
             answer = reader.readline()
+            if not answer:
+                raise ConnectionResetError(f"{name} disconnected during {action}")
             if answer in (b"busy\n", b"paused\n"):
                 return False
             if answer != b"ok\n":
@@ -333,12 +339,14 @@ def command(kind, name, action, body=b"", timeout=4):
             return True
 
 
+def container_status(name):
+    return docker("ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.State}}")
+
+
 def stopped(name, missed_probe=False):
     deadline = time.monotonic() + 1
     while True:
-        status = docker(
-            "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.State}}"
-        )
+        status = container_status(name)
         if not missed_probe or status != "running" or time.monotonic() >= deadline:
             return status in ("", "dead", "exited", "restarting")
         time.sleep(0.1)
@@ -478,20 +486,30 @@ def adopt():
 
 
 def finish_adoption(state):
+    save("current.json", dict(state, adopting=True))
     resume()
     activate(state["release"]["staged"])
     check()
+    state.pop("adopting", None)
     save("current.json", state)
 
 
-def freeze(kind, route):
+def freeze(kind, route, release):
     write(STATE / kind / "staging", str(route))
     name = active(kind)
     deadline = time.monotonic() + 60
-    while command(kind, name, "status") and not command(kind, name, "freeze"):
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"{name} did not stop")
+    while time.monotonic() < deadline:
+        try:
+            if not command(kind, name, "status") or command(kind, name, "freeze"):
+                return
+        except (ConnectionError, FileNotFoundError):
+            status = container_status(name)
+            if status in ("exited", "dead"):
+                docker("rm", "-v", name)
+            if status in ("", "exited", "dead"):
+                launch(release, kind, name)
         time.sleep(0.1)
+    raise TimeoutError(f"{name} did not stop")
 
 
 def restore(route):
@@ -508,8 +526,8 @@ def restore(route):
         state = initial_state()
     legacy = config["legacy"]
     try:
-        freeze("server", route)
-        freeze("ingest", route)
+        freeze("server", route, state["release"])
+        freeze("ingest", route, state["release"])
         for kind in ("server", "ingest"):
             command(kind, active(kind), "legacy")
         docker("start", legacy["server"], legacy["ingest"], legacy["edge"])
@@ -589,8 +607,19 @@ def deploy(state, release, seen):
                 "names": names(),
             },
         )
-    except Exception:
-        reconcile(read(ROOT / "current.json"))
+    except Exception as error:
+        committed = read(ROOT / "current.json")
+        if publication(release) > committed["seen"] and names() != committed["names"]:
+            reason = (
+                error.output
+                if isinstance(error, subprocess.CalledProcessError)
+                else None
+            )
+            save(
+                "failed.json",
+                {"publication": publication(release), "reason": reason or str(error)},
+            )
+        reconcile(committed)
         raise
     cleanup()
     (ROOT / "pending").unlink(missing_ok=True)
@@ -616,7 +645,7 @@ def main(args):
                     if not staging.exists() or not Path(staging.read_text()).is_file():
                         sys.exit("adoption is not complete")
                     state = initial_state()
-                if any(
+                if state.get("adopting") or any(
                     (STATE / kind / "staging").exists() for kind in ("server", "ingest")
                 ):
                     idle()
@@ -640,6 +669,13 @@ def main(args):
                     print(f"Ignored live release: {error}", file=sys.stderr)
                     return
                 if publication(release) > state["seen"]:
+                    failed = read(ROOT / "failed.json")
+                    if failed and publication(release) <= failed["publication"]:
+                        print(
+                            f"Skipped publication {publication(release)}: "
+                            f"{failed['publication']} failed after switching: {failed['reason']}"
+                        )
+                        return
                     deploy(state, release, publication(release))
             case _:
                 sys.exit("deploy.py prepare | seed | adopt | restore | sync | rollback")

@@ -226,7 +226,7 @@ def undo(step, mode):
             lambda path, _: path.name == "staging" and path.parent.name == step[6:],
         )
     elif step.startswith("freeze-"):
-        after("freeze", fail, lambda kind, _: kind == step[7:])
+        after("freeze", fail, lambda kind, *_: kind == step[7:])
     elif step.startswith("legacy-"):
         after(
             "command",
