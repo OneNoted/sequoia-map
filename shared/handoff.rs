@@ -14,6 +14,9 @@ pub trait Service: Send + Sync + 'static {
     type Lease: Send;
     fn gate(&self) -> Gate;
     fn acquire(&self) -> impl Future<Output = Result<Self::Lease>> + Send;
+    fn verify_lease(&self) -> impl Future<Output = Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
     fn recover(&self) -> impl Future<Output = Result<()>> + Send;
     fn legacy(&self) -> impl Future<Output = Result<()>> + Send;
     fn save(&self) -> impl Future<Output = Result<Vec<u8>>> + Send;
@@ -60,14 +63,13 @@ impl<S: Service> Control<S> {
         }
         if !matches!(self.state, State::Leased { .. }) {
             let lease = self.service.acquire().await?;
-            if matches!(self.state, State::Frozen(_)) {
-                for entry in fs::read_dir(ROOT)? {
-                    let path = entry?.path();
-                    if path.extension().is_some_and(|ext| ext == "ready") {
-                        unlink(&path)?;
-                    }
+            for entry in fs::read_dir(ROOT)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "ready") {
+                    unlink(&path)?;
                 }
-            } else {
+            }
+            if !matches!(self.state, State::Frozen(_)) {
                 self.service.recover().await?;
             }
             if !self.active()? {
@@ -147,6 +149,10 @@ impl<S: Service> Control<S> {
                 let mut file = fs::File::create(&self.offer)?;
                 file.write_all(self.name.as_bytes())?;
                 file.sync_all()?;
+                if let Err(error) = self.service.verify_lease().await {
+                    self.withdraw()?;
+                    return Err(error);
+                }
             }
             "cancel" if self.paused.is_some() => self.withdraw()?,
             "start" if self.paused.is_some() => self.start().await?,

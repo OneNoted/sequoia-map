@@ -82,6 +82,19 @@ impl Service for AppState {
         writer(self.db.as_ref().unwrap()).await
     }
 
+    async fn verify_lease(&self) -> Result<()> {
+        sqlx::query(
+            "SELECT 1 FROM map_writer w JOIN pg_locks l ON l.pid = w.backend
+             WHERE w.instance = current_setting('application_name')
+               AND l.locktype = 'advisory' AND l.classid = 0 AND l.objid = 1936548176
+               AND l.objsubid = 1 AND l.granted",
+        )
+        .fetch_one(self.db.as_ref().unwrap())
+        .await
+        .map_err(Error::other)?;
+        Ok(())
+    }
+
     async fn legacy(&self) -> Result<()> {
         let db = self.db.as_ref().unwrap();
         let _lease = lock(db).await?;

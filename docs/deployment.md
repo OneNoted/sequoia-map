@@ -66,17 +66,21 @@ router sends take only while at least 3 seconds remain.
 
 Both services run a watchdog every 100 ms independently of socket I/O.
 The candidate takes the database lease with its write gate closed and
-syncs a file containing its own name. The router commits by renaming that
-file to `active` and routes to the new name immediately. This is the only
+syncs a file containing its own name. The server then verifies its PostgreSQL
+lease and withdraws the offer on failure.
+Ingest cannot lose its `flock` while it holds the file open.
+The router commits by renaming that file to `active` and routes to
+the new name immediately. This is the only
 decision. A lost start or status reply cannot reverse it.
 
 - The candidate gives the router **4 seconds from take**. Once named, it
   opens its gate even if start never arrives. On expiry it unlinks the
   offer before checking the name again. If the rename won, it starts.
   If the unlink won, no late rename can succeed and the lease is released.
-- The frozen writer waits **8 seconds from freeze**. It reacquires the
-  lease, removes any outstanding offers and checks the name again. If it
-  still owns the map, it resumes with its saved poll deadline. An early
+- The frozen writer waits **8 seconds from freeze**. A returning owner,
+  including a cold restart, takes the lease, removes any outstanding
+  offers and checks the name again. If still named, a frozen writer
+  resumes with its saved poll deadline. An early
   cancel and start can shorten this pause. Neither is required.
 - A warm take consumes the snapshot loaded from its predecessor. A cold
   take always recovers from storage, even on a previously active instance
