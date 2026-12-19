@@ -46,6 +46,7 @@ install -m 644 route.yaml "$route.tmp"
 mv "$route.tmp" "$route"
 confirm
 trap undo EXIT
+printf '%s' "$route" >state/server/staging
 python3 deploy.py adopt
 confirm
 systemctl enable --now map-release.timer

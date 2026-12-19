@@ -130,14 +130,17 @@ if len(sys.argv) > 1:
         controller.seed = late_poll
     if sys.argv[1] == "adopt" and Path("fail-adoption").exists():
 
-        def fail(_):
+        def fail(*_):
             assert (
                 docker("inspect", "-f", "{{.State.Status}}", "map-proof-server-1")
                 == "exited"
             )
             raise RuntimeError("injected post-stop failure")
 
-        controller.activate = fail
+        if Path("fail-adoption").read_text() == "mark":
+            controller.save = fail
+        else:
+            controller.activate = fail
     action = sys.argv[1]
     if action == "restore":
         if Path("fail-undo").exists():
@@ -503,18 +506,23 @@ def watch(stop_event, samples, changes=None):
             stop_event.wait(0.04)
 
 
-def cutover(fail, fail_restore=False):
+def cutover(fail, fail_restore=False, first_save=False):
     end = threading.Event()
     samples = collections.Counter()
     if fail:
-        Path("fail-adoption").touch()
+        Path("fail-adoption").write_text("mark" if first_save else "activate")
     if fail_restore:
-        Path("fail-undo").write_text("legacy-ingest fail")
+        Path("fail-undo").write_text(
+            "idle fail" if first_save else "legacy-ingest fail"
+        )
     worker = threading.Thread(target=watch, args=(end, samples))
     worker.start()
     try:
         process = subprocess.run(["bash", "cutover.sh"], timeout=130, check=False)
         assert bool(process.returncode) == fail
+        if first_save:
+            assert Path("timer").exists() and not Path("current.json").exists()
+            deploy("sync")
         time.sleep(0.8)
         page = valid(client().get("/api/territories"))
         managed = not fail or fail_restore
@@ -799,6 +807,20 @@ def cold_rename(kind):
         writers()
         owner = api("/api/territories")["Probe"]["guild"]["uuid"]
         valid(client().get("/iris/health"))
+        if kind == "ingest":
+            ident = uuid.uuid4().hex
+            assert reporter()(
+                {
+                    "territory": "Report",
+                    "resources": {"ore": 42},
+                    "idempotency_key": ident,
+                }
+            )["ok"]
+            with contextlib.closing(sqlite3.connect(ingest_path())) as db:
+                assert db.execute(
+                    "SELECT count(*) FROM raw_reports WHERE payload LIKE ?",
+                    ("%" + ident + "%",),
+                ).fetchone() == (1,)
         while api("/api/territories")["Probe"]["guild"]["uuid"] == owner:
             assert time.monotonic() - started < 8
             time.sleep(0.05)
@@ -1420,6 +1442,9 @@ def undo_mid_swap():
     assert controller.stopped(name)
 
 
+assert Path("state/server/staging").read_text() == ""
+cutover(True, fail_restore=True, first_save=True)
+subprocess.run(["bash", "cutover.sh", "undo"], check=True, timeout=90)
 docker("exec", "map-proof-server-1", "touch", "/tmp/slow")
 with dumping():
     started = time.monotonic()
