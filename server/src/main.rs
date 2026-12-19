@@ -4,6 +4,9 @@ mod client_release;
 mod config;
 mod db_migrations;
 mod db_sqlx;
+mod deploy;
+#[path = "../../shared/handoff.rs"]
+mod handoff;
 mod history;
 mod map_image;
 mod routes;
@@ -56,12 +59,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Converts whatever the legacy tables gained since a pre-run conversion, before anything
     // new is recorded.
-    let converted = history::convert::convert_history(&db).await?;
-    tracing::info!(
-        ?converted,
-        "history store is current with the legacy tables"
-    );
-
+    if std::env::var_os("MAP_INSTANCE").is_none() {
+        let converted = history::convert::convert_history(&db).await?;
+        tracing::info!(
+            ?converted,
+            "history store is current with the legacy tables"
+        );
+    }
     let state = AppState::new(Some(db));
     if !state.seq_live_handoff_v1 {
         tracing::warn!("seq_live_handoff_v1 feature flag is disabled");
@@ -72,6 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("Stream sequence continues above {seq}");
     }
 
+    handoff::listen(state.clone()).await?;
     services::season_scalar_estimator::warm_cache(&state).await;
 
     tokio::spawn(services::territory_poller::run(state.clone()));

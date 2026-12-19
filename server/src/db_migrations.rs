@@ -12,6 +12,7 @@ fn migrations_path() -> &'static Path {
 }
 
 pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx_core::migrate::MigrateError> {
-    let migrator = sqlx_core::migrate::Migrator::new(migrations_path()).await?;
+    let mut migrator = sqlx_core::migrate::Migrator::new(migrations_path()).await?;
+    migrator.set_ignore_missing(std::env::var_os("MAP_INSTANCE").is_some());
     migrator.run(pool).await
 }

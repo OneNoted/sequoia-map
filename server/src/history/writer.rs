@@ -145,7 +145,7 @@ impl HistoryWriter {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct WriterState {
     last_seq: u64,
     reserved_through: u64,
@@ -156,10 +156,12 @@ pub struct WriterState {
     state_bytes_since_capture: usize,
     last_capture_at: Option<DateTime<Utc>>,
     territories: HashMap<String, i16>,
+    #[serde(skip)]
     guilds: HashMap<GuildKey, i32>,
     /// The official-API state last staged for each territory of the latest poll, with when the
     /// API supplied its latest change; state changes are recorded against it.
     api_states: HashMap<String, (i64, TerritoryState)>,
+    #[serde(skip)]
     pending: VecDeque<PendingBatch>,
     pending_facts: usize,
     pending_reports: usize,

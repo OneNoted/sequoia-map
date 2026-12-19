@@ -150,12 +150,20 @@ impl WarGate {
 
 pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let stream = async_stream::stream! {
+        let writer = state.history.lock().await;
+        let rx = state.event_tx.subscribe();
+        if state.draining.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         // Send pre-serialized snapshot (Arc clone = O(1) refcount bump, not 200KB String copy)
         let (seq, data) = {
             let snapshot = state.live_snapshot.read().await;
             (snapshot.seq, snapshot.snapshot_json.clone())
         };
-        if !data.is_empty() {
+        drop(writer);
+        if headers.contains_key("x-map-resume") {
+            yield Ok(Event::default().comment("resumed"));
+        } else if !data.is_empty() {
             if let Some(payload) = event_payload(data.as_ref()) {
                 // Pins the stream's error type; the handler now returns an erased
                 // `Response`, so there is no signature left to infer it from.
@@ -173,7 +181,6 @@ pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap)
         // Subscribe before the war feed is read. The membership probe below can take seconds,
         // and a cache change landing in that window would otherwise reach no receiver: the
         // client would keep the older seed with no later event to repair it.
-        let rx = state.event_tx.subscribe();
         let mut stream = BroadcastStream::new(rx);
 
         // The war feed is internal guild intel: resolve the viewer's access before emitting
@@ -226,6 +233,7 @@ pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap)
                     // `seq` is None for events outside the territory sequence stream; those
                     // are emitted without an SSE id so Last-Event-ID reconnect stays correct.
                     let (event_type, seq, data) = match event {
+                        PreSerializedEvent::Drain => break,
                         PreSerializedEvent::Snapshot { seq, json } => ("snapshot", Some(seq), json),
                         PreSerializedEvent::Update { seq, json } => ("update", Some(seq), json),
                         PreSerializedEvent::RuntimeUpdate { seq, json } => {

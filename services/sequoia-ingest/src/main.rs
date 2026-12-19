@@ -1,3 +1,6 @@
+mod deploy;
+#[path = "../../../shared/handoff.rs"]
+mod handoff;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -377,7 +380,7 @@ const fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReporterRecord {
     token_hash: String,
     token_expires_at: DateTime<Utc>,
@@ -392,21 +395,23 @@ struct ReporterRecord {
     last_attested_at: DateTime<Utc>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ForwardJob {
-    route: &'static str,
+    route: String,
     payload: serde_json::Value,
     attempts: u32,
+    #[serde(with = "deploy")]
     next_attempt_at: Instant,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PendingTerritoryClaim {
     reporter_id: String,
     device_identity: String,
     origin_ip: IpAddr,
     claim_hash: String,
     update: CanonicalTerritoryUpdate,
+    #[serde(with = "deploy")]
     received_at: Instant,
 }
 
@@ -422,7 +427,7 @@ struct WorldAttestation {
     packet_hint: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct IdentityRecord {
     reporter_id: String,
     device_pubkey_hash: String,
@@ -432,7 +437,7 @@ struct IdentityRecord {
     last_seen: DateTime<Utc>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct AttestationChallengeRecord {
     challenge_id: String,
     nonce: String,
@@ -443,15 +448,17 @@ struct AttestationChallengeRecord {
     used_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ProvisionalOwnershipClaim {
     territory: String,
     claimed_guild_uuid: Option<String>,
+    #[serde(with = "deploy")]
     expires_at: Instant,
 }
 
 #[derive(Clone)]
 struct AppState {
+    writer_gate: handoff::Gate,
     cfg: Config,
     db: SqlitePool,
     http: Client,
@@ -622,10 +629,12 @@ async fn main() -> anyhow::Result<()> {
         session_verifier_fail_open_until: Arc::new(RwLock::new(None)),
         forward_queue: Arc::new(RwLock::new(VecDeque::new())),
         metrics: Arc::new(Metrics::default()),
+        writer_gate: Default::default(),
     };
 
     bootstrap_reporters(&state).await?;
 
+    handoff::listen(state.clone()).await?;
     spawn_retention_task(state.clone());
     spawn_forwarder_task(state.clone());
     spawn_ownership_corroborator_task(state.clone());
@@ -637,6 +646,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/v1/enroll", post(enroll))
         .route("/v1/report/territory", post(report_territory))
         .route("/v1/heartbeat", post(heartbeat))
+        .layer(axum::middleware::from_fn_with_state(
+            state.writer_gate.clone(),
+            guard_reports,
+        ))
         .layer(DefaultBodyLimit::max(cfg.api_body_limit_bytes))
         .with_state(Arc::new(state));
 
@@ -648,6 +661,18 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+async fn guard_reports(
+    State(gate): State<handoff::Gate>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if request.method() == http::Method::POST {
+        let _active = gate.read().await;
+        return next.run(request).await;
+    }
+    next.run(request).await
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -2387,7 +2412,7 @@ async fn enqueue_forward(state: &Arc<AppState>, route: &'static str, payload: se
         );
     }
     queue.push_back(ForwardJob {
-        route,
+        route: route.to_owned(),
         payload,
         attempts: 0,
         next_attempt_at: Instant::now(),
@@ -2398,6 +2423,7 @@ fn spawn_forwarder_task(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
+            let _active = state.writer_gate.read().await;
 
             let mut maybe_job = None;
             {
@@ -2453,7 +2479,7 @@ async fn schedule_retry(state: &AppState, job: &mut ForwardJob) {
     job.attempts = job.attempts.saturating_add(1);
     if job.attempts >= state.cfg.forward_max_attempts {
         warn!(
-            route = job.route,
+            route = %job.route,
             attempts = job.attempts,
             max_attempts = state.cfg.forward_max_attempts,
             "dropping forward job after exhausting retry attempts"
@@ -2506,6 +2532,7 @@ fn spawn_ownership_corroborator_task(state: AppState) {
         let state = Arc::new(state);
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
+            let _active = state.writer_gate.read().await;
             if !state.cfg.owner_soft_corroboration || !state.cfg.owner_revert_on_mismatch {
                 continue;
             }
@@ -2680,6 +2707,7 @@ fn spawn_retention_task(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(3600)).await;
+            let _active = state.writer_gate.read().await;
             if let Err(err) = purge_expired(&state).await {
                 warn!(error = %err, "retention purge failed");
             }
@@ -3601,6 +3629,7 @@ mod tests {
             session_verifier_fail_open_until: Arc::new(RwLock::new(None)),
             forward_queue: Arc::new(RwLock::new(VecDeque::new())),
             metrics: Arc::new(Metrics::default()),
+            writer_gate: Default::default(),
         });
 
         if active_reporters > 0 {

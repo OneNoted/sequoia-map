@@ -17,12 +17,14 @@ pub async fn run(state: AppState) {
 
         match load_extra_data(&state.http_client).await {
             Ok(data) => {
+                let _active = state.writer_gate.read().await;
                 let count = data.len();
                 *state.extra_terr.write().await = data;
                 state.extra_data_dirty.store(true, Ordering::Release);
                 info!("loaded extra territory data for {count} territories");
             }
             Err(e) => {
+                let _active = state.writer_gate.read().await;
                 let mut data = state.extra_terr.write().await;
                 merge_extra_data(&mut data, bundled_extra_data());
                 sanitize_extra_data(&mut data);

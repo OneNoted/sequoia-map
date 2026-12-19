@@ -98,6 +98,7 @@ pub fn lookup_guild_color(
 /// Pre-serialized SSE event — serialized once by the poller, shared by all clients via Arc.
 #[derive(Debug, Clone)]
 pub enum PreSerializedEvent {
+    Drain,
     Snapshot {
         seq: u64,
         json: Arc<Bytes>,
@@ -129,7 +130,7 @@ pub enum PreSerializedEvent {
     },
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IngestTerritoryOverride {
     pub guild: Option<GuildRef>,
     pub acquired: Option<DateTime<Utc>>,
@@ -174,7 +175,7 @@ impl Default for LiveSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExtraTerrInfo {
     #[serde(default)]
     pub resources: Resources,
@@ -184,6 +185,9 @@ pub struct ExtraTerrInfo {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub writer_gate: crate::handoff::Gate,
+    pub draining: Arc<AtomicBool>,
+    pub next_poll: Arc<AtomicU64>,
     pub live_snapshot: Arc<RwLock<LiveSnapshot>>,
     pub next_seq: Arc<AtomicU64>,
     /// Owns ownership changes to the live map and their durable history.
@@ -515,6 +519,9 @@ impl AppState {
             });
         Self {
             live_snapshot: Arc::new(RwLock::new(LiveSnapshot::default())),
+            writer_gate: Default::default(),
+            draining: Default::default(),
+            next_poll: Default::default(),
             next_seq: Arc::new(AtomicU64::new(0)),
             history: Arc::new(HistoryWriter::default()),
             event_tx,

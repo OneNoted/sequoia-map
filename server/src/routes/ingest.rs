@@ -40,6 +40,7 @@ pub async fn ingest_territory(
         .observability
         .record_ingest_reports(batch.updates.len() as u64);
 
+    let _active = state.writer_gate.read().await;
     let mut rejected = 0_u64;
     let mut applied = 0_u64;
     let mut degraded = 0_u64;

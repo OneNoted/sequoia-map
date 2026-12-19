@@ -955,6 +955,9 @@ pub(crate) fn serve_from_environment() -> Option<ServedReleases> {
     let root = std::env::var_os(RELEASES_ENV).filter(|root| !root.is_empty())?;
     let prepared = server_backend_key().and_then(|key| {
         let store = ReleaseStore::open(PathBuf::from(&root))?;
+        if std::env::var_os("MAP_INSTANCE").is_some() {
+            return Ok((store, None));
+        }
         let commit = source_commit().unwrap_or_default();
         let activation = store.reconcile_embedded(&crate::config::client_root(), &commit, &key)?;
         Ok((store, activation))
@@ -1011,6 +1014,18 @@ fn cli(args: &[String]) -> Result<serde_json::Value> {
     };
     match args {
         [command] if command == "status" => status(&store),
+        [command] if command == "stage" => {
+            let root = crate::config::client_root();
+            let manifest = embedded_manifest(
+                &root,
+                &source_commit().unwrap_or_default(),
+                &server_backend_key()?,
+            )?;
+            let _lock = store.lock()?;
+            let (id, _) = store.install_embedded(&root, &manifest)?;
+            store.verify(&id)?;
+            Ok(serde_json::json!({"id": id}))
+        }
         [command] if command == "install" => {
             let (id, installed) = store.install_tar(io::stdin().lock())?;
             Ok(serde_json::json!({ "id": id, "installed": installed }))

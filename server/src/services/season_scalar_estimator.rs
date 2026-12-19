@@ -103,6 +103,7 @@ async fn sample_once(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String
         Ok(Some(leaderboard)) => {
             let snapshots = snapshots_from_leaderboard(state, &leaderboard).await;
             if !snapshots.is_empty() {
+                let _active = state.writer_gate.read().await;
                 return persist_guild_observations(pool, &snapshots).await;
             }
         }
@@ -136,6 +137,7 @@ async fn sample_once(state: &AppState, pool: &sqlx::PgPool) -> Result<(), String
         return Ok(());
     }
 
+    let _active = state.writer_gate.read().await;
     persist_guild_observations(pool, &snapshots).await
 }
 

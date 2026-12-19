@@ -21,14 +21,10 @@ pub async fn run(state: AppState) {
         territory_retention_days, season_retention_days, RETENTION_CHECK_SECS
     );
 
-    run_cleanup_once(&pool, territory_retention_days, season_retention_days).await;
-
     let mut interval = tokio::time::interval(Duration::from_secs(RETENTION_CHECK_SECS));
-    // Consume immediate tick so subsequent cleanup runs after the configured interval.
-    interval.tick().await;
-
     loop {
         interval.tick().await;
+        let _active = state.writer_gate.read().await;
         run_cleanup_once(&pool, territory_retention_days, season_retention_days).await;
     }
 }
