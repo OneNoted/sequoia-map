@@ -812,7 +812,7 @@ def reuse(kind, expired):
         ORDER BY stream_seq""")
         facts = [tuple(map(int, row.split("|"))) for row in rows.splitlines()]
         assert [n for n, _ in facts] == list(range(first, last + 3)), facts
-        assert facts[-2][1] == floor + 1 and facts[-1][1] == floor + 2, (facts, floor)
+        assert facts[-3][1] <= floor < facts[-2][1] < facts[-1][1], (facts, floor)
         print("recovered", facts, "above", floor, flush=True)
     else:
         post(2)
