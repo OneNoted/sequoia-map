@@ -44,8 +44,10 @@ def deploy(action):
 
 publish("before")
 deploy("prepare")
+base = endpoint("map-proof-proxy", 8080)
+with HTTP.open(base + "/api/territories", timeout=3) as warm:
+    assert warm.headers.get("X-Map-Router") == "live" and json.load(warm)["Probe"]
 deploy("adopt")
-base = endpoint("proof-live-router", 8080)
 run = uuid.uuid4().hex
 counts = collections.Counter()
 errors = []
@@ -244,9 +246,9 @@ finally:
 time.sleep(0.4)
 assert not errors, errors
 assert seq and seen
-verify = f"""SELECT substring(g.uuid from 7)::int FROM history_fact f
+verify = f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int FROM history_fact f
 JOIN history_territory t ON t.id=f.territory_id JOIN history_guild g ON g.id=f.guild_id
-WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from 7)::int BETWEEN {seen[0]} AND {seen[-1]}
+WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from '^guild-([0-9]+)$')::int BETWEEN {seen[0]} AND {seen[-1]}
 ORDER BY stream_seq"""
 facts = list(map(int, sql(verify).splitlines()))
 ticks = [

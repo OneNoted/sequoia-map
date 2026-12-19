@@ -51,7 +51,7 @@ FROM map-proof-edge:1
 RUN sed -i '/X-Frame-Options/a\        X-Probe "updated"' /etc/caddy/Caddyfile
 IMAGE
 docker build -q -t "$registry/server:3" - <<IMAGE
-FROM $registry/server:2
+FROM map-proof-server:1
 RUN sed -i 's|</title>| updated</title>|' /app/client/dist/index.html
 IMAGE
 for kind in server ingest edge; do
@@ -60,4 +60,18 @@ done
 for tag in server:1 server:2 server:3 ingest:1 ingest:2 edge:1 edge:2; do
     docker push -q "$registry/$tag"
 done
+cat >proxy.yaml <<'YAML'
+http:
+  routers:
+    map:
+      rule: PathPrefix(`/`)
+      service: map
+  services:
+    map:
+      loadBalancer:
+        servers:
+          - url: http://proof-live-router:8080
+YAML
+docker run -d --name map-proof-proxy --network map-proof-net -v "$PWD/proxy.yaml:/proxy.yaml:ro" traefik:v3.7.16 \
+    --entrypoints.web.address=:8080 --providers.file.filename=/proxy.yaml
 python3 -B "$dir/probe.py"

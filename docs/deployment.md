@@ -141,8 +141,8 @@ CGO_ENABLED=0 go build -o "$scratch/router" ops/live/router.go
 (cd "$scratch" && sudo bash "$repo/ops/live/prove.sh")
 ```
 
-The probe publishes through a loopback registry, boots the legacy stack, adopts
-it, and drives each release and its rollback with a single open SSE connection,
+The probe boots the legacy stack and publishes to a loopback registry. It adopts
+the stack and drives each release and rollback through Traefik over HTTP with a single open SSE connection,
 new connections, pages, CSS, territory reads and paired signed reports. A local
 feed gives each poll a unique owner. Only external Minecraft session verification
 is disabled. The probe checks the ordered history and archive in PostgreSQL,
