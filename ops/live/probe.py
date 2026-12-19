@@ -537,56 +537,6 @@ assert list(map(int, handover.splitlines())) == list(
     range(last_legacy, first_live + 1)
 ), handover
 print("adoption", handover.splitlines(), "with a late poll and repeat", flush=True)
-reporters = [reporter(), reporter()]
-report()
-for function, interval in ((stream, 0), (sample, 0.1), (report, 0.5)):
-    threading.Thread(target=worker, args=(function, interval), daemon=True).start()
-try:
-    for kind in ("server", "ingest", "edge", "client"):
-        publish(kind)
-        release(kind, "sync")
-        release(kind, "rollback")
-        if kind == "server":
-            lookups = httpx.get(
-                endpoint("map-proof-feed", 16789) + "/lookups", trust_env=False
-            ).json()
-            assert lookups == 1, lookups
-            print("session lookups through two swaps", lookups, flush=True)
-        unchanged = identities()
-        deploy("sync")
-        assert unchanged == identities()
-finally:
-    stop.set()
-time.sleep(0.4)
-assert not errors, errors
-assert seq and seen
-verify = f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int FROM history_fact f
-JOIN history_territory t ON t.id=f.territory_id JOIN history_guild g ON g.id=f.guild_id
-WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from '^guild-([0-9]+)$')::int BETWEEN {seen[0]} AND {seen[-1]}
-ORDER BY stream_seq"""
-facts = list(map(int, sql(verify).splitlines()))
-ticks = [
-    float(row.split()[1])
-    for row in docker("logs", "map-proof-feed").splitlines()
-    if seen[0] <= int(row.split()[0]) <= seen[-1]
-]
-intervals = [b - a for a, b in itertools.pairwise(ticks)]
-assert min(intervals) > 0.7 and max(intervals) < 1.4, intervals
-print(f"poll spacing {min(intervals):.3f}..{max(intervals):.3f}s")
-assert facts == list(range(seen[0], seen[-1] + 1)), facts
-print(
-    f"{len(facts)} ordered polls, SSE {seq[0]}..{seq[-1]}, {dict(counts)}, no disconnect",
-    flush=True,
-)
-query = f"SELECT idempotency_key FROM canonical_report WHERE idempotency_key LIKE '{run}-%' ORDER BY id"
-deadline = time.monotonic() + len(jobs) + 10
-while True:
-    delivered = sql(query).splitlines()
-    if delivered == jobs:
-        break
-    assert time.monotonic() < deadline, (len(delivered), len(jobs))
-    time.sleep(2)
-print(f"{len(jobs)} quorum reports delivered in order, zero errors")
 
 
 def stalled(method, path):
@@ -731,7 +681,7 @@ def matrix():
         deploy("sync")
         publish(kind)
         deploy("sync")
-        for cold in (False, True):
+        for cold in (True, False):
             for step in faults.steps(kind, cold):
                 modes = ["fail", "kill"]
                 if step in ("take", "start", "status"):
@@ -897,8 +847,64 @@ def crash_loop():
     assert active("server") != old
 
 
-blocked_commit()
 before_faults = identities()
+observe("crash loop", crash_loop)
+matrix()
+publish("before")
+deploy("sync")
+reporters = [reporter(), reporter()]
+report()
+for function, interval in ((stream, 0), (sample, 0.1), (report, 0.5)):
+    threading.Thread(target=worker, args=(function, interval), daemon=True).start()
+try:
+    for kind in ("server", "ingest", "edge", "client"):
+        publish(kind)
+        release(kind, "sync")
+        release(kind, "rollback")
+        if kind == "server":
+            lookups = httpx.get(
+                endpoint("map-proof-feed", 16789) + "/lookups", trust_env=False
+            ).json()
+            assert lookups == 1, lookups
+            print("session lookups through two swaps", lookups, flush=True)
+        unchanged = identities()
+        deploy("sync")
+        assert unchanged == identities()
+finally:
+    stop.set()
+time.sleep(0.4)
+assert not errors, errors
+assert seq and seen
+verify = f"""SELECT substring(g.uuid from '^guild-([0-9]+)$')::int FROM history_fact f
+JOIN history_territory t ON t.id=f.territory_id JOIN history_guild g ON g.id=f.guild_id
+WHERE t.name='Probe' AND f.source=1 AND substring(g.uuid from '^guild-([0-9]+)$')::int BETWEEN {seen[0]} AND {seen[-1]}
+ORDER BY stream_seq"""
+facts = list(map(int, sql(verify).splitlines()))
+ticks = [
+    float(row.split()[1])
+    for row in docker("logs", "map-proof-feed").splitlines()
+    if seen[0] <= int(row.split()[0]) <= seen[-1]
+]
+intervals = [b - a for a, b in itertools.pairwise(ticks)]
+assert min(intervals) > 0.7 and max(intervals) < 1.4, intervals
+print(f"poll spacing {min(intervals):.3f}..{max(intervals):.3f}s")
+assert facts == list(range(seen[0], seen[-1] + 1)), facts
+print(
+    f"{len(facts)} ordered polls, SSE {seq[0]}..{seq[-1]}, {dict(counts)}, no disconnect",
+    flush=True,
+)
+query = f"SELECT idempotency_key FROM canonical_report WHERE idempotency_key LIKE '{run}-%' ORDER BY id"
+deadline = time.monotonic() + len(jobs) + 10
+while True:
+    delivered = sql(query).splitlines()
+    if delivered == jobs:
+        break
+    assert time.monotonic() < deadline, (len(delivered), len(jobs))
+    time.sleep(2)
+print(f"{len(jobs)} quorum reports delivered in order, zero errors")
+
+
+blocked_commit()
 publish("server")
 observe("untrusted", reject)
 observe("unmanaged", unmanaged)
@@ -911,8 +917,6 @@ publish("ingest")
 with stalled("POST", "/iris/v1/attest/challenge"):
     observe("stalled upload", lambda: deploy("sync"))
 miss()
-observe("crash loop", crash_loop)
-matrix()
 after_faults = identities()
 assert all(
     before_faults[key] == after_faults[key] for key in ("db", "backup", "router")

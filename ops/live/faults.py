@@ -82,9 +82,19 @@ def inject(kind, step, mode):
             path = Path("state") / kind
             if step == "record":
                 if mode == "kill":
+
+                    def recorded():
+                        deadline = time.monotonic() + 40
+                        while time.monotonic() < deadline:
+                            if deploy.active(kind) == name:
+                                hit()
+                            time.sleep(0.001)
+
+                    watcher = threading.Thread(target=recorded, daemon=True)
+                    watcher.start()
                     original(kind, name)
-                    assert deploy.active(kind) == name
-                    hit()
+                    watcher.join(timeout=1)
+                    raise AssertionError("active name did not change")
                 obstacle = path / "active.new"
                 obstacle.mkdir()
                 try:

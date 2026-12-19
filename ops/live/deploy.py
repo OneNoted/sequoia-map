@@ -329,9 +329,15 @@ def command(kind, name, action, body=b"", timeout=4):
             return True
 
 
-def stopped(name):
-    status = docker("ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.State}}")
-    return status in ("", "dead", "exited", "restarting")
+def stopped(name, missed_probe=False):
+    deadline = time.monotonic() + 1
+    while True:
+        status = docker(
+            "ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.State}}"
+        )
+        if not missed_probe or status != "running" or time.monotonic() >= deadline:
+            return status in ("", "dead", "exited", "restarting")
+        time.sleep(0.1)
 
 
 def healthy(kind, name):
@@ -358,7 +364,8 @@ def healthy(kind, name):
 
 
 def switch(kind, name):
-    cold = stopped(active(kind))
+    old = active(kind)
+    cold = stopped(old, missed_probe=not healthy(kind, old))
     admin(f"swap?service={kind}&name={name}&cold={int(cold)}")
     if not healthy(kind, name):
         raise RuntimeError(f"{name} failed after switch")
@@ -490,21 +497,26 @@ def reconcile(state, rollback=False):
     for kind in KINDS:
         live = active(kind)
         committed = state["names"][kind]
-        if stopped(live) or (live != committed and stopped(committed)):
+        probe = live == committed and not pending.exists() and not rollback
+        if probe and healthy(kind, live):
+            continue
+        if stopped(live, missed_probe=probe) or (
+            live != committed and stopped(committed)
+        ):
             write(pending, state["release"]["commit"])
             name = candidate(kind)
             start(state["release"], kind, name)
             switch(kind, name)
             state["names"][kind] = name
             save("current.json", state)
+        elif probe:
+            raise RuntimeError(
+                f"{live} is running but unresponsive; refusing automatic replacement"
+            )
         elif live != committed:
             switch(kind, committed)
         elif pending.exists() and kind != "edge":
             command(kind, live, "start")
-        if not rollback and not healthy(kind, active(kind)):
-            raise RuntimeError(
-                f"{active(kind)} is running but unresponsive; refusing automatic replacement"
-            )
     if pending.exists():
         activate(state["release"]["staged"])
         check()
