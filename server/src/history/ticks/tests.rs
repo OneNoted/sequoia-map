@@ -148,6 +148,33 @@ fn relearns_after_a_phase_jump_and_does_not_invent_storage_evidence() {
 }
 
 #[test]
+fn a_delayed_poll_cannot_skip_past_its_publication_window() {
+    let mut clock = Clock::default();
+    let stocks = vec![producer(20); 20];
+    let mut observe = |seq, lo, best, hi| {
+        let publication = Publication {
+            earliest: Some(time(lo)),
+            best: time(best),
+            latest: time(hi),
+            source: "archive",
+        };
+        clock
+            .observe(seq, time(hi), 20, publication, phase(stocks.iter()), None)
+            .tick
+    };
+    for i in 0..10 {
+        let t = i * 60_000 + 20_000;
+        observe(i, t - 10_000, t, t + 10_000);
+    }
+    let delayed = observe(10, 601_000, 660_000, 670_000);
+    let next = observe(11, 660_000, 675_000, 685_000);
+    assert_eq!(delayed.best, time(600_000));
+    assert_eq!(delayed.interruption, Some("delayed"));
+    assert_ne!(delayed.id, next.id);
+    assert_eq!(next.missed, Some(0));
+}
+
+#[test]
 fn cache_evidence_rejects_stale_stamps_and_bounds_an_undated_change() {
     let headers: reqwest::header::HeaderMap = [
         ("date", "Sat, 19 Dec 2026 12:00:24 GMT"),

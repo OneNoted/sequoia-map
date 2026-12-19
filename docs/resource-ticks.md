@@ -77,7 +77,9 @@ new fit. A short gap gets an estimated count only if the period and window
 identify a single multiple within the tolerance. A null `missed` means the
 count is unknown. No synthetic ticks fill a gap. `phase_break` can indicate a
 game restart, but the API supplies no restart event. `interruption` records a
-poller restart, failed fetch or polling gap separately. `history_resource_poll`
+poller restart, failed fetch or polling gap separately. A delayed delivery
+whose window contains the next prediction but ends before the following one
+keeps that next tick and records `delayed`. `history_resource_poll`
 retains quiet polls and failures, which have null headers. Historical gaps
 without these records have no attributed cause.
 

@@ -191,7 +191,11 @@ impl Clock {
                 let compatible = earliest.is_some_and(|lo| (lo..=latest).contains(&expected));
                 let steps = ((delta + period / 2) / period).max(1);
                 let residual = (delta - steps * period).abs();
-                if steps == 1 && (residual <= period / 4 || compatible) {
+                let delayed = steps > 1 && compatible && latest < expected + period;
+                if delayed || (steps == 1 && (residual <= period / 4 || compatible)) {
+                    if delayed {
+                        tick.interruption.get_or_insert("delayed");
+                    }
                     tick.continuity = "continuous";
                     tick.missed = Some(0);
                 } else {
