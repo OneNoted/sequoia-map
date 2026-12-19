@@ -6,6 +6,7 @@ pub mod checkpoint;
 pub mod convert;
 pub mod read;
 pub mod state;
+pub mod ticks;
 pub mod writer;
 
 use chrono::{DateTime, Utc};

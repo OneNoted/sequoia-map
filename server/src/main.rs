@@ -36,6 +36,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(client_release::run_cli(rest));
     }
 
+    if let [command, action, seconds] = args.as_slice()
+        && command == "ticks"
+        && action == "watch"
+    {
+        return history::ticks::watch(std::time::Duration::from_secs(seconds.parse()?)).await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();

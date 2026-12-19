@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 use crate::config::{canonical_override_ttl, territory_poll_interval, wynncraft_territory_url};
 use crate::history::FactSource;
+use crate::history::ticks::Headers;
 use crate::history::writer::{Commit, CommitOutcome, StateChanges};
 use crate::state::{
     AppState, ExtraTerrInfo, GuildColorMap, IngestTerritoryOverride, PreSerializedEvent,
@@ -47,6 +48,7 @@ pub async fn run(state: AppState) {
                 map: mut new_map,
                 states,
                 observed_at,
+                ..
             }) => {
                 let mut supplemental_changed = false;
                 let cached_ingest_overrides = state.ingest_overrides.read().await.clone();
@@ -553,13 +555,17 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
-async fn fetch_territories(client: &reqwest::Client, url: &str) -> Result<Polled, String> {
+pub(crate) async fn fetch_territories(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Polled, String> {
     let resp = client
         .get(url)
         .send()
         .await
         .map_err(|e| format!("request failed: {}", error_chain(&e)))?;
     let status = resp.status();
+    let headers = Headers::parse(resp.headers());
     let bytes = resp
         .bytes()
         .await
@@ -573,13 +579,15 @@ async fn fetch_territories(client: &reqwest::Client, url: &str) -> Result<Polled
         return Err(format!("upstream status {status}; body preview: {preview}"));
     }
 
-    parse_wynncraft_territory_payload(bytes.as_ref()).map_err(|e| {
+    let mut poll = parse_wynncraft_territory_payload(bytes.as_ref()).map_err(|e| {
         let preview = String::from_utf8_lossy(&bytes)
             .chars()
             .take(200)
             .collect::<String>();
         format!("failed to decode territory payload: {e}; body preview: {preview}")
-    })
+    })?;
+    poll.headers = headers;
+    Ok(poll)
 }
 
 #[derive(serde::Deserialize)]
@@ -709,10 +717,11 @@ impl RawTerritory {
 }
 
 /// A polled territory list: the map's view and each territory's state as supplied.
-struct Polled {
+pub(crate) struct Polled {
     map: TerritoryMap,
-    states: HashMap<String, TerritoryState>,
-    observed_at: DateTime<Utc>,
+    pub states: HashMap<String, TerritoryState>,
+    pub observed_at: DateTime<Utc>,
+    pub headers: Headers,
 }
 
 fn parse_wynncraft_territory_payload(bytes: &[u8]) -> Result<Polled, serde_json::Error> {
@@ -720,6 +729,7 @@ fn parse_wynncraft_territory_payload(bytes: &[u8]) -> Result<Polled, serde_json:
     let observed_at = Utc::now();
     let observed_text = observed_at.to_rfc3339();
     let mut polled = Polled {
+        headers: Headers::default(),
         map: TerritoryMap::with_capacity(raw_map.len()),
         states: HashMap::with_capacity(raw_map.len()),
         observed_at,
