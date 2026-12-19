@@ -337,6 +337,8 @@ async fn process_polled_map(
         });
     if state.db.is_some() {
         writer.stage_poll(poll);
+    }
+    if writer.has_pending() || !sequenced_updates.is_empty() || has_removals || has_recolours {
         let outcome = writer
             .commit(
                 state.db.as_ref(),

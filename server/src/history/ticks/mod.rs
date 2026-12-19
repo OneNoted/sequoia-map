@@ -88,3 +88,6 @@ async fn watch(duration: Duration) -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

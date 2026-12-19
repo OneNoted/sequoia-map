@@ -46,7 +46,7 @@ impl Metrics {
             }
             if let (Some(predicted), Some(measured), Some(lo)) =
                 (tick.predicted, sample.measured, tick.earliest)
-                && tick.continuity == "continuous"
+                && matches!(tick.continuity, "continuous" | "phase_break")
                 && sample.publication.source == "header"
             {
                 self.forecasts.fetch_add(1, Relaxed);

@@ -157,9 +157,11 @@ impl Clock {
             earliest: earliest.map(from_micros),
             latest: from_micros(latest),
             period_us: self.period,
-            predicted: self
-                .forecast()
-                .filter(|_| self.issued.is_some_and(|t| t < measured)),
+            predicted: self.forecast().filter(|t| {
+                self.issued
+                    .zip(earliest)
+                    .is_some_and(|(issued, lo)| issued < lo.min(micros(*t)))
+            }),
             missed: None,
             continuity: "start",
             interruption,
@@ -193,6 +195,9 @@ impl Clock {
                     tick.continuity = "continuous";
                     tick.missed = Some(0);
                 } else {
+                    if steps > 4 || self.points.len() == 1 {
+                        self.period = None;
+                    }
                     self.points.clear();
                     tick.continuity = if steps == 1 { "phase_break" } else { "gap" };
                     if steps > 1
@@ -205,11 +210,8 @@ impl Clock {
                     {
                         tick.missed = Some((steps - 1) as i32);
                     }
-                    if steps > 4 {
-                        self.period = None;
-                    }
                 }
-            } else if !self.points.is_empty() && (interruption.is_some() || delta <= 0) {
+            } else if !self.points.is_empty() && interruption.is_some() {
                 self.points.clear();
             }
             let best = self
