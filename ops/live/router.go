@@ -34,7 +34,11 @@ var upstream = &http.Transport{
 }
 
 type group struct {
-	mu    sync.Mutex
+	mu      sync.Mutex
+	current *batch
+}
+
+type batch struct {
 	count int
 	done  chan struct{}
 	ctx   context.Context
@@ -44,34 +48,38 @@ type group struct {
 func (g *group) join() (context.Context, func()) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.count == 0 {
-		g.done = make(chan struct{})
-		g.ctx, g.cut = context.WithCancel(context.Background())
+	if g.current == nil {
+		ctx, cut := context.WithCancel(context.Background())
+		g.current = &batch{ctx: ctx, cut: cut, done: make(chan struct{})}
 	}
-	g.count++
-	return g.ctx, func() {
+	b := g.current
+	b.count++
+	return b.ctx, func() {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		g.count--
-		if g.count == 0 {
-			close(g.done)
-			g.cut()
+		b.count--
+		if b.count == 0 {
+			if g.current == b {
+				g.current = nil
+			}
+			close(b.done)
+			b.cut()
 		}
 	}
 }
 
 func (g *group) finish(deadline time.Time) {
 	g.mu.Lock()
-	if g.count == 0 {
-		g.mu.Unlock()
+	b := g.current
+	g.current = nil
+	g.mu.Unlock()
+	if b == nil {
 		return
 	}
-	done, cut := g.done, g.cut
-	g.mu.Unlock()
 	select {
-	case <-done:
+	case <-b.done:
 	case <-time.After(time.Until(deadline)):
-		cut()
+		b.cut()
 		log.Print("cut stragglers at drain limit")
 	}
 }
@@ -121,7 +129,7 @@ func (s *service) RoundTrip(req *http.Request) (*http.Response, error) {
 		case <-changed:
 		case <-req.Context().Done():
 			return nil, err
-		case <-time.After(4 * time.Second):
+		case <-time.After(handoff):
 			return nil, err
 		}
 		s.mu.Lock()
@@ -207,7 +215,7 @@ func (s *service) events(w http.ResponseWriter, r *http.Request) {
 					continue
 				case <-r.Context().Done():
 					return
-				case <-time.After(handoff + commandLimit):
+				case <-time.After(handoff + 4*time.Second + grace):
 					http.Error(w, "stream timeout", 503)
 					return
 				}
@@ -376,21 +384,34 @@ func (s *service) transfer(old, next *instance, cold bool) (err error) {
 	}()
 	old.posts.finish(time.Now().Add(grace))
 	deadline := time.Now().Add(handoff)
-	resume := "start"
+	taking, recorded := false, false
 	defer func() {
 		if err == nil || err == busy {
 			return
 		}
-		if e := s.record(old.name); e != nil {
-			log.Print(e)
-		}
-		s.route(old)
-		if !cold {
-			if _, e := s.command(old, resume, nil, deadline.Add(commandLimit)); e != nil {
-				log.Print(e)
+		resume := "start"
+		if taking {
+			result, e := s.command(next, "cancel", nil, deadline.Add(500*time.Millisecond))
+			if e == nil && string(result) == "live" {
+				s.route(next)
+				err = nil
+				return
+			}
+			if e != nil && recorded && s.kind == "server" {
+				resume = "recover"
 			}
 		}
 		next.streams.finish(time.Now())
+		if recorded {
+			if e := s.record(old.name); e != nil {
+				err = errors.Join(err, e)
+			}
+		}
+		if !cold {
+			if _, e := s.command(old, resume, nil, deadline.Add(4*time.Second)); e != nil {
+				err = errors.Join(err, e)
+			}
+		}
 	}()
 	if !cold {
 		data, e := s.command(old, "freeze", nil, deadline)
@@ -403,9 +424,6 @@ func (s *service) transfer(old, next *instance, cold bool) (err error) {
 	}
 	if time.Until(deadline) < commandLimit {
 		return errors.New("handoff budget exhausted")
-	}
-	if err = s.record(next.name); err != nil {
-		return err
 	}
 	s.mu.Lock()
 	s.moving = next
@@ -422,8 +440,13 @@ func (s *service) transfer(old, next *instance, cold bool) (err error) {
 			old.streams.finish(time.Now())
 		}
 	}
-	if s.kind == "server" {
-		resume = "recover"
+	taking = true
+	if _, err = s.command(next, "take", nil, deadline); err != nil {
+		return err
+	}
+	recorded = true
+	if err = s.record(next.name); err != nil {
+		return err
 	}
 	if _, err = s.command(next, "start", nil, deadline); err != nil {
 		return err
@@ -456,8 +479,16 @@ func (s *service) swap(name string, cold bool) error {
 			time.Sleep(40 * time.Millisecond)
 		}
 	} else {
-		if err := s.record(name); err != nil {
+		resp, err := upstream.RoundTrip(&http.Request{Method: "GET", URL: next.url.JoinPath("metrics"), Header: make(http.Header)})
+		if err != nil {
 			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			return errors.New("edge failed readiness check")
+		}
+		if err := s.record(name); err != nil {
+			return errors.Join(err, s.record(old.name))
 		}
 		s.route(next)
 	}

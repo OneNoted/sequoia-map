@@ -39,6 +39,7 @@ sed "/rule: Host/s/$/ \\&\\& Header(\`X-Map-Probe\`, \`staging\`)/" route.yaml >
 chmod 644 "$route.tmp"
 mv "$route.tmp" "$route"
 confirm -H 'X-Map-Probe: staging'
+python3 deploy.py seed
 install -m 644 route.yaml "$route.tmp"
 mv "$route.tmp" "$route"
 confirm

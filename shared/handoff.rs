@@ -35,19 +35,27 @@ impl<S: Service> Control<S> {
             && std::fs::read_to_string(Path::new(ROOT).join("active"))? == self.name)
     }
 
-    async fn start(&mut self) -> Result<()> {
-        if !self.active()? {
-            return Err(Error::other("not the active instance"));
-        }
+    async fn take(&mut self) -> Result<()> {
         let lease = self.service.acquire().await?;
         if !self.loaded {
             self.service.recover().await?;
         }
+        self.lease = Some(lease);
+        Ok(())
+    }
+
+    async fn start(&mut self) -> Result<()> {
         if !self.active()? {
-            return Err(Error::other("ownership changed"));
+            return Err(Error::other("not the active instance"));
+        }
+        if self.lease.is_none() {
+            self.take().await?;
+            if !self.active()? {
+                self.lease.take();
+                return Err(Error::other("ownership changed"));
+            }
         }
         self.service.drain(false);
-        self.lease = Some(lease);
         self.paused.take();
         tracing::info!(instance = %self.name, "acquired writer");
         Ok(())
@@ -77,7 +85,11 @@ impl<S: Service> Control<S> {
                 self.service.load(bytes).await?;
                 self.loaded = !bootstrap;
             }
-            "cold" if self.paused.is_some() => self.loaded = false,
+            "take" if self.paused.is_some() && self.lease.is_none() => self.take().await?,
+            "cancel" if self.paused.is_some() => {
+                self.lease.take();
+            }
+            "cancel" => reply = b"live".to_vec(),
             "recover" if self.paused.is_some() => {
                 self.loaded = false;
                 self.start().await?;

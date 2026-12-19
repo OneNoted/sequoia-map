@@ -108,7 +108,7 @@ def verify(payload, bundle, commit):
     write(ROOT / "release.json", payload + "\n")
     write(ROOT / "bundle.json", bundle)
     run(
-        "gh",
+        ROOT / "gh",
         "attestation",
         "verify",
         "release.json",
@@ -329,14 +329,13 @@ def command(kind, name, action, body=b"", timeout=4):
             return True
 
 
-def running(name):
-    return docker("inspect", "-f", "{{.State.Status}}", name) == "running"
+def stopped(name):
+    status = docker("ps", "-a", "--filter", f"name=^/{name}$", "--format", "{{.State}}")
+    return status in ("", "dead", "exited", "restarting")
 
 
 def healthy(kind, name):
     try:
-        if not running(name):
-            return False
         url = endpoint(name, {"edge": 80, "server": 3000, "ingest": 3010}[kind])
         if kind == "edge":
             try:
@@ -359,15 +358,7 @@ def healthy(kind, name):
 
 
 def switch(kind, name):
-    old = active(kind)
-    cold = kind != "edge" and not healthy(kind, old)
-    if cold:
-        command(kind, name, "cold")
-        if old in docker("ps", "-a", "--format", "{{.Names}}").splitlines():
-            if docker("inspect", "-f", "{{.State.Status}}", old) == "paused":
-                docker("unpause", old)
-            docker("update", "--restart", "no", old)
-            docker("stop", "-t", "1", old)
+    cold = stopped(active(kind))
     admin(f"swap?service={kind}&name={name}&cold={int(cold)}")
     if not healthy(kind, name):
         raise RuntimeError(f"{name} failed after switch")
@@ -470,21 +461,11 @@ def restore():
         write(STATE / kind / "staging", "")
         name = active(kind)
         deadline = time.monotonic() + 20
-        while True:
-            try:
-                if command(kind, name, "status") and not command(kind, name, "freeze"):
-                    time.sleep(0.1)
-                    if time.monotonic() < deadline:
-                        continue
-                    raise TimeoutError("writer did not stop")
-            except (OSError, RuntimeError):
-                docker("restart", "-t", "1", name)
-                ready(
-                    endpoint(name, 3000 if kind == "server" else 3010)
-                    + ("/api/health" if kind == "server" else "/health")
-                )
-            command(kind, name, "legacy")
-            break
+        while command(kind, name, "status") and not command(kind, name, "freeze"):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("writer did not stop")
+            time.sleep(0.1)
+        command(kind, name, "legacy")
     legacy = config["legacy"]
     docker("start", legacy["server"], legacy["ingest"], legacy["edge"])
     url = endpoint(legacy["edge"], 80)
@@ -502,40 +483,39 @@ def check():
     ready(url + "/iris/health", timeout=3)
 
 
-def reconcile(state):
-    idle()
-    for kind in reversed(KINDS):
-        name = state["names"][kind]
-        if active(kind) != name:
+def reconcile(state, rollback=False):
+    pending = ROOT / "pending"
+    if pending.exists():
+        idle()
+    for kind in KINDS:
+        live = active(kind)
+        committed = state["names"][kind]
+        if stopped(live) or (live != committed and stopped(committed)):
+            write(pending, state["release"]["commit"])
+            name = candidate(kind)
+            start(state["release"], kind, name)
             switch(kind, name)
-    cleanup()
-    for kind in ("server", "ingest"):
-        name = active(kind)
-        try:
-            if running(name):
-                command(kind, name, "start", timeout=1)
-        except (OSError, RuntimeError, subprocess.SubprocessError):
-            continue
-    if (ROOT / "pending").exists() and healthy("server", active("server")):
+            state["names"][kind] = name
+            save("current.json", state)
+        elif live != committed:
+            switch(kind, committed)
+        elif pending.exists() and kind != "edge":
+            command(kind, live, "start")
+        if not rollback and not healthy(kind, active(kind)):
+            raise RuntimeError(
+                f"{active(kind)} is running but unresponsive; refusing automatic replacement"
+            )
+    if pending.exists():
         activate(state["release"]["staged"])
-        (ROOT / "pending").unlink()
+        check()
+        cleanup()
+        pending.unlink()
 
 
 def deploy(state, release, seen):
     old = state["release"]
-    repair = publication(release) == publication(old)
-    hashes = (
-        old["hashes"]
-        if repair
-        else {kind: fingerprint(release, kind) for kind in KINDS}
-    )
-    changed = [
-        kind
-        for kind in KINDS
-        if hashes[kind] != old["hashes"][kind] or not healthy(kind, active(kind))
-    ]
-    if repair and not changed:
-        return
+    hashes = {kind: fingerprint(release, kind) for kind in KINDS}
+    changed = [kind for kind in KINDS if hashes[kind] != old["hashes"][kind]]
     client = release["images"]["server"] != old["images"]["server"]
     write(ROOT / "pending", release["commit"])
     try:
@@ -547,20 +527,17 @@ def deploy(state, release, seen):
         if client:
             activate(staged)
         check()
-        previous = (
-            old if publication(release) != publication(old) else state["previous"]
-        )
         save(
             "current.json",
             {
                 "release": dict(release, hashes=hashes, staged=staged),
-                "previous": previous,
+                "previous": old,
                 "seen": seen,
                 "names": names(),
             },
         )
     except Exception:
-        reconcile(state)
+        reconcile(read(ROOT / "current.json"))
         raise
     cleanup()
     (ROOT / "pending").unlink(missing_ok=True)
@@ -573,6 +550,8 @@ def main(args):
         match args:
             case ["prepare"]:
                 prepare(published())
+            case ["seed"]:
+                seed()
             case ["adopt"]:
                 adopt()
             case ["restore"]:
@@ -583,18 +562,12 @@ def main(args):
                 ):
                     sys.exit("adoption is not complete")
                 state = read(ROOT / "current.json")
-                if (ROOT / "pending").exists():
-                    reconcile(state)
+                reconcile(state, rollback=args == ["rollback"])
                 if args == ["rollback"]:
                     if not state["previous"]:
                         sys.exit("no previous release")
                     deploy(state, state["previous"], state["seen"])
                     return
-                try:
-                    deploy(state, state["release"], state["seen"])
-                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-                    print(f"Local recovery failed: {error}", file=sys.stderr)
-                state = read(ROOT / "current.json")
                 try:
                     release = published()
                 except (
@@ -609,7 +582,7 @@ def main(args):
                 if publication(release) > state["seen"]:
                     deploy(state, release, publication(release))
             case _:
-                sys.exit("deploy.py prepare | adopt | restore | sync | rollback")
+                sys.exit("deploy.py prepare | seed | adopt | restore | sync | rollback")
 
 
 config = read(ROOT / "config.json", {})

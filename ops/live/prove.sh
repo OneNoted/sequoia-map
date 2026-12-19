@@ -3,6 +3,7 @@ set -euo pipefail
 test "$(id -u)" = 0
 test -x ./router
 dir="$(cd "$(dirname "$0")" && pwd)"
+bash "$dir/install-gh.sh"
 for kind in server ingest edge; do
     docker image inspect "map-proof-$kind:1" >/dev/null
 done
