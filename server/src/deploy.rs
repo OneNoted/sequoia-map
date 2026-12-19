@@ -34,7 +34,7 @@ impl Drop for Writer {
     }
 }
 
-pub async fn writer(db: &sqlx::PgPool) -> Result<Writer> {
+async fn lock(db: &sqlx::PgPool) -> Result<sqlx_postgres::PgConnection> {
     let mut conn = db.acquire().await.map_err(Error::other)?.detach();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
     while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(1936548176)")
@@ -47,6 +47,11 @@ pub async fn writer(db: &sqlx::PgPool) -> Result<Writer> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    Ok(conn)
+}
+
+pub async fn writer(db: &sqlx::PgPool) -> Result<Writer> {
+    let mut conn = lock(db).await?;
     if std::env::var_os("MAP_INSTANCE").is_some() {
         crate::db_migrations::writer_mode(db, true).await?;
         sqlx::query("INSERT INTO map_writer(instance,backend) VALUES(current_setting('application_name'),pg_backend_pid()) ON CONFLICT(singleton) DO UPDATE SET instance=excluded.instance, backend=excluded.backend")
@@ -78,7 +83,9 @@ impl Service for AppState {
     }
 
     async fn legacy(&self) -> Result<()> {
-        crate::db_migrations::writer_mode(self.db.as_ref().unwrap(), false).await
+        let db = self.db.as_ref().unwrap();
+        let _lease = lock(db).await?;
+        crate::db_migrations::writer_mode(db, false).await
     }
 
     async fn recover(&self) -> Result<()> {

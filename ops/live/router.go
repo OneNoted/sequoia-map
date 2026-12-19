@@ -336,39 +336,39 @@ func earlier(a, b time.Time) time.Time {
 	return b
 }
 
-func (s *service) record(name string) error {
-	f, err := os.OpenFile(s.path+".new", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
-	if err != nil {
+func (s *service) record(next *instance) error {
+	directory := filepath.Dir(s.path)
+	path := filepath.Join(directory, next.name+".ready")
+	if s.kind == "edge" {
+		path = s.path + ".new"
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+		if err != nil {
+			return err
+		}
+		if _, err = f.WriteString(next.name); err == nil {
+			err = f.Sync()
+		}
+		if e := f.Close(); err == nil {
+			err = e
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(path, s.path); err != nil {
 		return err
 	}
-	if _, err = f.WriteString(name); err == nil {
-		err = f.Sync()
-	}
-	if e := f.Close(); err == nil {
-		err = e
-	}
-	if err != nil {
-		return err
-	}
-	if err = os.Rename(s.path+".new", s.path); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(s.path))
+	s.mu.Lock()
+	s.live = next
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.mu.Unlock()
+	dir, err := os.Open(directory)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
 	return dir.Sync()
-}
-
-func (s *service) route(target *instance) {
-	s.mu.Lock()
-	if s.live != target {
-		s.live = target
-		close(s.changed)
-		s.changed = make(chan struct{})
-	}
-	s.mu.Unlock()
 }
 
 func (s *service) transfer(old, next *instance, cold bool) (err error) {
@@ -384,33 +384,13 @@ func (s *service) transfer(old, next *instance, cold bool) (err error) {
 	}()
 	old.posts.finish(time.Now().Add(grace))
 	deadline := time.Now().Add(handoff)
-	taking, recorded := false, false
 	defer func() {
-		if err == nil || err == busy {
+		if err == nil || err == busy || s.live == next {
 			return
 		}
-		resume := "start"
-		if taking {
-			result, e := s.command(next, "cancel", nil, deadline.Add(500*time.Millisecond))
-			if e == nil && string(result) == "live" {
-				s.route(next)
-				err = nil
-				return
-			}
-			if e != nil && recorded && s.kind == "server" {
-				resume = "recover"
-			}
-		}
 		next.streams.finish(time.Now())
-		if recorded {
-			if e := s.record(old.name); e != nil {
-				err = errors.Join(err, e)
-			}
-		}
 		if !cold {
-			if _, e := s.command(old, resume, nil, deadline.Add(4*time.Second)); e != nil {
-				err = errors.Join(err, e)
-			}
+			s.command(old, "start", nil, time.Now().Add(commandLimit))
 		}
 	}()
 	if !cold {
@@ -440,20 +420,22 @@ func (s *service) transfer(old, next *instance, cold bool) (err error) {
 			old.streams.finish(time.Now())
 		}
 	}
-	taking = true
-	if _, err = s.command(next, "take", nil, deadline); err != nil {
-		return err
+	if time.Until(deadline) <= 0 {
+		return errors.New("handoff budget exhausted")
 	}
-	recorded = true
-	if err = s.record(next.name); err != nil {
+	if _, err = s.command(next, "take", nil, deadline); err == nil {
+		err = s.record(next)
+	}
+	if err != nil {
+		if s.live != next {
+			s.command(next, "cancel", nil, time.Now().Add(500*time.Millisecond))
+		}
 		return err
 	}
 	if _, err = s.command(next, "start", nil, deadline); err != nil {
 		return err
 	}
-	if _, err = s.command(next, "status", nil, deadline); err == nil {
-		s.route(next)
-	}
+	_, err = s.command(next, "status", nil, deadline)
 	return err
 }
 
@@ -488,10 +470,9 @@ func (s *service) swap(name string, cold bool) error {
 		if resp.StatusCode != http.StatusForbidden {
 			return errors.New("edge failed readiness check")
 		}
-		if err := s.record(name); err != nil {
-			return errors.Join(err, s.record(old.name))
+		if err := s.record(next); err != nil {
+			return err
 		}
-		s.route(next)
 	}
 	old.requests.finish(time.Now().Add(grace))
 	log.Printf("%s: %s -> %s", s.kind, old.name, name)

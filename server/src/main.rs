@@ -52,7 +52,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_connections(db_max_connections)
         .connect_with(options)
         .await?;
-    let _writer = if instance.is_none() {
+    if let [command, action, ..] = args.as_slice()
+        && command == "history"
+        && matches!(action.as_str(), "verify" | "archive")
+    {
+        return history::convert::run_cli(&db, &args[1..]).await;
+    }
+    let _writer = if instance.is_none() || args.first().is_some_and(|arg| arg == "history") {
         Some(deploy::writer(&db).await?)
     } else {
         None

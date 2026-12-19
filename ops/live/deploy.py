@@ -269,7 +269,8 @@ def cleanup():
     for name in set(names) - keep:
         docker("rm", "-f", "-v", name)
         for kind in KINDS:
-            (STATE / kind / f"{name}.sock").unlink(missing_ok=True)
+            for suffix in ("sock", "ready"):
+                (STATE / kind / f"{name}.{suffix}").unlink(missing_ok=True)
     state = read(ROOT / "current.json")
     refs = set(read(ROOT / "pulled.json", []))
     retain = set(state["release"]["images"].values())
@@ -515,8 +516,6 @@ def reconcile(state, rollback=False):
             )
         elif live != committed:
             switch(kind, committed)
-        elif pending.exists() and kind != "edge":
-            command(kind, live, "start")
     if pending.exists():
         activate(state["release"]["staged"])
         check()
