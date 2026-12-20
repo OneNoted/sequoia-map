@@ -2,7 +2,7 @@
 set -euo pipefail
 
 finish() {
-  printf 'lane=%s\nchecked=%s\n' "$1" "${2:-false}" | tee -a "${GITHUB_OUTPUT:-/dev/null}"
+  printf 'lane=%s\n' "$1" | tee -a "${GITHUB_OUTPUT:-/dev/null}"
   exit 0
 }
 
@@ -52,6 +52,6 @@ checked_pull_request() {
 }
 
 if [[ "$EVENT" == push && "$lane" != docs && -n "${GITHUB_REPOSITORY:-}" ]] && checked_pull_request; then
-  finish "$lane" true
+  finish checked
 fi
 finish "$lane"

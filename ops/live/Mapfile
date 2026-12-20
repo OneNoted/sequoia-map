@@ -1,0 +1,10 @@
+ARG SERVER
+FROM ${SERVER}
+USER root
+ARG SOURCE_COMMIT
+ARG BACKEND_KEY
+RUN test "$(cat /app/backend-key)" = "$BACKEND_KEY" && \
+    rm -rf /app/client/dist && printf '%s\n' "$SOURCE_COMMIT" > /app/source-commit
+COPY --chown=10001:10001 . /app/client/dist/
+ENV SOURCE_COMMIT=${SOURCE_COMMIT}
+USER sequoia

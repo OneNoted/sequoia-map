@@ -1,0 +1,31 @@
+name: Prepare browser dependencies
+
+on:
+  push:
+    branches: [main]
+  repository_dispatch:
+    types: [map-merged]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      !(github.event_name == 'repository_dispatch' && github.event.client_payload.merged == github.sha && github.event.client_payload.map_only == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        kind: [map, checks]
+    concurrency: browser-cache-${{ matrix.kind }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/browser
+        with:
+          kind: ${{ matrix.kind }}
+          warm: 'true'

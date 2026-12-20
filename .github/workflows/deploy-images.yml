@@ -28,7 +28,9 @@ env:
 
 jobs:
   images:
-    if: github.repository == 'OneNoted/sequoia-map' && (github.ref == 'refs/heads/main' || inputs.release == 'build-only')
+    if: >-
+      github.repository == 'OneNoted/sequoia-map' && (github.ref == 'refs/heads/main' || inputs.release == 'build-only') &&
+      !(github.event_name == 'repository_dispatch' && github.event.client_payload.merged == github.sha && github.event.client_payload.map_only == 'true')
     uses: $/.github/workflows/build-images.yml
     permissions:
       actions: read
@@ -41,11 +43,18 @@ jobs:
   publish-and-deploy:
     name: Publish Live Release
     needs: images
-    if: github.ref == 'refs/heads/main' && inputs.release != 'build-only' && needs.images.outputs.matrix != '[]'
+    if: >-
+      always() && !cancelled() && github.repository == 'OneNoted/sequoia-map' &&
+      github.ref == 'refs/heads/main' && inputs.release != 'build-only' &&
+      ((needs.images.result == 'success' && needs.images.outputs.matrix != '[]') ||
+       (needs.images.result == 'skipped' && github.event_name == 'repository_dispatch' &&
+        github.event.client_payload.merged == github.sha && github.event.client_payload.map_only == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
+      pull-requests: read
       packages: write
       id-token: write
       attestations: write
@@ -53,6 +62,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify the checked map against the published server
+        if: needs.images.result == 'skipped'
+        id: map
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ops/live/select.sh map
 
       - name: Log In To GHCR
         env:
@@ -63,7 +80,7 @@ jobs:
           echo "${GHCR_TOKEN}" | docker login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        if: needs.images.outputs.prebuilt == '{}'
+        if: needs.images.result == 'success' && needs.images.outputs.prebuilt == '{}'
         with:
           pattern: digest-*
           merge-multiple: true
@@ -72,8 +89,8 @@ jobs:
       - name: Resolve And Promote Current Main Candidate
         shell: bash
         env:
-          MATRIX_JSON: ${{ needs.images.outputs.matrix }}
-          PREBUILT: ${{ needs.images.outputs.prebuilt }}
+          MATRIX_JSON: ${{ steps.map.outputs.matrix || needs.images.outputs.matrix }}
+          PREBUILT: ${{ steps.map.outputs.prebuilt || needs.images.outputs.prebuilt }}
         run: |
           set -euo pipefail
           jq -e 'length > 0 and (. - ["server","ingest","edge"] == [])' <<< "$MATRIX_JSON" >/dev/null
@@ -120,8 +137,9 @@ jobs:
 
       - name: Assemble The Release
         env:
-          BASELINE: ${{ needs.images.outputs.baseline }}
-          MATRIX_JSON: ${{ needs.images.outputs.matrix }}
+          MAP_BASE: ${{ steps.map.outputs.map_base }}
+          BASELINE: ${{ steps.map.outputs.baseline || needs.images.outputs.baseline }}
+          MATRIX_JSON: ${{ steps.map.outputs.matrix || needs.images.outputs.matrix }}
         run: |
           set -euo pipefail
           images="${BASELINE}"
@@ -131,9 +149,10 @@ jobs:
             images="$(jq -c --arg key "${kind}" --arg ref "ghcr.io/onenoted/sequoia-map-${kind}@${digest}" '.[$key]=$ref' <<< "${images}")"
           done
           api="$(git ls-tree HEAD -- Cargo.toml Cargo.lock Dockerfile .dockerignore shared server | sha256sum | cut -d' ' -f1)"
-          jq -cn --arg commit "${GITHUB_SHA}" --arg api "${api}" --argjson images "${images}" \
+          jq -cn --arg base "$MAP_BASE" --arg commit "${GITHUB_SHA}" --arg api "${api}" --argjson images "${images}" \
             --argjson run "${GITHUB_RUN_ID}" --argjson attempt "${GITHUB_RUN_ATTEMPT}" --rawfile compose compose.yaml \
-            '{commit:$commit,api:$api,images:$images,compose:$compose,run:$run,attempt:$attempt}' >release.json
+            '{commit:$commit,api:$api,images:$images,compose:$compose,run:$run,attempt:$attempt} +
+             (if $base == "" then {} else {map_base:$base} end)' >release.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

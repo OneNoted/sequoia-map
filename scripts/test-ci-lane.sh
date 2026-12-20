@@ -18,8 +18,8 @@ save() {
 expect() {
   local actual
   actual="$(EVENT="$1" BEFORE="${3:-}" bash "$script")"
-  if [[ "$actual" != "lane=$2"$'\n'"checked=${4:-false}" ]]; then
-    echo "$1 $(git log -1 --format=%s): wanted $2 checked=${4:-false}, got $actual" >&2
+  if [[ "$actual" != "lane=$2" ]]; then
+    echo "$1 $(git log -1 --format=%s): wanted $2, got $actual" >&2
     exit 1
   fi
 }
@@ -68,7 +68,7 @@ TREE="$(git rev-parse 'HEAD^{tree}')"
 before="$(git rev-parse HEAD^1)"
 PR="$(git -c commit.gpgsign=false commit-tree "$TREE" -p "$before" -m pr)"
 TESTED="$before"
-expect push client "$before" true
+expect push checked "$before"
 TESTED="$base" expect push client "$before"
 TREE="$base" expect push client "$before"
 

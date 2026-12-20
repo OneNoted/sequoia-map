@@ -182,7 +182,7 @@ pub fn compile(root: &Path, clients: &[&Client], profile: Profile) -> Result<()>
 }
 
 /// Generates the client's JS bindings from its compiled WASM and writes both under hashed
-/// names, replacing the previous ones. Release builds run `wasm-opt -Oz` first.
+/// names, replacing the previous ones. Release builds run `wasm-opt -O1` first.
 pub fn bindgen(root: &Path, client: &Client, profile: Profile) -> Result<(String, String)> {
     let input = target_dir(root)
         .join("wasm32-unknown-unknown")
@@ -205,7 +205,7 @@ pub fn bindgen(root: &Path, client: &Client, profile: Profile) -> Result<(String
         run_status(
             Command::new("wasm-opt")
                 .arg(format!("--output={}", optimised.display()))
-                .arg("-Oz")
+                .arg("-O1")
                 .arg(&wasm_path),
         )?;
         wasm_path = optimised;
@@ -412,7 +412,7 @@ fn compress(dist: &Path) -> Result<()> {
 pub fn brotli(data: &[u8]) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     {
-        let mut writer = brotli::CompressorWriter::new(&mut output, 4096, 10, 22);
+        let mut writer = brotli::CompressorWriter::new(&mut output, 4096, 8, 22);
         writer.write_all(data)?;
     }
     Ok(output)
@@ -421,7 +421,7 @@ pub fn brotli(data: &[u8]) -> Result<Vec<u8>> {
 pub fn gzip(data: &[u8]) -> Result<Vec<u8>> {
     let mut encoder = flate2::GzBuilder::new()
         .mtime(0)
-        .write(Vec::new(), flate2::Compression::best());
+        .write(Vec::new(), flate2::Compression::default());
     encoder.write_all(data)?;
     Ok(encoder.finish()?)
 }
