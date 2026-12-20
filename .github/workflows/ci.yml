@@ -15,9 +15,6 @@ permissions:
   contents: read
 
 jobs:
-  # Hosted CI runs formatting, Clippy on every target and the server tests, which
-  # use a fresh PostgreSQL. The other tests, the release browser builds and the
-  # WASM size budget run in `mise run verify`; the image build repeats the last two.
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -25,40 +22,23 @@ jobs:
       contents: read
       actions: read
       pull-requests: read
-    services:
-      postgres:
-        image: postgres:18.3-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: sequoia_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd="pg_isready -U postgres -d sequoia_test"
-          --health-interval=10s
-          --health-timeout=5s
-          --health-retries=10
     env:
-      TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/sequoia_test
       RUST_BACKTRACE: 1
       MISE_TASK_RUN_AUTO_INSTALL: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          fetch-depth: 2
 
       - name: Choose the checks
         id: lane
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
-          REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci-lane.sh
 
-      # The checks need only Rust; the release-build tools stay local and in the images.
       - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
         if: steps.lane.outputs.lane != 'docs'
         with:
@@ -70,29 +50,23 @@ jobs:
         id: cache
         if: steps.lane.outputs.lane != 'docs'
         with:
+          key: ${{ steps.lane.outputs.lane }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
             services/sequoia-ingest -> target
             tools/xtask -> target
 
-      # Reuse still runs the checks when main lacks this exact dependency cache, to save it.
-      - name: Run the hosted checks
-        id: checks
-        if: steps.lane.outputs.lane == 'full' || (steps.lane.outputs.lane == 'reuse' && steps.cache.outputs.cache-hit != 'true')
-        run: mise run ci
+      - name: Check client
+        if: steps.lane.outputs.lane == 'client' && (steps.lane.outputs.checked != 'true' || steps.cache.outputs.cache-hit != 'true')
+        run: mise run ci:client
 
-      - name: Report reused checks
-        if: steps.lane.outputs.lane != 'full'
+      - name: Check workspace
+        if: steps.lane.outputs.lane == 'full' && (steps.lane.outputs.checked != 'true' || steps.cache.outputs.cache-hit != 'true')
         env:
-          CHECKS: ${{ steps.checks.outcome }}
-          LANE: ${{ steps.lane.outputs.lane }}
-          REASON: ${{ steps.lane.outputs.reason }}
-          EVIDENCE: ${{ steps.lane.outputs.evidence }}
-          SERVER_URL: ${{ github.server_url }}
-          REPO: ${{ github.repository }}
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/sequoia_test
         run: |
-          {
-            echo "Lane: ${LANE} (${REASON}). Hosted checks: ${CHECKS}."
-            if [ -n "${EVIDENCE}" ]; then echo "Evidence: ${SERVER_URL}/${REPO}/actions/runs/${EVIDENCE}"; fi
-          } >> "${GITHUB_STEP_SUMMARY}"
+          docker run -d --name test-db -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sequoia_test postgres:18.3-alpine
+          timeout 60 bash -c 'until docker exec test-db pg_isready -q -h 127.0.0.1 -U postgres -d sequoia_test; do sleep 1; done'
+          mise run ci

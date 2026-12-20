@@ -26,7 +26,7 @@ const SERVER: &str = "/app/sequoia-server";
 /// Each client's directory in a release, and the URL path its page is checked at.
 const CLIENT_PAGES: [(&str, &str, &str); 2] = [
     ("client/dist", "/", "/"),
-    ("claims-client/dist", "/claims/new", "/claims-app/"),
+    ("claims-client/dist", "/claims/new/live", "/claims-app/"),
 ];
 /// The public edge refuses requests without a named client.
 const USER_AGENT: &str = "SequoiaMapRelease/1.0 (+https://github.com/OneNoted/sequoia-map)";
@@ -40,7 +40,7 @@ pub fn command(root: &Path, args: &[String]) -> Result<()> {
     )?;
     let git = Git(root.to_path_buf());
     match name.as_str() {
-        "client" => command_client(root, &git, &args),
+        "client" | "ship" => command_client(root, &git, &args, name == "ship"),
         "activate" => command_activate(&args),
         "status" => print_json(&Target::new(&args)?.status()?),
         "rollback" => command_rollback(&args),
@@ -246,34 +246,65 @@ fn build_full_release(root: &Path, bundle: &Path) -> Result<Value> {
     Ok(json!({ "built": CLIENTS.map(|client| format!("{}/dist", client.dir)) }))
 }
 
-fn command_client(root: &Path, git: &Git, args: &Args) -> Result<()> {
+fn current_release(status: &Value) -> Result<&Value> {
+    status["releases"]
+        .as_array()
+        .and_then(|releases| releases.iter().find(|r| r["id"] == status["current"]))
+        .context("the target has no current release")
+}
+
+fn command_client(root: &Path, git: &Git, args: &Args, ship: bool) -> Result<()> {
     ensure!(
-        git.text(&["status", "--porcelain", "--untracked-files=no"])?
-            .is_empty(),
+        !ship
+            || (args.positional.is_empty()
+                && args.value("out").is_none()
+                && args.value("base-release").is_none()),
+        "ship builds HEAD against the current release"
+    );
+    ensure!(
+        git.text(&["status", "--porcelain"])?.is_empty(),
         "commit or stash changes first: a release is built from a commit"
     );
-    require_image_tools(root)?;
     let head = git.resolve("HEAD")?;
+    let backend_key = git.backend_key(&head)?;
     let receipts = Receipts::new(root, "client")?;
-    let scratch = root.join(".data/releases/scratch");
-    if scratch.exists() {
-        fs::remove_dir_all(&scratch)?;
-    }
-    fs::create_dir_all(&scratch)?;
-    let base = if args.has("from-target") {
+    let mut base = args.value("base-release").map(PathBuf::from);
+    let mut live = None;
+    let base_source = if ship || args.has("from-target") {
         let target = Target::new(args)?;
-        let current = target.status()?["current"]
+        let before = receipts.stage("status", || target.status())?;
+        if ship {
+            check_target(&target, &before, &backend_key, args.has("dry-run"))?;
+        }
+        let source = current_release(&before)?["source_commit"]
             .as_str()
-            .context("the target has no current release to build on")?
-            .to_owned();
-        let base = scratch.join("base");
-        fs::create_dir_all(&base)?;
+            .map(str::to_owned);
+        live = Some((target, before));
+        source
+    } else if let Some(base) = &base {
+        serde_json::from_slice::<Value>(&fs::read(base.join("release.json"))?)?["source_commit"]
+            .as_str()
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    require_image_tools(root)?;
+    let (reuse, full_build_reason) = css_only(git, base_source.as_deref(), &head);
+    if reuse && let Some((target, before)) = &live {
+        let current = before["current"]
+            .as_str()
+            .context("missing live release id")?;
+        let path = root.join(".data/releases/scratch/base");
+        if path.exists() {
+            fs::remove_dir_all(&path)?;
+        }
+        fs::create_dir_all(&path)?;
         receipts.stage("fetch-base", || {
-            let archive = target.run(&["export", &current], None)?;
+            let archive = target.run(&["export", current], None)?;
             let mut tar = Command::new("tar")
                 .arg("-x")
                 .arg("-C")
-                .arg(&base)
+                .arg(&path)
                 .stdin(Stdio::piped())
                 .spawn()?;
             tar.stdin.take().context("tar stdin")?.write_all(&archive)?;
@@ -283,10 +314,8 @@ fn command_client(root: &Path, git: &Git, args: &Args) -> Result<()> {
             );
             Ok(json!({ "release": current }))
         })?;
-        Some(base)
-    } else {
-        args.value("base-release").map(PathBuf::from)
-    };
+        base = Some(path);
+    }
     let bundle = args.value("out").map_or_else(
         || root.join(format!(".data/releases/bundle-{}", &head[..12])),
         PathBuf::from,
@@ -294,25 +323,12 @@ fn command_client(root: &Path, git: &Git, args: &Args) -> Result<()> {
     if bundle.exists() {
         fs::remove_dir_all(&bundle)?;
     }
-    let base_source = match &base {
-        Some(base) => {
-            serde_json::from_slice::<Value>(&fs::read(base.join("release.json"))?)?["source_commit"]
-                .as_str()
-                .map(str::to_owned)
-        }
-        None => None,
-    };
-    let (reuse, full_build_reason) = match &base {
-        Some(_) => css_only(git, base_source.as_deref(), &head),
-        None => (false, Some("no base release".into())),
-    };
     let detail = match (&base, reuse) {
         (Some(base), true) => {
             receipts.stage("build-css", || build_css_release(root, base, &bundle))?
         }
         _ => receipts.stage("build-clients", || build_full_release(root, &bundle))?,
     };
-    let backend_key = git.backend_key(&head)?;
     let manifest = json!({
         "source_commit": head,
         "backend_key": backend_key,
@@ -322,6 +338,13 @@ fn command_client(root: &Path, git: &Git, args: &Args) -> Result<()> {
         bundle.join("release.json"),
         serde_json::to_string_pretty(&manifest)? + "\n",
     )?;
+    if ship && let Some((target, before)) = &live {
+        ensure!(
+            git.resolve("HEAD")? == head && git.text(&["status", "--porcelain"])?.is_empty(),
+            "checkout changed during the build"
+        );
+        return activate(target, before, &bundle, &manifest, args.has("dry-run"));
+    }
     let mut result = json!({
         "bundle": bundle,
         "source_commit": head,
@@ -495,8 +518,8 @@ fn verify_served(target: &Target, manifest: &Value, asset_version: Option<&str>)
         let html = String::from_utf8(body)?;
         let references = integrity_references(&html);
         ensure!(
-            client != "client/dist" || !references.is_empty(),
-            "the map page has no integrity-checked assets"
+            !references.is_empty(),
+            "{page} has no integrity-checked assets"
         );
         for (href, integrity) in references {
             let name = format!("{client}/{}", href.strip_prefix(mount).unwrap_or(href));
@@ -527,44 +550,65 @@ fn command_activate(args: &Args) -> Result<()> {
     let target = Target::new(args)?;
     let bundle = PathBuf::from(args.positional.first().context("activate needs a bundle")?);
     let manifest: Value = serde_json::from_slice(&fs::read(bundle.join("release.json"))?)?;
-    let root = crate::repo_root()?;
-    let receipts = Receipts::new(&root, "activate")?;
-    let before = receipts.stage("status", || target.status())?;
-    let expected = before["current"].as_str().unwrap_or("none").to_owned();
+    let before = target.status()?;
+    let dry_run = args.has("dry-run");
+    check_target(
+        &target,
+        &before,
+        manifest["backend_key"]
+            .as_str()
+            .context("missing backend key")?,
+        dry_run,
+    )?;
+    activate(&target, &before, &bundle, &manifest, dry_run)
+}
+
+fn check_target(target: &Target, before: &Value, backend_key: &str, dry_run: bool) -> Result<()> {
     ensure!(
-        before["server_backend_key"] == manifest["backend_key"],
-        "the bundle was built for backend {}; the target runs {}. Deliver this change with a server release.",
-        manifest["backend_key"],
+        before["server_backend_key"] == backend_key,
+        "this build needs backend {backend_key}, but the target runs {}. Build on the live revision or ship the server first.",
         before["server_backend_key"]
     );
-    if args.has("dry-run") {
+    ensure!(
+        dry_run || !target.url.is_empty(),
+        "set SEQUOIA_RELEASE_URL to verify the release"
+    );
+    Ok(())
+}
+
+fn activate(
+    target: &Target,
+    before: &Value,
+    bundle: &Path,
+    manifest: &Value,
+    dry_run: bool,
+) -> Result<()> {
+    let receipts = Receipts::new(&crate::repo_root()?, "activate")?;
+    let expected = before["current"].as_str().unwrap_or("none");
+    if dry_run {
         return print_json(&json!({
             "would_install": bundle,
             "replacing": before["current"],
             "files": manifest["files"].as_object().map_or(0, |files| files.len()),
         }));
     }
-    let archive = bundle_tar(&bundle)?;
+    let archive = bundle_tar(bundle)?;
     let installed = receipts.stage("install", || target.json(&["install"], Some(&archive)))?;
     let release = installed["id"]
         .as_str()
         .context("install returned no id")?
         .to_owned();
     let activation = receipts.stage("activate", || {
-        target.json(&["activate", &release, "--expect", &expected], None)
+        target.json(&["activate", &release, "--expect", expected], None)
     })?;
-    let status = target.status()?;
-    let version = status["releases"]
-        .as_array()
-        .and_then(|releases| {
-            releases
-                .iter()
-                .find(|entry| entry["id"] == release.as_str())
-        })
-        .and_then(|entry| entry["asset_version"].as_str())
-        .map(str::to_owned);
     let checked = match receipts.stage("verify", || {
-        verify_served(&target, &manifest, version.as_deref())
+        let status = target.status()?;
+        ensure!(
+            status["current"] == release,
+            "active release changed during verification"
+        );
+        let version = current_release(&status)?["asset_version"].as_str();
+        verify_served(target, manifest, version)
     }) {
         Ok(checked) => checked,
         Err(error) => {

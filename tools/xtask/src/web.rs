@@ -67,7 +67,7 @@ impl Profile {
     fn dir(self) -> &'static str {
         match self {
             Profile::Dev => "debug",
-            Profile::Release => "release",
+            Profile::Release => "web",
         }
     }
 }
@@ -172,18 +172,8 @@ pub fn compile(root: &Path, clients: &[&Client], profile: Profile) -> Result<()>
         "--target",
         "wasm32-unknown-unknown",
     ]);
-    match profile {
-        Profile::Release => {
-            cargo.arg("--release");
-        }
-        // Leptos's type-erased views: a map edit recompiles in seconds instead of a minute.
-        // Release builds keep the fully typed views.
-        Profile::Dev => {
-            cargo.args([
-                "--config",
-                r#"target.wasm32-unknown-unknown.rustflags=["--cfg","erase_components"]"#,
-            ]);
-        }
+    if profile == Profile::Release {
+        cargo.args(["--profile", profile.dir()]);
     }
     for client in clients {
         cargo.args(["-p", client.package]);
@@ -393,8 +383,6 @@ events.addEventListener("failed", (event) => {{
     )
 }
 
-/// Writes Brotli (quality 11) and gzip (level 9, no timestamp) copies of every compressible
-/// file, so repeated builds of the same bytes produce the same release.
 fn compress(dist: &Path) -> Result<()> {
     let mut files = Vec::new();
     collect_files(dist, &mut files)?;
@@ -424,7 +412,7 @@ fn compress(dist: &Path) -> Result<()> {
 pub fn brotli(data: &[u8]) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     {
-        let mut writer = brotli::CompressorWriter::new(&mut output, 4096, 11, 22);
+        let mut writer = brotli::CompressorWriter::new(&mut output, 4096, 10, 22);
         writer.write_all(data)?;
     }
     Ok(output)
