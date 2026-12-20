@@ -42,8 +42,9 @@ What a save does:
 A failed build leaves the last good version running and shows the error at the bottom
 of the page as well as in `mise run logs`.
 
-Dev WASM is built with Leptos's type-erased views (`--cfg erase_components`), which
-turns a minute-long client rebuild into seconds. Release builds keep the typed views.
+Development and release builds use the same Leptos views with `--cfg erase_components`.
+The `web` profile keeps release optimizations and skips whole-program link-time
+optimization. Local builds reuse incremental compiler output.
 
 Development credentials are public local defaults, not production secrets. Use exported
 variables or the gitignored `mise.local.toml` for anything else, including a different
@@ -70,26 +71,30 @@ release commands live in
 
 ## Checks
 
-Run what the change touches:
+Run `mise run verify` before merging. It compares your checkout with the merge base
+of `origin/main` and includes staged, unstaged and untracked files.
 
 | Change | Check |
 |---|---|
-| Rust, dependencies, or anything unclassified | `mise run verify` before merging; hosted CI runs only `mise run ci` |
-| Stylesheet only (`mise run release:plan` says so) | view it in `mise run dev`, then build it with `mise run release:client` |
-| The repository tool | `mise run lint:tools` and `mise run test:tools` |
-| Workflows or the CI lane script | `mise run lint:ci` and `mise run test:ci` |
+| Map, claims editor, renderer or engine | `mise run ci:client` runs formatting, WASM Clippy and native tests for the four browser crates |
+| Server, shared code, public map assets, dependencies, unknown files, missing base or empty local diff | `mise run verify:all` |
+| Stylesheet only | View it in `mise run dev`. The release step builds the stylesheet. |
+| The repository tool or CI selection rules | `mise run verify:all` |
 | A Dockerfile | qualify the image from a `build-only` Deploy Images run ([deployment](deployment.md#coolify)) |
 
-`mise run verify` runs formatting, Clippy on native, WASM, gateway and tool targets,
+`mise run verify:all` runs formatting, Clippy on native, WASM, gateway and tool targets,
 every test, the CI lane tests and the release client build. The server tests that use
 PostgreSQL read only `TEST_DATABASE_URL`; `mise run test:db` (part of `mise run test`)
 recreates a `sequoia_test` database in this worktree's PostgreSQL for each run unless
 you set `TEST_DATABASE_URL` to another disposable database. Development data is never
 used for tests.
 
-Hosted CI runs `mise run ci`: formatting, Clippy on every target and the server's tests
-against a fresh database. The pull-request run cancels superseded revisions; a change
-that touches only files the checks never read skips them (`scripts/ci-lane.sh`).
+The browser checks skip packaging. `mise run ship` and the image build enforce the
+WASM size budget. To check the release before merging, run `cargo xtask web --release`.
+
+Hosted CI uses the same path rules in `scripts/ci-lane.sh`. Only the full job starts
+PostgreSQL and runs `mise run ci`. A push to main can reuse a successful pull request
+run for the same tree and base when its dependency cache is warm.
 
 ## Rendering diagnostics
 

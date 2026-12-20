@@ -32,7 +32,7 @@ see [configuration](docs/configuration.md).
 ```bash
 mise tasks           # available commands
 mise run fmt         # format every Rust workspace
-mise run verify      # every check: Clippy, all tests, CI lint and the release client build
+mise run verify
 ```
 
 ## Repository layout

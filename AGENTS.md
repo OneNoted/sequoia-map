@@ -1,10 +1,10 @@
 # Working in this repository
 
-`mise run dev` starts this worktree's stack and `mise run stop` stops it. Match the
-check to the change with the table in [docs/development.md](docs/development.md#checks);
-`mise run verify` is the full gate for Rust or unclassified changes, and
-`mise run release:plan` says whether a change is stylesheet-only
-([Client releases](docs/deployment.md#client-releases)).
+`mise run dev` starts this worktree's stack and `mise run stop` stops it.
+`mise run verify` selects [checks](docs/development.md#checks) for the diff from
+`origin/main`, including local edits. Use `mise run verify:all` for the whole workspace.
+For an approved [client release](docs/deployment.md#client-releases), `mise run ship`
+builds once, switches the live clients and checks the public files.
 
 The ingest gateway and `tools/xtask` (client builds, the dev watcher, releases) each have
 their own Cargo workspace and lockfile. Root-level Cargo commands alone do not check them.

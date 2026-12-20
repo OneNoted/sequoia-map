@@ -112,9 +112,10 @@ FROM client-tools AS client-build
 
 ARG CARGO_BUILD_JOBS=2
 ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+ENV CARGO_INCREMENTAL=0
 COPY --from=workspace-deps /app/ /app/
-RUN cargo build --release --locked --target wasm32-unknown-unknown -p sequoia-client -p sequoia-claims-client \
-    && cargo clean --release --locked --target wasm32-unknown-unknown \
+RUN cargo build --profile web --locked --target wasm32-unknown-unknown -p sequoia-client -p sequoia-claims-client \
+    && cargo clean --profile web --locked --target wasm32-unknown-unknown \
        -p sequoia-shared -p sequoia-map-engine -p sequoia-browser-map \
        -p sequoia-client -p sequoia-claims-client
 COPY shared/ shared/
@@ -133,7 +134,6 @@ WORKDIR /app
 RUN cargo build --release --locked --bin sequoia-server \
     && cargo clean --release --locked -p sequoia-server -p sequoia-shared
 COPY shared/ shared/
-COPY wasm/ wasm/
 COPY server/ server/
 # The backend key names the server's source closure. A static client release records the key
 # it was built against and is only activated on a server with the same key;
@@ -147,8 +147,6 @@ RUN cargo build --release --locked --bin sequoia-server && \
 
 ### Stage 3: Runtime
 FROM docker.io/library/debian:bookworm-slim@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8
-
-ARG SOURCE_COMMIT=
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -167,6 +165,7 @@ COPY --from=client-build /app/client/dist /app/client/dist
 COPY --from=client-build /app/claims-client/dist /app/claims-client/dist
 # A named volume mounted here starts with this directory's ownership.
 RUN mkdir -p /srv/client-releases && chown -R sequoia:sequoia /app /srv/client-releases
+ARG SOURCE_COMMIT=
 # The commit the embedded clients were built from, whatever SOURCE_COMMIT a platform sets.
 RUN printf '%s\n' "${SOURCE_COMMIT}" > /app/source-commit
 

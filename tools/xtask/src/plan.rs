@@ -82,6 +82,12 @@ const NOTHING: &[&str] = &[];
 /// First match wins; a trailing `/*` matches everything below. A path no rule names needs
 /// everything.
 const RULES: &[Rule] = &[
+    rule(
+        ".cargo/config.toml",
+        Some(Static::Client),
+        SERVER_IMAGE,
+        false,
+    ),
     rule("client/input.css", Some(Static::Css), SERVER_IMAGE, false),
     rule("client/*", Some(Static::Client), SERVER_IMAGE, false),
     rule("claims-client/*", Some(Static::Client), SERVER_IMAGE, false),
@@ -328,9 +334,11 @@ mod tests {
         let tool = needs(&["tools/xtask/src/release.rs", "tools/xtask/src/watch.rs"]);
         assert!(tool.images.is_empty() && tool.client_release.is_none() && tool.unknown.is_empty());
 
-        let build = needs(&["tools/xtask/src/web.rs"]);
-        assert_eq!(build.client_release, Some(Static::Client));
-        assert!(build.static_release_suffices);
+        for path in ["tools/xtask/src/web.rs", ".cargo/config.toml"] {
+            let build = needs(&[path]);
+            assert_eq!(build.client_release, Some(Static::Client));
+            assert!(build.static_release_suffices);
+        }
     }
 
     #[test]

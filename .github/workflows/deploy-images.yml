@@ -274,6 +274,7 @@ jobs:
         shell: bash
         env:
           IMAGE_KIND: ${{ matrix.image }}
+          SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && inputs.release != 'build-only' }}
         run: |
           set -euo pipefail
           build_args=()
@@ -293,11 +294,15 @@ jobs:
               dockerfile=./ops/caddy/Dockerfile.coolify ;;
             *) echo "Unknown image kind: ${IMAGE_KIND}" >&2; exit 1 ;;
           esac
+          if [ "${SAVE_CACHE}" = true ]; then
+            build_args+=(--cache-to "type=registry,ref=${image}:buildcache-main,mode=max,ignore-error=true")
+          fi
           docker buildx build \
             --platform linux/amd64 \
             --file "${dockerfile}" \
             "${build_args[@]}" \
             --tag "${image}:sha-${GITHUB_SHA}" \
+            --cache-from "type=registry,ref=${image}:buildcache-main" \
             --metadata-file "${RUNNER_TEMP}/build.json" \
             --provenance=false \
             --sbom=false \

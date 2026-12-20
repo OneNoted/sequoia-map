@@ -1,2 +1,11 @@
 [alias]
 xtask = "run --quiet --locked --manifest-path tools/xtask/Cargo.toml --"
+
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "erase_components"]
+
+[profile.web]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
