@@ -1505,6 +1505,11 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
                     }
                     return;
                 }
+                if e.meta_key()
+                    || ((e.ctrl_key() || e.alt_key()) && !e.get_modifier_state("AltGraph"))
+                {
+                    return;
+                }
                 let key = e.key();
                 let target_tag = e
                     .target()
