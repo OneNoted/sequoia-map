@@ -426,9 +426,9 @@ fn StatRow(
     };
 
     view! {
-        <div class="tower-stat" on:wheel=on_wheel>
-            <label class="tower-stat-label" for=id.clone()>{label}</label>
-            <div class="tower-stepper">
+        <div class="tower-stat">
+            <label class="tower-stat-label" for=id.clone() on:wheel=on_wheel>{label}</label>
+            <div class="tower-stepper" on:wheel=on_wheel>
                 <button type="button" aria-label=format!("Lower {label}") on:click=move |_| set(level.get_untracked().saturating_sub(1))>"\u{2212}"</button>
                 <input
                     id=id
