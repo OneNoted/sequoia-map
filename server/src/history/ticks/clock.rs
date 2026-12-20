@@ -133,7 +133,7 @@ impl Clock {
             Some(p) if (slope - p).abs() > PRODUCTION_STEP && points.len() < FIT_LENGTH / 2 => p,
             _ => slope,
         };
-        self.period = Some(period);
+        self.period = Some(period).filter(|p| *p > 0);
         let mut times: Vec<_> = points.iter().map(|(i, time)| time + i * period).collect();
         median(&mut times)
     }
