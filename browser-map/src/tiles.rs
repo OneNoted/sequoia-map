@@ -122,14 +122,21 @@ pub fn fetch_tiles(tiles: RwSignal<Vec<LoadedTile>>, context: TileFetchContext) 
     wasm_bindgen_futures::spawn_local(async move {
         let mut active = FuturesUnordered::new();
         for &(quality, limit) in passes {
+            let mut in_pass = 0;
             for &id in &order {
-                while active.len() >= limit {
-                    active.next().await;
+                while active.len() >= STARTUP_CONCURRENCY || in_pass >= limit {
+                    if active.next().await == Some(quality) {
+                        in_pass -= 1;
+                    }
                 }
                 if tiles.is_disposed() {
                     return;
                 }
-                active.push(load_tile(tiles, id, quality));
+                active.push(async move {
+                    load_tile(tiles, id, quality).await;
+                    quality
+                });
+                in_pass += 1;
             }
         }
         while active.next().await.is_some() {}
