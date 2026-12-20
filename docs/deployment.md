@@ -2,16 +2,32 @@
 
 ## Live releases
 
-A merge to main runs [Deploy Images](../.github/workflows/deploy-images.yml).
-Buildx writes each selected digest to a workflow artifact. The previous successful
-main run supplies unchanged digests from its release artifact. Without that
-baseline the workflow rebuilds all three. It checks the WASM budget and backend
-key, promotes by digest, then uses GitHub's short-lived OIDC identity to attest
-the complete release file. The last step publishes the file and Sigstore bundle
-as labels on `ghcr.io/onenoted/sequoia-map-server:live`. A manual `build-only`
-run can never publish a release.
+For ready pull requests that OneNoted opens from this repository into main,
+[CI](../.github/workflows/ci.yml) runs Rust checks and
+[builds the selected images](../.github/workflows/build-images.yml) in parallel.
+After both succeed, CI checks that the PR is still ready and the head and base
+are unchanged, then squash-merges the checked head. Keep work in draft to
+hold it. Marking it ready starts the checks. If main moves, update the branch
+to check the new base. Outside contributions require a manual merge.
 
-The [timer](../ops/live/map-release.timer) checks the pointer every 30 seconds.
+CI sends a [repository dispatch](https://docs.github.com/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+after merging because a workflow token's push does not start workflows.
+Ordinary pushes to main also start [Deploy Images](../.github/workflows/deploy-images.yml).
+The last successful publication supplies unchanged digests. The selector
+recomputes the required images and reuses checked digests from the merged PR
+only when the Git tree matches. Missing candidates are rebuilt on main.
+The embedded source revision identifies the build commit. The signed release
+identifies the commit on main.
+
+The build checks the WASM budget and backend key. Only the main workflow
+promotes by digest, attests the complete release with GitHub's short-lived
+OIDC identity and publishes it with its Sigstore bundle as labels on
+`ghcr.io/onenoted/sequoia-map-server:live`. A manual `build-only` run cannot
+publish a release. To recover a missed dispatch, run Deploy Images on main
+with `promote`.
+
+The [timer](../ops/live/map-release.timer) checks the pointer 10 seconds after
+the last sync finishes.
 The host reads only registry metadata before verifying the file with
 [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify).
 It requires GitHub-hosted provenance for `OneNoted/sequoia-map`, the exact
@@ -263,25 +279,43 @@ probe removes test containers, registry images and volumes on exit.
 
 ## Client releases
 
-Both browser clients can change without rebuilding or restarting a service. The
-server serves them from immutable releases in the `client-releases` volume
-(`SEQUOIA_CLIENT_RELEASES`), and `cargo xtask release` publishes them:
+For an approved browser change, run `mise run ship` in a clean checkout. The command
+builds both clients, installs them in the `client-releases` volume, checks the public
+files and rolls back a failed switch. The API and database stay online.
+
+Set `SEQUOIA_RELEASE_EXEC` to the command prefix that runs the server CLI in the
+container, such as `ssh <host> docker exec -i <server container>`. Set
+`SEQUOIA_RELEASE_URL` to the public base URL. Use `mise run ship -- --dry-run` to
+build and check compatibility without publishing.
+
+The command records the current release before building. It refuses to overwrite a
+concurrent activation. If the backend keys differ, it stops before compiling.
+Use `mise run release:status` to find the current release's `source_commit`. For a
+client-only backport, branch from that commit and cherry-pick the browser fix.
+If the branch predates `ship`, bring over the build tools first. Check that the
+tool versions still match the branch's Dockerfile and Cargo.lock.
 
 ```bash
-mise run release:plan                         # what a change needs, from its paths
-mise run release:client -- --from-target      # build a release on the live one
+git restore --source=origin/main --staged --worktree -- .cargo/config.toml tools/xtask mise.toml scripts/ci-lane.sh scripts/test-ci-lane.sh
+git commit -m "Use the faster build on the deployed client revision"
+```
+
+For changes that require a new backend, release the server first.
+The automatic publication workflow needs the [one-time cutover](#one-time-production-cutover)
+before the host can pick up published images.
+
+Use the individual steps to inspect or reuse a bundle.
+
+```bash
+mise run release:plan
+mise run release:client -- --from-target
 mise run release:activate -- <bundle> --dry-run
-mise run release:activate -- <bundle>         # install, switch, check, or roll back
+mise run release:activate -- <bundle>
 mise run release:status
 mise run release:rollback
 ```
 
-`SEQUOIA_RELEASE_EXEC` is the command prefix that runs a command in the server
-container, such as `ssh <host> docker exec -i <server container>`.
-`SEQUOIA_RELEASE_URL` is the public URL the activation checks. Every stage
-appends a timed receipt to `.data/releases/receipts.jsonl`.
-
-What each part guarantees:
+Check stage times in `.data/releases/receipts.jsonl`.
 
 - **Stylesheet changes reuse the live release.** When a change since the live
   release's commit is only `client/input.css` (plus paths that need nothing,

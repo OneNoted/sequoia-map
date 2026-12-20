@@ -18,6 +18,7 @@ const USAGE: &str = "usage:
   xtask watch                             rebuild on change and reload browsers (dev daemon)
   xtask release plan [--base REV] [--head REV]
   xtask release key [--commit REV]
+  xtask release ship [--dry-run]
   xtask release client [--base-release DIR | --from-target] [--out DIR]
   xtask release activate BUNDLE [--dry-run]
   xtask release status

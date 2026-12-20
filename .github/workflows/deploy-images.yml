@@ -3,6 +3,8 @@ name: Deploy Images
 on:
   push:
     branches: ["main"]
+  repository_dispatch:
+    types: [map-merged]
   workflow_dispatch:
     inputs:
       release:
@@ -23,322 +25,23 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   SERVER_IMAGE: ghcr.io/onenoted/sequoia-map-server
-  INGEST_IMAGE: ghcr.io/onenoted/sequoia-map-ingest
-  EDGE_IMAGE: ghcr.io/onenoted/sequoia-map-edge
 
 jobs:
-  changes:
-    # A build-only run may build any ref's candidates; only main is ever promoted.
+  images:
     if: github.repository == 'OneNoted/sequoia-map' && (github.ref == 'refs/heads/main' || inputs.release == 'build-only')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    uses: $/.github/workflows/build-images.yml
     permissions:
-      contents: read
       actions: read
-    outputs:
-      server: ${{ steps.filter.outputs.server }}
-      ingest: ${{ steps.filter.outputs.ingest }}
-      edge: ${{ steps.filter.outputs.edge }}
-      deploy: ${{ steps.filter.outputs.deploy }}
-      matrix: ${{ steps.filter.outputs.matrix }}
-      backend_key: ${{ steps.key.outputs.backend_key }}
-      baseline: ${{ steps.filter.outputs.baseline }}
-    steps:
-      - name: Checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          git init .
-          if git remote get-url origin >/dev/null 2>&1; then
-            git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          else
-            git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          fi
-          git fetch --no-tags --prune origin "+${GITHUB_REF}:refs/remotes/origin/workflow-checkout"
-          git checkout --force "${GITHUB_SHA}"
-          git clean -ffdx
-
-      # The repository tool owns the release input closure; release:plan reports the same plan.
-      # Without its default `web` feature it is four small crates: a cold build takes seconds.
-      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
-        with:
-          version: 2026.10.17
-          install_args: rust
-          cache: false
-
-      - name: Build The Release Selector
-        env:
-          MISE_TASK_RUN_AUTO_INSTALL: "false"
-        run: |
-          cargo build --locked --manifest-path tools/xtask/Cargo.toml --no-default-features
-          echo "SELECTOR=${GITHUB_WORKSPACE}/tools/xtask/target/debug/xtask" >> "${GITHUB_ENV}"
-
-      - name: Record The Backend Key
-        id: key
-        run: echo "backend_key=$("${SELECTOR}" release key --commit "${GITHUB_SHA}")" >> "${GITHUB_OUTPUT}"
-
-      - name: Detect Deploy-Relevant Changes
-        id: filter
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          AFTER_SHA: ${{ github.sha }}
-          CURRENT_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -euo pipefail
-
-          emit_selection() {
-            local server="$1" ingest="$2" edge="$3" deploy=false matrix
-            for selected in "${server}" "${ingest}" "${edge}"; do
-              case "${selected}" in
-                true) deploy=true ;;
-                false) ;;
-                *) echo "Invalid image selection: ${selected}" >&2; exit 1 ;;
-              esac
-            done
-            matrix="$(jq -cn --argjson server "${server}" --argjson ingest "${ingest}" --argjson edge "${edge}" \
-              '{image: [if $server then "server" else empty end, if $ingest then "ingest" else empty end, if $edge then "edge" else empty end]}')"
-            {
-              echo "server=${server}"
-              echo "ingest=${ingest}"
-              echo "edge=${edge}"
-              echo "deploy=${deploy}"
-              echo "matrix=${matrix}"
-            } >> "${GITHUB_OUTPUT}"
-          }
-
-          emit_all() {
-            echo "Building all images: no reliable deployment baseline or input closure."
-            emit_selection true true true
-          }
-
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            emit_all
-            exit 0
-          fi
-
-          if ! recent_runs="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy-images.yml/runs" \
-            -f branch=main -F per_page=20 --jq '.workflow_runs[] | [.id, .head_sha, (.conclusion // "pending")] | @tsv')"; then
-            emit_all
-            exit 0
-          fi
-          before=""
-          while IFS=$'\t' read -r run_id run_sha conclusion; do
-            if ! [[ "${run_id}" =~ ^[0-9]+$ && "${run_sha}" =~ ^[0-9a-f]{40}$ ]]; then
-              emit_all
-              exit 0
-            fi
-            if [ "${run_id}" = "${CURRENT_RUN_ID}" ]; then
-              continue
-            fi
-            if [ "${conclusion}" != success ]; then
-              emit_all
-              exit 0
-            fi
-            if ! published="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" \
-              -f filter=latest -F per_page=100 \
-              --jq 'if .total_count != (.jobs | length) then error("Incomplete workflow job list") else [.jobs[] | select(.name == "Publish Live Release")] | length == 1 and .[0].conclusion == "success" end')"; then
-              emit_all
-              exit 0
-            fi
-            case "${published}" in
-              true) before="${run_sha}"; break ;;
-              false) ;;
-              *) emit_all; exit 0 ;;
-            esac
-          done <<< "${recent_runs}"
-          if [ -z "${before}" ]; then
-            emit_all
-            exit 0
-          fi
-          if ! gh run download "${run_id}" --name live-release --dir "${RUNNER_TEMP}/baseline" ||
-             ! baseline="$(jq -ce --arg sha "${before}" 'select(.commit == $sha) | .images' "${RUNNER_TEMP}/baseline/release.json")"; then
-            emit_all
-            exit 0
-          fi
-          echo "baseline=${baseline}" >> "${GITHUB_OUTPUT}"
-          if ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
-            if ! git fetch --no-tags origin "${before}"; then
-              emit_all
-              exit 0
-            fi
-          fi
-          if ! git merge-base --is-ancestor "${before}" "${AFTER_SHA}"; then
-            emit_all
-            exit 0
-          fi
-          if ! plan="$("${SELECTOR}" release plan --base "${before}" --head "${AFTER_SHA}")"; then
-            emit_all
-            exit 0
-          fi
-          echo "Selecting image changes since successful workflow head ${before}."
-          jq -c '{paths: (.paths | length), unknown, client_release, images, static_release_suffices}' <<< "${plan}"
-          selected() { jq -r --arg image "$1" '.images | index($image) != null' <<< "${plan}"; }
-          emit_selection "$(selected server)" "$(selected ingest)" "$(selected edge)"
-
-      - name: Describe A Build-Only Run
-        if: inputs.release == 'build-only'
-        shell: bash
-        env:
-          MATRIX_JSON: ${{ steps.filter.outputs.matrix }}
-        run: |
-          set -euo pipefail
-          images="$(jq -r '.image | join(", ")' <<< "${MATRIX_JSON}")"
-          echo "::notice title=Build-only run::Builds and pushes ${images} as sha-${GITHUB_SHA} candidates. No main tag or live release is published, so this run never becomes a promotion baseline."
-
-      - name: Validate Image Selection
-        shell: bash
-        env:
-          SERVER_SELECTED: ${{ steps.filter.outputs.server }}
-          INGEST_SELECTED: ${{ steps.filter.outputs.ingest }}
-          EDGE_SELECTED: ${{ steps.filter.outputs.edge }}
-          DEPLOY_SELECTED: ${{ steps.filter.outputs.deploy }}
-          MATRIX_JSON: ${{ steps.filter.outputs.matrix }}
-        run: |
-          set -euo pipefail
-          for selected in "${SERVER_SELECTED}" "${INGEST_SELECTED}" "${EDGE_SELECTED}" "${DEPLOY_SELECTED}"; do
-            case "${selected}" in
-              true|false) ;;
-              *) echo "Missing or invalid deployment selection." >&2; exit 1 ;;
-            esac
-          done
-          jq -e --argjson server "${SERVER_SELECTED}" --argjson ingest "${INGEST_SELECTED}" --argjson edge "${EDGE_SELECTED}" \
-            --argjson deploy "${DEPLOY_SELECTED}" \
-            '. == {image: [if $server then "server" else empty end, if $ingest then "ingest" else empty end, if $edge then "edge" else empty end]} and ((.image | length > 0) == $deploy)' \
-            <<< "${MATRIX_JSON}" >/dev/null
-
-  build-images:
-    name: Build ${{ matrix.image }} Image
-    needs: changes
-    if: >-
-      always() && !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.deploy == 'true'
-    # The server image compiles the release API and both WASM clients; ingest and edge are small.
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
-    steps:
-      - name: Checkout
-        shell: bash
-        run: |
-          set -euo pipefail
-          git init .
-          if git remote get-url origin >/dev/null 2>&1; then
-            git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          else
-            git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
-          fi
-          git fetch --no-tags --prune origin "+${GITHUB_REF}:refs/remotes/origin/workflow-checkout"
-          git checkout --force "${GITHUB_SHA}"
-          git clean -ffdx
-
-      - name: Set Up Buildx
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker buildx create --name sequoia-builder --use || docker buildx use sequoia-builder
-          docker buildx inspect --bootstrap
-
-      - name: Log In To GHCR
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "${GHCR_TOKEN}" | docker login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
-
-      - name: Prepare Client Build Tool Archives
-        if: matrix.image == 'server'
-        env:
-          TAILWINDCSS_VERSION: 4.2.0
-          TAILWINDCSS_LINUX_X64_SHA256: 8f65e2d21c675f1e8d265219979d17d10634c1f553a2f583265b7edb28726432
-        run: |
-          mkdir -p .ci/binaryen
-          mkdir -p .ci/tailwindcss
-          curl --proto '=https' --tlsv1.2 --http1.1 --retry 8 --retry-delay 2 --retry-all-errors --connect-timeout 20 --max-time 120 --speed-limit 1024 --speed-time 30 -fsSLo .ci/binaryen/binaryen.tar.gz \
-            https://github.com/WebAssembly/binaryen/releases/download/version_126/binaryen-version_126-x86_64-linux.tar.gz
-          curl --proto '=https' --tlsv1.2 --http1.1 --retry 8 --retry-delay 2 --retry-all-errors --connect-timeout 20 --max-time 60 -fsSLo .ci/binaryen/binaryen.tar.gz.sha256 \
-            https://github.com/WebAssembly/binaryen/releases/download/version_126/binaryen-version_126-x86_64-linux.tar.gz.sha256
-          EXPECTED_SHA="$(awk '{print $1}' .ci/binaryen/binaryen.tar.gz.sha256)"
-          echo "${EXPECTED_SHA}  .ci/binaryen/binaryen.tar.gz" | sha256sum -c -
-          curl --proto '=https' --tlsv1.2 --http1.1 --retry 8 --retry-delay 2 --retry-all-errors --connect-timeout 20 --max-time 120 --speed-limit 1024 --speed-time 30 -fsSLo .ci/tailwindcss/tailwindcss \
-            "https://github.com/tailwindlabs/tailwindcss/releases/download/v${TAILWINDCSS_VERSION}/tailwindcss-linux-x64"
-          echo "${TAILWINDCSS_LINUX_X64_SHA256}" > .ci/tailwindcss/tailwindcss.sha256
-          echo "${TAILWINDCSS_LINUX_X64_SHA256}  .ci/tailwindcss/tailwindcss" | sha256sum -c -
-
-      - name: Build And Push Candidate Image
-        shell: bash
-        env:
-          IMAGE_KIND: ${{ matrix.image }}
-        run: |
-          set -euo pipefail
-          build_args=()
-          case "${IMAGE_KIND}" in
-            server)
-              image="${SERVER_IMAGE}"
-              dockerfile=./Dockerfile
-              # The Dockerfile's two Cargo jobs per concurrent native and WASM stage fit the
-              # 4-vCPU standard runner. A fixed value keeps the dependency layers' cache key
-              # stable across runner sizes.
-              build_args+=(--build-arg "SOURCE_COMMIT=${GITHUB_SHA}") ;;
-            ingest)
-              image="${INGEST_IMAGE}"
-              dockerfile=./services/sequoia-ingest/Dockerfile ;;
-            edge)
-              image="${EDGE_IMAGE}"
-              dockerfile=./ops/caddy/Dockerfile.coolify ;;
-            *) echo "Unknown image kind: ${IMAGE_KIND}" >&2; exit 1 ;;
-          esac
-          docker buildx build \
-            --platform linux/amd64 \
-            --file "${dockerfile}" \
-            "${build_args[@]}" \
-            --tag "${image}:sha-${GITHUB_SHA}" \
-            --metadata-file "${RUNNER_TEMP}/build.json" \
-            --provenance=false \
-            --sbom=false \
-            --push \
-            .
-          jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "${RUNNER_TEMP}/build.json" > "${IMAGE_KIND}.digest"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: digest-${{ matrix.image }}
-          path: ${{ matrix.image }}.digest
-          if-no-files-found: error
-          overwrite: true
-
-      # The image build already failed on an over-budget map client. The backend key that
-      # static client releases are checked against must be this commit's.
-      - name: Check The Published Server Image
-        if: matrix.image == 'server'
-        env:
-          SOURCE_KEY: ${{ needs.changes.outputs.backend_key }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          digest="$(cat server.digest)"
-          docker pull --quiet "${SERVER_IMAGE}@${digest}" >/dev/null
-          container="$(docker create "${SERVER_IMAGE}@${digest}")"
-          docker cp "${container}:/app/backend-key" "${RUNNER_TEMP}/backend-key"
-          docker rm "${container}" >/dev/null
-          image_key="$(tr -d '[:space:]' < "${RUNNER_TEMP}/backend-key")"
-          if [ -z "${SOURCE_KEY}" ] || [ "${image_key}" != "${SOURCE_KEY}" ]; then
-            echo "::error title=Backend key mismatch::The image records ${image_key}; the selector computes '${SOURCE_KEY}' for ${GITHUB_SHA}." >&2
-            exit 1
-          fi
-          echo "Backend key ${image_key} matches the source."
+      pull-requests: read
+    with:
+      build_only: ${{ inputs.release == 'build-only' }}
 
   publish-and-deploy:
     name: Publish Live Release
-    needs: [changes, build-images]
-    # Missing selections or failed prerequisites must produce a failed promotion gate. A
-    # build-only run never gets here, so it is never a promotion baseline for later runs.
-    if: always() && !cancelled() && inputs.release != 'build-only' && github.repository == 'OneNoted/sequoia-map' && github.ref == 'refs/heads/main' && (needs.changes.result != 'success' || needs.changes.outputs.deploy != 'false')
+    needs: images
+    if: github.ref == 'refs/heads/main' && inputs.release != 'build-only' && needs.images.outputs.matrix != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -351,36 +54,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Require Successful Selected Builds
-        shell: bash
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          BUILDS_RESULT: ${{ needs.build-images.result }}
-          SERVER_SELECTED: ${{ needs.changes.outputs.server }}
-          INGEST_SELECTED: ${{ needs.changes.outputs.ingest }}
-          EDGE_SELECTED: ${{ needs.changes.outputs.edge }}
-          DEPLOY_SELECTED: ${{ needs.changes.outputs.deploy }}
-          MATRIX_JSON: ${{ needs.changes.outputs.matrix }}
-        run: |
-          set -euo pipefail
-          if [ "${CHANGES_RESULT}" != success ] || [ "${BUILDS_RESULT}" != success ]; then
-            echo "Deployment prerequisites were not all successful." >&2
-            exit 1
-          fi
-          if [ "${DEPLOY_SELECTED}" != true ]; then
-            echo "Missing or invalid deployment selection." >&2
-            exit 1
-          fi
-          for selected in "${SERVER_SELECTED}" "${INGEST_SELECTED}" "${EDGE_SELECTED}"; do
-            case "${selected}" in
-              true|false) ;;
-              *) echo "Missing or invalid image selection." >&2; exit 1 ;;
-            esac
-          done
-          jq -e --argjson server "${SERVER_SELECTED}" --argjson ingest "${INGEST_SELECTED}" --argjson edge "${EDGE_SELECTED}" \
-            '. == {image: [if $server then "server" else empty end, if $ingest then "ingest" else empty end, if $edge then "edge" else empty end]} and (.image | length > 0)' \
-            <<< "${MATRIX_JSON}" >/dev/null
-
       - name: Log In To GHCR
         env:
           GHCR_TOKEN: ${{ github.token }}
@@ -390,6 +63,7 @@ jobs:
           echo "${GHCR_TOKEN}" | docker login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.images.outputs.prebuilt == '{}'
         with:
           pattern: digest-*
           merge-multiple: true
@@ -398,25 +72,22 @@ jobs:
       - name: Resolve And Promote Current Main Candidate
         shell: bash
         env:
-          SERVER_SELECTED: ${{ needs.changes.outputs.server }}
-          INGEST_SELECTED: ${{ needs.changes.outputs.ingest }}
-          EDGE_SELECTED: ${{ needs.changes.outputs.edge }}
+          MATRIX_JSON: ${{ needs.images.outputs.matrix }}
+          PREBUILT: ${{ needs.images.outputs.prebuilt }}
         run: |
           set -euo pipefail
+          jq -e 'length > 0 and (. - ["server","ingest","edge"] == [])' <<< "$MATRIX_JSON" >/dev/null
+          mkdir -p digests
           images=()
           digests=()
-          for kind in server ingest edge; do
-            case "${kind}" in
-              server) selected="${SERVER_SELECTED}"; image="${SERVER_IMAGE}" ;;
-              ingest) selected="${INGEST_SELECTED}"; image="${INGEST_IMAGE}" ;;
-              edge) selected="${EDGE_SELECTED}"; image="${EDGE_IMAGE}" ;;
-            esac
-            if [ "${selected}" = true ]; then
-              digest="$(cat "digests/${kind}.digest")"
-              [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
-              images+=("${image}")
-              digests+=("${digest}")
+          for kind in $(jq -r '.[]' <<< "$MATRIX_JSON"); do
+            if [ "$PREBUILT" != '{}' ]; then
+              jq -er --arg kind "$kind" '.[$kind]' <<< "$PREBUILT" > "digests/$kind.digest"
             fi
+            digest="$(cat "digests/$kind.digest")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            images+=("ghcr.io/onenoted/sequoia-map-$kind")
+            digests+=("$digest")
           done
 
           # Resolve every selected image before any mutable production tag changes.
@@ -426,27 +97,36 @@ jobs:
             echo "Refusing superseded candidate ${GITHUB_SHA}; main is ${current_head}." >&2
             exit 1
           fi
-          for index in "${!images[@]}"; do
-            image="${images[index]}"
-            digest="${digests[index]}"
+          promote() {
+            local image="$1" digest="$2" promoted_digest
             docker buildx imagetools create --prefer-index=false --tag "${image}:main" "${image}@${digest}"
             promoted_digest="$(docker buildx imagetools inspect "${image}:main" --format '{{json .Manifest}}' \
               | jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')"
             if [ "${promoted_digest}" != "${digest}" ]; then
               echo "Production tag readback did not match candidate digest for ${image}." >&2
-              exit 1
+              return 1
             fi
+          }
+          pushes=()
+          for index in "${!images[@]}"; do
+            promote "${images[index]}" "${digests[index]}" &
+            pushes+=("$!")
           done
+          failed=0
+          for pid in "${pushes[@]}"; do
+            wait "$pid" || failed=1
+          done
+          exit "$failed"
 
       - name: Assemble The Release
         env:
-          BASELINE: ${{ needs.changes.outputs.baseline }}
-          MATRIX_JSON: ${{ needs.changes.outputs.matrix }}
+          BASELINE: ${{ needs.images.outputs.baseline }}
+          MATRIX_JSON: ${{ needs.images.outputs.matrix }}
         run: |
           set -euo pipefail
           images="${BASELINE}"
           if [ -z "${images}" ]; then images='{}'; fi
-          for kind in $(jq -r '.image[]' <<< "${MATRIX_JSON}"); do
+          for kind in $(jq -r '.[]' <<< "${MATRIX_JSON}"); do
             digest="$(cat "digests/${kind}.digest")"
             images="$(jq -c --arg key "${kind}" --arg ref "ghcr.io/onenoted/sequoia-map-${kind}@${digest}" '.[$key]=$ref' <<< "${images}")"
           done

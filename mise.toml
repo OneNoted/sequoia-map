@@ -172,6 +172,10 @@ run = "cargo xtask release plan"
 description = "Build a client release bundle, reusing the base release when only CSS changed"
 run = "cargo xtask release client"
 
+[tasks.ship]
+description = "Build, activate and check both browser clients on a compatible server"
+run = "cargo xtask release ship"
+
 [tasks."release:activate"]
 description = "Install, activate and check a client release bundle on SEQUOIA_RELEASE_EXEC"
 run = "cargo xtask release activate"
@@ -208,13 +212,21 @@ run = "bash ops/coolify/tofu.sh apply"
 description = "Lint the workflows and CI scripts"
 run = [
   "actionlint",
-  "shellcheck scripts/ci-lane.sh scripts/test-ci-lane.sh",
+  "shellcheck scripts/ci-lane.sh scripts/test-ci-lane.sh ops/live/select.sh",
   "zizmor --offline --no-progress .github/workflows",
 ]
 
 [tasks."test:ci"]
 description = "Test the hosted CI lane selection"
 run = "bash scripts/test-ci-lane.sh"
+
+[tasks."ci:client"]
+description = "Check the browser clients, renderer and map engine"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --locked -p sequoia-client -p sequoia-claims-client -p sequoia-browser-map -p sequoia-map-engine --target wasm32-unknown-unknown -- -D warnings",
+  "cargo test --locked -p sequoia-client -p sequoia-claims-client -p sequoia-browser-map -p sequoia-map-engine",
+]
 
 [tasks.ci]
 description = "Run the hosted CI checks: formatting, Clippy and the PostgreSQL tests"
@@ -226,6 +238,17 @@ run = [
 ]
 
 [tasks.verify]
+description = "Check local changes against origin/main"
+run = '''
+set -eu
+case "$(EVENT=local bash scripts/ci-lane.sh)" in
+  lane=client*) exec mise run ci:client ;;
+  lane=docs*) git diff --check origin/main ;;
+  *) exec mise run verify:all ;;
+esac
+'''
+
+[tasks."verify:all"]
 description = "Run every check: formatting, Clippy, all tests, CI selection and the release builds"
 run = [
   { task = "lint:ci" },
