@@ -1,10 +1,8 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use std::cell::{Cell, RefCell};
-use std::collections::{HashSet, VecDeque};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use js_sys::Reflect;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -13,19 +11,15 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Blob, Response};
 
 use sequoia_map_engine::viewport::Viewport;
-use sequoia_shared::MAP_TILES;
+use sequoia_shared::{MAP_TILES, MapTile};
 
 use crate::assets::versioned_app_asset_url;
 
-const HQ_CONCURRENCY: usize = 6;
-const LQ_CONCURRENCY: usize = 6;
+const STARTUP_CONCURRENCY: usize = 6;
 const HQ_UPGRADE_CONCURRENCY: usize = 2;
 const NEAR_PREFETCH_PADDING_WORLD: f64 = 1024.0;
 
-type IdleCallback = Rc<dyn Fn()>;
-type SharedIdleCallback = Rc<RefCell<Option<IdleCallback>>>;
 type WorldBounds = (f64, f64, f64, f64);
-type SharedRequestedJobs = Rc<RefCell<HashSet<(usize, TileQuality)>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TileQuality {
@@ -93,19 +87,8 @@ pub(crate) fn tile_world_bounds(tiles: &[LoadedTile]) -> Option<(f64, f64, f64, 
     })
 }
 
-#[derive(Clone, Copy)]
-struct LoadJob {
-    id: usize,
-    filename: &'static str,
-    quality: TileQuality,
-    x1: i32,
-    z1: i32,
-    x2: i32,
-    z2: i32,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StartupTileMode {
+enum StartupTileMode {
     LowOnly,
     HighOnly,
     ProgressiveLowToHigh,
@@ -117,105 +100,40 @@ fn select_startup_tile_mode(
     downlink_mbps: f64,
 ) -> StartupTileMode {
     if save_data {
-        return StartupTileMode::LowOnly;
+        StartupTileMode::LowOnly
+    } else if effective_type == Some("4g") && downlink_mbps >= 8.0 {
+        StartupTileMode::HighOnly
+    } else {
+        StartupTileMode::ProgressiveLowToHigh
     }
+}
 
-    match effective_type {
-        Some("slow-2g" | "2g" | "3g") => StartupTileMode::LowOnly,
-        Some("4g") => {
-            if downlink_mbps >= 8.0 {
-                StartupTileMode::HighOnly
-            } else {
-                StartupTileMode::ProgressiveLowToHigh
+pub fn fetch_tiles(tiles: RwSignal<Vec<LoadedTile>>, context: TileFetchContext) {
+    tiles.set(Vec::new());
+    let passes: &[(TileQuality, usize)] = match detect_startup_tile_mode() {
+        StartupTileMode::LowOnly => &[(TileQuality::Low, STARTUP_CONCURRENCY)],
+        StartupTileMode::HighOnly => &[(TileQuality::High, STARTUP_CONCURRENCY)],
+        StartupTileMode::ProgressiveLowToHigh => &[
+            (TileQuality::Low, STARTUP_CONCURRENCY),
+            (TileQuality::High, HQ_UPGRADE_CONCURRENCY),
+        ],
+    };
+    let order = tile_order(&context);
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut active = FuturesUnordered::new();
+        for &(quality, limit) in passes {
+            for &id in &order {
+                while active.len() >= limit {
+                    active.next().await;
+                }
+                if tiles.is_disposed() {
+                    return;
+                }
+                active.push(load_tile(tiles, id, quality));
             }
         }
-        // If NetworkInformation is unavailable or unknown, avoid getting stuck in
-        // low-res tiles forever: start low and upgrade to high in background.
-        _ => StartupTileMode::ProgressiveLowToHigh,
-    }
-}
-
-struct LoadPhase {
-    jobs: VecDeque<LoadJob>,
-    max_concurrency: usize,
-}
-
-#[derive(Default)]
-struct JobBuckets {
-    visible: Vec<LoadJob>,
-    near_visible: Vec<LoadJob>,
-    far: Vec<LoadJob>,
-}
-
-/// Load local map tile images from static assets.
-pub fn fetch_tiles(tiles_signal: RwSignal<Vec<LoadedTile>>, context: TileFetchContext) {
-    tiles_signal.set(Vec::new());
-
-    let startup_mode = detect_startup_tile_mode();
-    let low_jobs = make_job_buckets(TileQuality::Low, &context);
-    let high_jobs = make_job_buckets(TileQuality::High, &context);
-    let phases = match startup_mode {
-        StartupTileMode::LowOnly => vec![
-            LoadPhase {
-                jobs: low_jobs.visible.into(),
-                max_concurrency: LQ_CONCURRENCY,
-            },
-            LoadPhase {
-                jobs: low_jobs.near_visible.into(),
-                max_concurrency: LQ_CONCURRENCY,
-            },
-            LoadPhase {
-                jobs: low_jobs.far.into(),
-                max_concurrency: LQ_CONCURRENCY,
-            },
-        ],
-        StartupTileMode::HighOnly => {
-            vec![
-                LoadPhase {
-                    jobs: high_jobs.visible.into(),
-                    max_concurrency: HQ_CONCURRENCY,
-                },
-                LoadPhase {
-                    jobs: high_jobs.near_visible.into(),
-                    max_concurrency: HQ_CONCURRENCY,
-                },
-                LoadPhase {
-                    jobs: high_jobs.far.into(),
-                    max_concurrency: HQ_CONCURRENCY,
-                },
-            ]
-        }
-        StartupTileMode::ProgressiveLowToHigh => {
-            vec![
-                LoadPhase {
-                    jobs: low_jobs.visible.into(),
-                    max_concurrency: LQ_CONCURRENCY,
-                },
-                LoadPhase {
-                    jobs: low_jobs.near_visible.into(),
-                    max_concurrency: LQ_CONCURRENCY,
-                },
-                LoadPhase {
-                    jobs: low_jobs.far.into(),
-                    max_concurrency: LQ_CONCURRENCY,
-                },
-                LoadPhase {
-                    jobs: high_jobs.visible.into(),
-                    max_concurrency: HQ_UPGRADE_CONCURRENCY,
-                },
-                LoadPhase {
-                    jobs: high_jobs.near_visible.into(),
-                    max_concurrency: HQ_UPGRADE_CONCURRENCY,
-                },
-                LoadPhase {
-                    jobs: high_jobs.far.into(),
-                    max_concurrency: HQ_UPGRADE_CONCURRENCY,
-                },
-            ]
-        }
-    };
-
-    start_phased_queues(tiles_signal, phases);
+        while active.next().await.is_some() {}
+    });
 }
 
 fn detect_startup_tile_mode() -> StartupTileMode {
@@ -234,9 +152,6 @@ fn detect_startup_tile_mode() -> StartupTileMode {
         .ok()
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    if save_data {
-        return StartupTileMode::LowOnly;
-    }
 
     let effective_type = Reflect::get(&connection, &JsValue::from_str("effectiveType"))
         .ok()
@@ -251,107 +166,34 @@ fn detect_startup_tile_mode() -> StartupTileMode {
     select_startup_tile_mode(save_data, effective_type.as_deref(), downlink_mbps)
 }
 
-fn start_phased_queues(tiles_signal: RwSignal<Vec<LoadedTile>>, phases: Vec<LoadPhase>) {
-    let phases: VecDeque<_> = phases
-        .into_iter()
-        .filter(|phase| !phase.jobs.is_empty())
-        .collect();
-    if phases.is_empty() {
-        return;
-    }
-    let phase_queue = Rc::new(RefCell::new(phases));
-    let requested_jobs: SharedRequestedJobs = Rc::new(RefCell::new(HashSet::new()));
-    start_next_phase(tiles_signal, phase_queue, requested_jobs);
-}
-
-fn start_next_phase(
-    tiles_signal: RwSignal<Vec<LoadedTile>>,
-    phase_queue: Rc<RefCell<VecDeque<LoadPhase>>>,
-    requested_jobs: SharedRequestedJobs,
-) {
-    let Some(phase) = phase_queue.borrow_mut().pop_front() else {
-        return;
+fn tile_order(context: &TileFetchContext) -> Vec<usize> {
+    let view = context.viewport_bounds();
+    let near = expand_bounds(view, NEAR_PREFETCH_PADDING_WORLD);
+    let center = bounds_center(view);
+    let priority = |id: usize| {
+        let tile = &MAP_TILES[id];
+        let point = bounds_center(job_bounds(tile));
+        let distance = distance_sq_to_point(point, center);
+        if intersects_bounds(tile, view) {
+            (0, 0.0, distance)
+        } else {
+            let group = if intersects_bounds(tile, near) { 1 } else { 2 };
+            (group, distance_sq_to_bounds(point, view), distance)
+        }
     };
-
-    let phase_queue_next = phase_queue.clone();
-    let requested_jobs_next = requested_jobs.clone();
-    let on_idle: IdleCallback = Rc::new(move || {
-        start_next_phase(
-            tiles_signal,
-            phase_queue_next.clone(),
-            requested_jobs_next.clone(),
-        );
+    let mut ids: Vec<_> = (0..MAP_TILES.len()).collect();
+    ids.sort_by(|&a, &b| {
+        let (group, edge, center) = priority(a);
+        let other = priority(b);
+        group
+            .cmp(&other.0)
+            .then_with(|| edge.total_cmp(&other.1))
+            .then_with(|| center.total_cmp(&other.2))
     });
-
-    start_queue(
-        tiles_signal,
-        phase.jobs,
-        phase.max_concurrency,
-        Some(on_idle),
-        requested_jobs,
-    );
+    ids
 }
 
-fn make_job_buckets(quality: TileQuality, context: &TileFetchContext) -> JobBuckets {
-    let mut buckets = JobBuckets::default();
-    let viewport_bounds = context.viewport_bounds();
-    let near_bounds = expand_bounds(viewport_bounds, NEAR_PREFETCH_PADDING_WORLD);
-    let viewport_center = bounds_center(viewport_bounds);
-
-    let mut jobs: Vec<_> = MAP_TILES
-        .iter()
-        .enumerate()
-        .map(|(id, tile)| LoadJob {
-            id,
-            filename: tile.file,
-            quality,
-            x1: tile.x1,
-            z1: tile.z1,
-            x2: tile.x2,
-            z2: tile.z2,
-        })
-        .collect();
-
-    for job in jobs.drain(..) {
-        if intersects_bounds(&job, viewport_bounds) {
-            buckets.visible.push(job);
-            continue;
-        }
-        if intersects_bounds(&job, near_bounds) {
-            buckets.near_visible.push(job);
-            continue;
-        }
-        buckets.far.push(job);
-    }
-
-    buckets.visible.sort_by(|a, b| {
-        distance_sq_to_point(job_center(a), viewport_center)
-            .total_cmp(&distance_sq_to_point(job_center(b), viewport_center))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    buckets.near_visible.sort_by(|a, b| {
-        distance_sq_to_bounds(job_center(a), viewport_bounds)
-            .total_cmp(&distance_sq_to_bounds(job_center(b), viewport_bounds))
-            .then_with(|| {
-                distance_sq_to_point(job_center(a), viewport_center)
-                    .total_cmp(&distance_sq_to_point(job_center(b), viewport_center))
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    buckets.far.sort_by(|a, b| {
-        distance_sq_to_bounds(job_center(a), viewport_bounds)
-            .total_cmp(&distance_sq_to_bounds(job_center(b), viewport_bounds))
-            .then_with(|| {
-                distance_sq_to_point(job_center(a), viewport_center)
-                    .total_cmp(&distance_sq_to_point(job_center(b), viewport_center))
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    buckets
-}
-
-fn intersects_bounds(job: &LoadJob, bounds: WorldBounds) -> bool {
+fn intersects_bounds(job: &MapTile, bounds: WorldBounds) -> bool {
     let (x1, z1, x2, z2) = job_bounds(job);
     x1 < bounds.2 && x2 > bounds.0 && z1 < bounds.3 && z2 > bounds.1
 }
@@ -369,17 +211,12 @@ fn expand_bounds(bounds: WorldBounds, padding: f64) -> WorldBounds {
     )
 }
 
-fn job_bounds(job: &LoadJob) -> WorldBounds {
+fn job_bounds(job: &MapTile) -> WorldBounds {
     let x1 = job.x1.min(job.x2) as f64;
     let z1 = job.z1.min(job.z2) as f64;
     let x2 = job.x1.max(job.x2) as f64 + 1.0;
     let z2 = job.z1.max(job.z2) as f64 + 1.0;
     (x1, z1, x2, z2)
-}
-
-fn job_center(job: &LoadJob) -> (f64, f64) {
-    let (x1, z1, x2, z2) = job_bounds(job);
-    ((x1 + x2) * 0.5, (z1 + z2) * 0.5)
 }
 
 fn distance_sq_to_point(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -406,123 +243,28 @@ fn distance_sq_to_bounds(point: (f64, f64), bounds: WorldBounds) -> f64 {
     dx * dx + dz * dz
 }
 
-fn start_queue(
-    tiles_signal: RwSignal<Vec<LoadedTile>>,
-    jobs: VecDeque<LoadJob>,
-    max_concurrency: usize,
-    on_idle: Option<IdleCallback>,
-    requested_jobs: SharedRequestedJobs,
-) {
-    if jobs.is_empty() {
-        if let Some(cb) = on_idle {
-            cb();
-        }
-        return;
+async fn load_tile(tiles: RwSignal<Vec<LoadedTile>>, id: usize, quality: TileQuality) {
+    let tile = &MAP_TILES[id];
+    let src = tile_src(tile.file, quality);
+    let mut image = fetch_blob(&src).await;
+    if image.is_none() && quality == TileQuality::High && !tiles.is_disposed() {
+        image = fetch_blob(&src).await;
     }
-
-    let queue = Rc::new(RefCell::new(jobs));
-    let in_flight = Rc::new(Cell::new(0usize));
-    let on_idle = Rc::new(RefCell::new(on_idle));
-    pump_queue(
-        tiles_signal,
-        queue,
-        in_flight,
-        max_concurrency,
-        on_idle,
-        requested_jobs,
-    );
-}
-
-fn pump_queue(
-    tiles_signal: RwSignal<Vec<LoadedTile>>,
-    queue: Rc<RefCell<VecDeque<LoadJob>>>,
-    in_flight: Rc<Cell<usize>>,
-    max_concurrency: usize,
-    on_idle: SharedIdleCallback,
-    requested_jobs: SharedRequestedJobs,
-) {
-    while in_flight.get() < max_concurrency {
-        let Some(job) = queue.borrow_mut().pop_front() else {
-            break;
-        };
-        if should_skip_job(tiles_signal, &job, &requested_jobs) {
-            continue;
-        }
-        in_flight.set(in_flight.get() + 1);
-
-        let queue_next = queue.clone();
-        let in_flight_next = in_flight.clone();
-        let on_idle_next = on_idle.clone();
-        let requested_jobs_next = requested_jobs.clone();
-        let on_done: IdleCallback = Rc::new(move || {
-            in_flight_next.set(in_flight_next.get().saturating_sub(1));
-            pump_queue(
-                tiles_signal,
-                queue_next.clone(),
-                in_flight_next.clone(),
-                max_concurrency,
-                on_idle_next.clone(),
-                requested_jobs_next.clone(),
-            );
-        });
-
-        load_tile_job(tiles_signal, job, on_done);
+    if let Some(image) = image {
+        upsert_tile(
+            tiles,
+            LoadedTile {
+                id,
+                quality,
+                src: src.into(),
+                image: Arc::new(Mutex::new(Some(image))),
+                x1: tile.x1,
+                z1: tile.z1,
+                x2: tile.x2,
+                z2: tile.z2,
+            },
+        );
     }
-
-    if queue.borrow().is_empty()
-        && in_flight.get() == 0
-        && let Some(cb) = on_idle.borrow_mut().take()
-    {
-        cb();
-    }
-}
-
-fn should_skip_job(
-    tiles_signal: RwSignal<Vec<LoadedTile>>,
-    job: &LoadJob,
-    requested_jobs: &SharedRequestedJobs,
-) -> bool {
-    let key = (job.id, job.quality);
-    if requested_jobs.borrow().contains(&key) {
-        return true;
-    }
-
-    // A map that unmounted needs no more tiles.
-    let already_loaded = tiles_signal
-        .try_with_untracked(|loaded| {
-            loaded
-                .iter()
-                .any(|tile| tile.id == job.id && tile.quality >= job.quality)
-        })
-        .unwrap_or(true);
-    if already_loaded {
-        return true;
-    }
-
-    requested_jobs.borrow_mut().insert(key);
-    false
-}
-
-fn load_tile_job(tiles_signal: RwSignal<Vec<LoadedTile>>, job: LoadJob, on_done: Rc<dyn Fn()>) {
-    let src = tile_src(job.filename, job.quality);
-    wasm_bindgen_futures::spawn_local(async move {
-        if let Some(image) = fetch_blob(&src).await {
-            upsert_tile(
-                tiles_signal,
-                LoadedTile {
-                    id: job.id,
-                    quality: job.quality,
-                    src: src.into(),
-                    image: Arc::new(Mutex::new(Some(image))),
-                    x1: job.x1,
-                    z1: job.z1,
-                    x2: job.x2,
-                    z2: job.z2,
-                },
-            );
-        }
-        on_done();
-    });
 }
 
 /// Downloads `src` into a blob, which keeps its bytes outside WebAssembly memory.
@@ -566,7 +308,23 @@ fn upsert_tile(tiles_signal: RwSignal<Vec<LoadedTile>>, incoming: LoadedTile) {
 
 #[cfg(test)]
 mod tests {
-    use super::{StartupTileMode, select_startup_tile_mode};
+    use super::{
+        MAP_TILES, StartupTileMode, TileFetchContext, Viewport, select_startup_tile_mode,
+        tile_order,
+    };
+
+    #[test]
+    fn both_passes_start_in_view_and_cover_every_tile_once() {
+        let view = Viewport {
+            scale: 2.0,
+            offset_x: 2676.0,
+            offset_y: 3312.0,
+        };
+        let mut order = tile_order(&TileFetchContext::new(view, 370.0, 345.0));
+        assert_eq!(MAP_TILES[order[0]].file, "main-5-1.webp");
+        order.sort_unstable();
+        assert_eq!(order, (0..MAP_TILES.len()).collect::<Vec<_>>());
+    }
 
     #[test]
     fn startup_mode_honors_data_saver() {
@@ -577,11 +335,13 @@ mod tests {
     }
 
     #[test]
-    fn startup_mode_uses_low_only_on_slow_links() {
-        assert_eq!(
-            select_startup_tile_mode(false, Some("3g"), 20.0),
-            StartupTileMode::LowOnly
-        );
+    fn a_slow_connection_still_upgrades_to_full_detail() {
+        for network in ["slow-2g", "2g", "3g", "4g"] {
+            assert_eq!(
+                select_startup_tile_mode(false, Some(network), 0.5),
+                StartupTileMode::ProgressiveLowToHigh
+            );
+        }
     }
 
     #[test]
