@@ -137,7 +137,7 @@ jobs:
 
       - name: Assemble The Release
         env:
-          MAP_BASE: ${{ steps.map.outputs.map_base }}
+          MAP_BASE: ${{ steps.map.outputs.map_base || needs.images.outputs.map_base }}
           BASELINE: ${{ steps.map.outputs.baseline || needs.images.outputs.baseline }}
           MATRIX_JSON: ${{ steps.map.outputs.matrix || needs.images.outputs.matrix }}
         run: |

@@ -78,9 +78,6 @@ if [[ "${1:-}" == map ]]; then
     if prebuilt="$(candidate)"; then break; fi
   done
   [[ -n "$prebuilt" ]]
-  map_base="$(cat "$RUNNER_TEMP/candidate/map-base")"
-  [[ "$map_base" == "$(jq -er '.map_base // .images.server' "$release")" ]]
-  echo "map_base=$map_base" >> "$GITHUB_OUTPUT"
 else
   cargo build --locked --manifest-path tools/xtask/Cargo.toml --no-default-features \
     --config 'profile.dev.package."*".opt-level=0'
@@ -99,7 +96,16 @@ else
     prebuilt="$(candidate)" || prebuilt='{}'
   fi
 fi
+
+map_base=''
+if ! jq -e 'index("server")' <<< "$selected" >/dev/null; then
+  if [[ -s "$release" ]]; then map_base="$(jq -r '.map_base // empty' "$release")"; fi
+elif [[ "${1:-}" == map ]] || { [[ -f "$RUNNER_TEMP/candidate/map-base" ]] && jq -e '.server' <<< "$prebuilt" >/dev/null; }; then
+  map_base="$(cat "$RUNNER_TEMP/candidate/map-base")"
+  [[ "$map_base" == "$(jq -er '.map_base // .images.server' "$release")" ]]
+fi
 {
+  echo "map_base=$map_base"
   echo "tree=$tree"
   echo "baseline=$images"
   echo "prebuilt=$prebuilt"

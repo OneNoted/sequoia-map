@@ -7,6 +7,8 @@ on:
         type: boolean
         default: false
     outputs:
+      map_base:
+        value: ${{ jobs.changes.outputs.map_base }}
       map_only:
         value: ${{ jobs.changes.outputs.map_only }}
       matrix:
@@ -35,6 +37,7 @@ jobs:
       pull-requests: read
       packages: write
     outputs:
+      map_base: ${{ steps.filter.outputs.map_base }}
       map_only: ${{ steps.filter.outputs.map_only }}
       matrix: ${{ steps.filter.outputs.matrix }}
       tree: ${{ steps.filter.outputs.tree }}
