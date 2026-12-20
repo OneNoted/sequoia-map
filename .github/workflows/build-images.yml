@@ -1,0 +1,176 @@
+name: Build Images
+
+on:
+  workflow_call:
+    inputs:
+      build_only:
+        type: boolean
+        default: false
+    outputs:
+      matrix:
+        value: ${{ jobs.changes.outputs.matrix }}
+      baseline:
+        value: ${{ jobs.changes.outputs.baseline }}
+      prebuilt:
+        value: ${{ jobs.changes.outputs.prebuilt }}
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  SERVER_IMAGE: ghcr.io/onenoted/sequoia-map-server
+  INGEST_IMAGE: ghcr.io/onenoted/sequoia-map-ingest
+  EDGE_IMAGE: ghcr.io/onenoted/sequoia-map-edge
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      matrix: ${{ steps.filter.outputs.matrix }}
+      tree: ${{ steps.filter.outputs.tree }}
+      prebuilt: ${{ steps.filter.outputs.prebuilt }}
+      backend_key: ${{ steps.key.outputs.backend_key }}
+      baseline: ${{ steps.filter.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Build The Release Selector
+        run: |
+          cargo build --locked --manifest-path tools/xtask/Cargo.toml --no-default-features \
+            --config 'profile.dev.package."*".opt-level=0'
+          echo "SELECTOR=${GITHUB_WORKSPACE}/tools/xtask/target/debug/xtask" >> "${GITHUB_ENV}"
+
+      - name: Record The Backend Key
+        id: key
+        run: echo "backend_key=$("${SELECTOR}" release key --commit "${GITHUB_SHA}")" >> "${GITHUB_OUTPUT}"
+
+      - name: Detect Deploy-Relevant Changes
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: bash ops/live/select.sh
+
+  build-images:
+    name: Build ${{ matrix.image }} Image
+    needs: changes
+    if: needs.changes.outputs.matrix != '[]' && needs.changes.outputs.prebuilt == '{}'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.changes.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set Up Buildx
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx create --name sequoia-builder --use || docker buildx use sequoia-builder
+          docker buildx inspect --bootstrap
+
+      - name: Log In To GHCR
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${GHCR_TOKEN}" | docker login "${REGISTRY}" -u "${GITHUB_ACTOR}" --password-stdin
+
+      - name: Prepare Client Build Tool Archives
+        if: matrix.image == 'server'
+        env:
+          TAILWINDCSS_VERSION: 4.2.0
+          TAILWINDCSS_LINUX_X64_SHA256: 8f65e2d21c675f1e8d265219979d17d10634c1f553a2f583265b7edb28726432
+        run: |
+          mkdir -p .ci/binaryen
+          mkdir -p .ci/tailwindcss
+          curl --proto '=https' --tlsv1.2 --http1.1 --retry 8 --retry-delay 2 --retry-all-errors --connect-timeout 20 --max-time 120 --speed-limit 1024 --speed-time 30 -fsSLo .ci/binaryen/binaryen.tar.gz \
+            https://github.com/WebAssembly/binaryen/releases/download/version_126/binaryen-version_126-x86_64-linux.tar.gz
+          curl --proto '=https' --tlsv1.2 --http1.1 --retry 8 --retry-delay 2 --retry-all-errors --connect-timeout 20 --max-time 60 -fsSLo .ci/binaryen/binaryen.tar.gz.sha256 \
+            https://github.com/WebAssembly/binaryen/releases/download/version_126/binaryen-version_126-x86_64-linux.tar.gz.sha256
+          EXPECTED_SHA="$(awk '{print $1}' .ci/binaryen/binaryen.tar.gz.sha256)"
+          echo "${EXPECTED_SHA}  .ci/binaryen/binaryen.tar.gz" | sha256sum -c -
+          curl --proto '=https' --tlsv1.2 --http1.1 --retry 8 --retry-delay 2 --retry-all-errors --connect-timeout 20 --max-time 120 --speed-limit 1024 --speed-time 30 -fsSLo .ci/tailwindcss/tailwindcss \
+            "https://github.com/tailwindlabs/tailwindcss/releases/download/v${TAILWINDCSS_VERSION}/tailwindcss-linux-x64"
+          echo "${TAILWINDCSS_LINUX_X64_SHA256}" > .ci/tailwindcss/tailwindcss.sha256
+          echo "${TAILWINDCSS_LINUX_X64_SHA256}  .ci/tailwindcss/tailwindcss" | sha256sum -c -
+
+      - name: Build And Push Candidate Image
+        shell: bash
+        env:
+          IMAGE_KIND: ${{ matrix.image }}
+          SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && !inputs.build_only }}
+        run: |
+          set -euo pipefail
+          build_args=()
+          case "${IMAGE_KIND}" in
+            server)
+              image="${SERVER_IMAGE}"
+              dockerfile=./Dockerfile
+              build_args+=(--build-arg "SOURCE_COMMIT=${GITHUB_SHA}") ;;
+            ingest)
+              image="${INGEST_IMAGE}"
+              dockerfile=./services/sequoia-ingest/Dockerfile ;;
+            edge)
+              image="${EDGE_IMAGE}"
+              dockerfile=./ops/caddy/Dockerfile.coolify ;;
+            *) echo "Unknown image kind: ${IMAGE_KIND}" >&2; exit 1 ;;
+          esac
+          if [ "${SAVE_CACHE}" = true ]; then
+            build_args+=(--cache-to "type=registry,ref=${image}:buildcache-main,mode=max,ignore-error=true")
+          fi
+          docker buildx build \
+            --platform linux/amd64 \
+            --file "${dockerfile}" \
+            "${build_args[@]}" \
+            --tag "${image}:sha-${GITHUB_SHA}" \
+            --cache-from "type=registry,ref=${image}:buildcache-main" \
+            --metadata-file "${RUNNER_TEMP}/build.json" \
+            --provenance=false \
+            --sbom=false \
+            --push \
+            .
+          jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "${RUNNER_TEMP}/build.json" > "${IMAGE_KIND}.digest"
+
+      - name: Check The Published Server Image
+        if: matrix.image == 'server'
+        env:
+          SOURCE_KEY: ${{ needs.changes.outputs.backend_key }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="$(cat server.digest)"
+          docker pull --quiet "${SERVER_IMAGE}@${digest}" >/dev/null
+          container="$(docker create "${SERVER_IMAGE}@${digest}")"
+          docker cp "${container}:/app/backend-key" "${RUNNER_TEMP}/backend-key"
+          docker rm "${container}" >/dev/null
+          image_key="$(tr -d '[:space:]' < "${RUNNER_TEMP}/backend-key")"
+          if [ -z "${SOURCE_KEY}" ] || [ "${image_key}" != "${SOURCE_KEY}" ]; then
+            echo "::error title=Backend key mismatch::The image records ${image_key}; the selector computes '${SOURCE_KEY}' for ${GITHUB_SHA}." >&2
+            exit 1
+          fi
+          echo "Backend key ${image_key} matches the source."
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: digest-${{ needs.changes.outputs.tree }}-${{ matrix.image }}
+          path: ${{ matrix.image }}.digest
+          if-no-files-found: error
+          overwrite: true

@@ -2,14 +2,29 @@
 
 ## Live releases
 
-A merge to main runs [Deploy Images](../.github/workflows/deploy-images.yml).
-Buildx writes each selected digest to a workflow artifact. The previous successful
-main run supplies unchanged digests from its release artifact. Without that
-baseline the workflow rebuilds all three. It checks the WASM budget and backend
-key, promotes by digest, then uses GitHub's short-lived OIDC identity to attest
-the complete release file. The last step publishes the file and Sigstore bundle
-as labels on `ghcr.io/onenoted/sequoia-map-server:live`. A manual `build-only`
-run can never publish a release.
+For ready pull requests that OneNoted opens from this repository into main,
+[CI](../.github/workflows/ci.yml) runs Rust checks and
+[builds the selected images](../.github/workflows/build-images.yml) in parallel.
+After both succeed, CI checks that the PR is still ready and the head and base
+are unchanged, then squash-merges the checked head. Keep work in draft to
+hold it. Marking it ready starts the checks. If main moves, update the branch
+to check the new base. Outside contributions require a manual merge.
+
+CI sends a [repository dispatch](https://docs.github.com/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+after merging because a workflow token's push does not start workflows.
+Ordinary pushes to main also start [Deploy Images](../.github/workflows/deploy-images.yml).
+The last successful publication supplies unchanged digests. The selector
+recomputes the required images and reuses checked digests from the merged PR
+only when the Git tree matches. Missing candidates are rebuilt on main.
+The embedded source revision identifies the build commit. The signed release
+identifies the commit on main.
+
+The build checks the WASM budget and backend key. Only the main workflow
+promotes by digest, attests the complete release with GitHub's short-lived
+OIDC identity and publishes it with its Sigstore bundle as labels on
+`ghcr.io/onenoted/sequoia-map-server:live`. A manual `build-only` run cannot
+publish a release. To recover a missed dispatch, run Deploy Images on main
+with `promote`.
 
 The [timer](../ops/live/map-release.timer) checks the pointer 10 seconds after
 the last sync finishes.

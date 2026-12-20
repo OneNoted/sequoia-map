@@ -3,7 +3,10 @@ name: CI
 on:
   push:
     branches: ["main"]
+  repository_dispatch:
+    types: [map-merged]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
   workflow_dispatch:
 
@@ -15,6 +18,18 @@ permissions:
   contents: read
 
 jobs:
+  images:
+    if: >-
+      github.event_name == 'pull_request' && github.repository == 'OneNoted/sequoia-map' &&
+      github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'OneNoted' && !github.event.pull_request.draft
+    uses: $/.github/workflows/build-images.yml
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+      pull-requests: read
+
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -34,8 +49,8 @@ jobs:
       - name: Choose the checks
         id: lane
         env:
-          EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
+          EVENT: ${{ github.event_name == 'repository_dispatch' && 'push' || github.event_name }}
+          BEFORE: ${{ github.event.before || github.event.client_payload.before || github.event.merge_group.base_sha }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci-lane.sh
 
@@ -70,3 +85,34 @@ jobs:
             -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=sequoia_test postgres:18.3-alpine
           timeout 60 bash -c 'until docker exec test-db pg_isready -q -h 127.0.0.1 -U postgres -d sequoia_test; do sleep 1; done'
           mise run ci
+
+  merge:
+    needs: [rust, images]
+    if: github.event_name == 'pull_request' && needs.images.result == 'success' && needs.rust.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Squash the checked head and start deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          pr="$(gh api "$api/pulls/$PR")"
+          if ! jq -e --arg head "$HEAD_SHA" --arg base "$BASE_SHA" --arg repo "$GITHUB_REPOSITORY" '
+            .user.login == "OneNoted" and .state == "open" and .draft == false and
+            .head.repo.full_name == $repo and .head.sha == $head and
+            .base.ref == "main" and .base.sha == $base' <<< "$pr" >/dev/null; then
+            echo "This PR is not ready or no longer matches the checked revision."
+            exit 0
+          fi
+          title="$(jq -r '.title' <<< "$pr")"
+          gh api --method PUT "$api/pulls/$PR/merge" -f sha="$HEAD_SHA" -f merge_method=squash \
+            -f commit_title="$title (#$PR)" | jq -e 'select(.merged) | .sha'
+          gh api --method POST "$api/dispatches" -f event_type=map-merged -f "client_payload[before]=$BASE_SHA"
