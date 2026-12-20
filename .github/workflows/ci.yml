@@ -91,7 +91,7 @@ jobs:
   merge:
     needs: [rust, images]
     if: github.event_name == 'pull_request' && needs.images.result == 'success' && needs.rust.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 3
     permissions:
       contents: write
