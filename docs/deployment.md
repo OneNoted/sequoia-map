@@ -11,7 +11,8 @@ the complete release file. The last step publishes the file and Sigstore bundle
 as labels on `ghcr.io/onenoted/sequoia-map-server:live`. A manual `build-only`
 run can never publish a release.
 
-The [timer](../ops/live/map-release.timer) checks the pointer every 30 seconds.
+The [timer](../ops/live/map-release.timer) checks the pointer 10 seconds after
+the last sync finishes.
 The host reads only registry metadata before verifying the file with
 [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify).
 It requires GitHub-hosted provenance for `OneNoted/sequoia-map`, the exact

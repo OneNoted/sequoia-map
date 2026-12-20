@@ -58,19 +58,10 @@ jobs:
           git checkout --force "${GITHUB_SHA}"
           git clean -ffdx
 
-      # The repository tool owns the release input closure; release:plan reports the same plan.
-      # Without its default `web` feature it is four small crates: a cold build takes seconds.
-      - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
-        with:
-          version: 2026.10.17
-          install_args: rust
-          cache: false
-
       - name: Build The Release Selector
-        env:
-          MISE_TASK_RUN_AUTO_INSTALL: "false"
         run: |
-          cargo build --locked --manifest-path tools/xtask/Cargo.toml --no-default-features
+          cargo build --locked --manifest-path tools/xtask/Cargo.toml --no-default-features \
+            --config 'profile.dev.package."*".opt-level=0'
           echo "SELECTOR=${GITHUB_WORKSPACE}/tools/xtask/target/debug/xtask" >> "${GITHUB_ENV}"
 
       - name: Record The Backend Key
@@ -431,17 +422,26 @@ jobs:
             echo "Refusing superseded candidate ${GITHUB_SHA}; main is ${current_head}." >&2
             exit 1
           fi
-          for index in "${!images[@]}"; do
-            image="${images[index]}"
-            digest="${digests[index]}"
+          promote() {
+            local image="$1" digest="$2" promoted_digest
             docker buildx imagetools create --prefer-index=false --tag "${image}:main" "${image}@${digest}"
             promoted_digest="$(docker buildx imagetools inspect "${image}:main" --format '{{json .Manifest}}' \
               | jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))')"
             if [ "${promoted_digest}" != "${digest}" ]; then
               echo "Production tag readback did not match candidate digest for ${image}." >&2
-              exit 1
+              return 1
             fi
+          }
+          pushes=()
+          for index in "${!images[@]}"; do
+            promote "${images[index]}" "${digests[index]}" &
+            pushes+=("$!")
           done
+          failed=0
+          for pid in "${pushes[@]}"; do
+            wait "$pid" || failed=1
+          done
+          exit "$failed"
 
       - name: Assemble The Release
         env:
