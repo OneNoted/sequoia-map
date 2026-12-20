@@ -12,12 +12,16 @@ pub(crate) async fn reset_history(pool: &sqlx::PgPool) {
     sqlx::query(
         "TRUNCATE TABLE territory_events, territory_snapshots, season_scalar_samples, \
          season_guild_observations, season_guild_latest, guild_color_cache, history_fact, history_checkpoint, \
-         history_heat_day, history_guild, history_territory, history_api_state, canonical_report, \
+         history_resource_poll, resource_samples, history_heat_day, history_guild, history_territory, history_api_state, canonical_report, \
          canonical_static, canonical_source, canonical_territory_updates RESTART IDENTITY",
     )
     .execute(pool)
     .await
     .expect("truncate history tables");
+    sqlx::query("UPDATE history_resource_cursor SET through_seq = 0, checkpoint = NULL")
+        .execute(pool)
+        .await
+        .expect("reset resource clock");
     sqlx::query("DELETE FROM history_meta")
         .execute(pool)
         .await

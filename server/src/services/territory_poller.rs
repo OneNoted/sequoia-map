@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 use crate::config::{canonical_override_ttl, territory_poll_interval, wynncraft_territory_url};
 use crate::history::FactSource;
+use crate::history::ticks::{Headers, Poll};
 use crate::history::writer::{Commit, CommitOutcome, StateChanges};
 use crate::state::{
     AppState, ExtraTerrInfo, GuildColorMap, IngestTerritoryOverride, PreSerializedEvent,
@@ -36,17 +37,23 @@ pub async fn run(state: AppState) {
     let override_ttl = canonical_override_ttl();
 
     loop {
+        let active = state.writer_gate.read().await;
         let due = state.next_poll.load(Ordering::Relaxed);
-        let now = || Utc::now().timestamp_millis() as u64;
-        tokio::time::sleep(Duration::from_millis(due.saturating_sub(now()))).await;
-        let _active = state.writer_gate.read().await;
-        state.next_poll.store(now() + period, Ordering::Relaxed);
+        let now = Utc::now().timestamp_millis() as u64;
+        if due > now {
+            drop(active);
+            tokio::time::sleep(Duration::from_millis(due - now)).await;
+            continue;
+        }
+        state.next_poll.store(now + period, Ordering::Relaxed);
 
+        let restarted = due == 0;
         match fetch_territories(&state.http_client, &territory_url).await {
             Ok(Polled {
                 map: mut new_map,
                 states,
                 observed_at,
+                headers,
             }) => {
                 let mut supplemental_changed = false;
                 let cached_ingest_overrides = state.ingest_overrides.read().await.clone();
@@ -72,11 +79,30 @@ pub async fn run(state: AppState) {
                     override_ttl,
                 );
 
-                process_polled_map(&state, new_map, &states, observed_at, supplemental_changed)
-                    .await;
+                process_polled_map(
+                    &state,
+                    new_map,
+                    &states,
+                    Poll {
+                        observed_at,
+                        restarted,
+                        headers: Some(headers),
+                    },
+                    supplemental_changed,
+                )
+                .await;
             }
             Err(e) => {
                 warn!("Failed to fetch territories: {e}");
+                if let Some(pool) = &state.db {
+                    let mut writer = state.history.lock().await;
+                    writer.stage_poll(Poll {
+                        observed_at: Utc::now(),
+                        restarted,
+                        headers: None,
+                    });
+                    record_commit_outcome(&state, writer.retry(pool).await, 0);
+                }
             }
         }
     }
@@ -132,11 +158,12 @@ async fn process_polled_map(
     state: &AppState,
     new_map: TerritoryMap,
     api_states: &HashMap<String, TerritoryState>,
-    observed_at: DateTime<Utc>,
+    poll: Poll,
     supplemental_changed: bool,
 ) {
     // The writer lock orders this whole diff-commit-publish step against canonical ingest.
     let mut writer = state.history.lock().await;
+    let observed_at = poll.observed_at;
     let state_changes = if state.db.is_some() {
         writer.state_changes(api_states)
     } else {
@@ -176,10 +203,8 @@ async fn process_polled_map(
     // live runtime did not change, so the stream stays gap-free.
     let emit_runtime_event = !runtime_updates.is_empty() || !state_changes.is_empty();
     if changes.is_empty() && !emit_runtime_event && !emit_snapshot_event {
-        // A quiet tick still retries history that waited for the database.
-        if writer.has_pending()
-            && let Some(pool) = state.db.as_ref()
-        {
+        if let Some(pool) = state.db.as_ref() {
+            writer.stage_poll(poll);
             let outcome = writer.retry(pool).await;
             record_commit_outcome(state, outcome, 0);
         }
@@ -313,7 +338,10 @@ async fn process_polled_map(
             observed_at,
             changes: state_changes,
         });
-    if !sequenced_updates.is_empty() || states.is_some() || has_removals || has_recolours {
+    if state.db.is_some() {
+        writer.stage_poll(poll);
+    }
+    if writer.has_pending() || !sequenced_updates.is_empty() || has_removals || has_recolours {
         let outcome = writer
             .commit(
                 state.db.as_ref(),
@@ -553,13 +581,17 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     text
 }
 
-async fn fetch_territories(client: &reqwest::Client, url: &str) -> Result<Polled, String> {
+pub(crate) async fn fetch_territories(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Polled, String> {
     let resp = client
         .get(url)
         .send()
         .await
         .map_err(|e| format!("request failed: {}", error_chain(&e)))?;
     let status = resp.status();
+    let headers = Headers::parse(resp.headers());
     let bytes = resp
         .bytes()
         .await
@@ -573,13 +605,15 @@ async fn fetch_territories(client: &reqwest::Client, url: &str) -> Result<Polled
         return Err(format!("upstream status {status}; body preview: {preview}"));
     }
 
-    parse_wynncraft_territory_payload(bytes.as_ref()).map_err(|e| {
+    let mut poll = parse_wynncraft_territory_payload(bytes.as_ref()).map_err(|e| {
         let preview = String::from_utf8_lossy(&bytes)
             .chars()
             .take(200)
             .collect::<String>();
         format!("failed to decode territory payload: {e}; body preview: {preview}")
-    })
+    })?;
+    poll.headers = headers;
+    Ok(poll)
 }
 
 #[derive(serde::Deserialize)]
@@ -709,10 +743,11 @@ impl RawTerritory {
 }
 
 /// A polled territory list: the map's view and each territory's state as supplied.
-struct Polled {
+pub(crate) struct Polled {
     map: TerritoryMap,
-    states: HashMap<String, TerritoryState>,
-    observed_at: DateTime<Utc>,
+    pub states: HashMap<String, TerritoryState>,
+    pub observed_at: DateTime<Utc>,
+    pub headers: Headers,
 }
 
 fn parse_wynncraft_territory_payload(bytes: &[u8]) -> Result<Polled, serde_json::Error> {
@@ -720,6 +755,7 @@ fn parse_wynncraft_territory_payload(bytes: &[u8]) -> Result<Polled, serde_json:
     let observed_at = Utc::now();
     let observed_text = observed_at.to_rfc3339();
     let mut polled = Polled {
+        headers: Headers::default(),
         map: TerritoryMap::with_capacity(raw_map.len()),
         states: HashMap::with_capacity(raw_map.len()),
         observed_at,
@@ -898,7 +934,17 @@ mod tests {
     };
     use sqlx::postgres::PgPoolOptions;
 
+    use crate::handoff::Service;
+    use crate::history::ticks;
     use crate::state::{AppState, PreSerializedEvent};
+
+    fn poll() -> super::Poll {
+        super::Poll {
+            observed_at: Utc::now(),
+            restarted: false,
+            headers: Some(super::Headers::default()),
+        }
+    }
 
     fn territory(guild_uuid: &str, guild_name: &str, guild_prefix: &str) -> Territory {
         let acquired = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
@@ -933,6 +979,125 @@ mod tests {
             territory(guild_uuid, guild_name, guild_prefix),
         );
         map
+    }
+
+    #[tokio::test]
+    async fn previous_release_handoff_round_trips_without_clock_fields() {
+        let previous = serde_json::json!({
+            "live": {"seq": 41, "timestamp": "2026-12-19T13:00:00Z",
+                     "territories": single_territory_map("g", "Guild", "G")},
+            "writer": {
+                "last_seq": 41, "reserved_through": 4097, "last_recorded": null,
+                "facts_since_capture": 1, "state_bytes_since_capture": 20,
+                "last_capture_at": null, "territories": {"Alpha": 1},
+                "api_states": {"Alpha": [1000, sequoia_shared::TerritoryState::default()]},
+                "pending_facts": 0, "pending_reports": 0, "pending_items": 0
+            },
+            "overrides": {}, "extra": {}, "colors": {}, "wars": null,
+            "next_poll": 1797685210000_u64, "access": []
+        });
+        let candidate = AppState::new(None);
+        candidate
+            .load(serde_json::to_vec(&previous).unwrap())
+            .await
+            .unwrap();
+        let rollback: serde_json::Value =
+            serde_json::from_slice(&candidate.save().await.unwrap()).unwrap();
+        assert_eq!(rollback, previous);
+    }
+
+    #[tokio::test]
+    async fn clock_resumes_across_a_warm_swap_and_cold_return_to_a_previous_writer() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let mut lock = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(73019001)")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        crate::db_migrations::run(&pool).await.unwrap();
+        crate::test_support::reset_history(&pool).await;
+
+        async fn record(state: &AppState, second: i64, lag: i64) {
+            let published = DateTime::from_timestamp(1_790_000_000 + second, 0).unwrap();
+            let producer = serde_json::json!({
+                "guild": {"uuid": "g", "name": "Guild", "prefix": "G"},
+                "acquired": "2026-01-01T00:00:00Z",
+                "location": {"start": [0, 0], "end": [1, 1]},
+                "resources": [{
+                    "type": "EMERALD", "generation": 3600, "stored": second % 60, "limit": 1000
+                }]
+            });
+            let fields: serde_json::Map<_, _> = (0..8)
+                .map(|i| (format!("Field {i}"), producer.clone()))
+                .collect();
+            let data =
+                parse_wynncraft_territory_payload(&serde_json::to_vec(&fields).unwrap()).unwrap();
+            let poll = ticks::Poll {
+                observed_at: published + chrono::TimeDelta::seconds(lag),
+                restarted: state.next_poll.swap(10000, Relaxed) == 0,
+                headers: Some(ticks::Headers {
+                    last_tick: Some(published),
+                    ..Default::default()
+                }),
+            };
+            process_polled_map(state, data.map, &data.states, poll, false).await;
+        }
+
+        let first = AppState::new(Some(pool.clone()));
+        let second = AppState::new(Some(pool.clone()));
+        first.recover().await.unwrap();
+        for i in 0..=6 {
+            record(&first, i * 10, 1).await;
+        }
+        assert_eq!(
+            ticks::catch_up(&pool, &first.resource_metrics)
+                .await
+                .unwrap(),
+            7
+        );
+        record(&first, 70, 1).await;
+        first.history.lock().await.stage_poll(ticks::Poll {
+            observed_at: DateTime::from_timestamp(1_790_000_075, 0).unwrap(),
+            ..poll()
+        });
+        let frozen = first.writer_gate.write().await;
+        second.load(first.save().await.unwrap()).await.unwrap();
+        assert_eq!(second.next_poll.load(Relaxed), 10000);
+        for i in 8..=12 {
+            record(&second, i * 10, 1).await;
+        }
+        assert_eq!(
+            ticks::catch_up(&pool, &second.resource_metrics)
+                .await
+                .unwrap(),
+            6
+        );
+        record(&second, 130, 1).await;
+        let other_seq = second.next_seq.load(Relaxed);
+        first.recover().await.unwrap();
+        assert!(first.next_seq.load(Relaxed) > other_seq);
+        assert_eq!(first.next_poll.load(Relaxed), 0);
+        drop(frozen);
+        record(&first, 130, 5).await;
+        for i in 14..=18 {
+            record(&first, i * 10, 1).await;
+        }
+        assert_eq!(
+            ticks::catch_up(&pool, &first.resource_metrics)
+                .await
+                .unwrap(),
+            6
+        );
+        let totals: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM history_resource_poll), count(*), count(DISTINCT tick_id), \
+                    count(*) FILTER (WHERE predicted_at = measured_at) FROM resource_samples",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(totals, (21, 19, 4, 2));
     }
 
     fn lazy_test_pool() -> sqlx::PgPool {
@@ -1230,7 +1395,7 @@ mod tests {
         let mut rx = state.event_tx.subscribe();
         let unchanged_map = single_territory_map("g1", "GuildOne", "G1");
 
-        process_polled_map(&state, unchanged_map, &HashMap::new(), Utc::now(), false).await;
+        process_polled_map(&state, unchanged_map, &HashMap::new(), poll(), false).await;
 
         assert!(matches!(
             rx.try_recv(),
@@ -1277,7 +1442,7 @@ mod tests {
             .guild
             .color = Some((1, 2, 3));
 
-        process_polled_map(&state, supplemented_map, &HashMap::new(), Utc::now(), true).await;
+        process_polled_map(&state, supplemented_map, &HashMap::new(), poll(), true).await;
 
         match rx.try_recv() {
             Ok(PreSerializedEvent::Snapshot { seq, .. }) => assert_eq!(seq, 32),
@@ -1342,7 +1507,7 @@ mod tests {
             Some((1, 2, 3))
         );
 
-        process_polled_map(&state, new_map, &HashMap::new(), Utc::now(), false).await;
+        process_polled_map(&state, new_map, &HashMap::new(), poll(), false).await;
 
         {
             let current = state.live_snapshot.read().await;
@@ -1428,7 +1593,7 @@ mod tests {
             &state,
             coloured((10, 20, 30)),
             &HashMap::new(),
-            Utc::now(),
+            poll(),
             false,
         )
         .await;
@@ -1441,7 +1606,7 @@ mod tests {
             &state,
             coloured((40, 50, 60)),
             &HashMap::new(),
-            Utc::now(),
+            poll(),
             false,
         )
         .await;
@@ -1487,7 +1652,7 @@ mod tests {
                     &state,
                     single_territory_map("g2", "GuildTwo", "G2"),
                     &HashMap::new(),
-                    Utc::now(),
+                    poll(),
                     false,
                 )
                 .await;
@@ -1538,7 +1703,7 @@ mod tests {
         let mut rx = state.event_tx.subscribe();
         let new_map = single_territory_map("g2", "GuildTwo", "G2");
 
-        process_polled_map(&state, new_map, &HashMap::new(), Utc::now(), false).await;
+        process_polled_map(&state, new_map, &HashMap::new(), poll(), false).await;
 
         match rx.try_recv() {
             Ok(PreSerializedEvent::Update { seq, .. }) => assert_eq!(seq, 12),
@@ -1587,7 +1752,7 @@ mod tests {
         let mut rx = state.event_tx.subscribe();
         let new_map = single_territory_map("g2", "GuildTwo", "G2");
 
-        process_polled_map(&state, new_map, &HashMap::new(), Utc::now(), false).await;
+        process_polled_map(&state, new_map, &HashMap::new(), poll(), false).await;
 
         match rx.try_recv() {
             Ok(PreSerializedEvent::Update { seq, .. }) => assert_eq!(seq, 22),
@@ -1664,7 +1829,7 @@ mod tests {
             .guild
             .color = Some((44, 55, 66));
 
-        process_polled_map(&state, updated, &HashMap::new(), Utc::now(), false).await;
+        process_polled_map(&state, updated, &HashMap::new(), poll(), false).await;
 
         let db_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM history_fact")
             .fetch_one(&pool)

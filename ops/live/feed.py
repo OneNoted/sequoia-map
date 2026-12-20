@@ -1,5 +1,6 @@
 import json
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
@@ -19,7 +20,7 @@ class Feed(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(str(self.server.lookups).encode())
             return
-        if self.path != "/":
+        if self.path not in ("/", "/ticks"):
             self.send_error(404)
             return
         if not self.server.repeat:
@@ -38,9 +39,20 @@ class Feed(BaseHTTPRequestHandler):
         report = dict(
             territory, guild={"uuid": "fixed", "name": "Report", "prefix": "T"}
         )
-        data = json.dumps({"Probe": territory, "Report": report}).encode()
+        territories = {"Probe": territory, "Report": report}
+        if self.path == "/ticks":
+            published = datetime.now(timezone.utc)
+            resources = [
+                {"type": "EMERALD", "generation": 3600, "stored": published.second % 20, "limit": 1000},
+                {"type": "ORE", "stored": number},
+            ]
+            for i in range(8):
+                territories[f"Field {i}"] = dict(report, resources=resources)
+        data = json.dumps(territories).encode()
         print(number, time.monotonic(), self.client_address[0], flush=True)
         self.send_response(200)
+        if self.path == "/ticks":
+            self.send_header("TerritoryLastTick", published.isoformat())
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

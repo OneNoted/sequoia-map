@@ -1001,13 +1001,16 @@ pub async fn rollback(pool: &sqlx::PgPool) -> Result<RollbackReport, sqlx::Error
     })
 }
 
-/// `sequoia-server history <convert|archive|verify [samples]|rollback>`.
 pub async fn run_cli(
     pool: &sqlx::PgPool,
     args: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let output = match args.first().map(String::as_str) {
         Some("convert") => format!("{:?}", convert_history(pool).await?),
+        Some("ticks") => format!(
+            "{} state rows indexed",
+            super::ticks::catch_up(pool, &super::ticks::Metrics::default()).await?
+        ),
         Some("archive") => format!("{:?}", convert_archive(pool).await?),
         Some("verify") => {
             let samples = args
@@ -1025,7 +1028,7 @@ pub async fn run_cli(
         Some("rollback") => serde_json::to_string_pretty(&rollback(pool).await?)?,
         _ => {
             return Err(
-                "usage: sequoia-server history <convert|archive|verify [samples]|rollback> \
+                "usage: sequoia-server history <convert|archive|ticks|verify [samples]|rollback> \
                         (convert and rollback with no other server writing the database)"
                     .into(),
             );

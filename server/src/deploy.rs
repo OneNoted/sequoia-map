@@ -105,6 +105,10 @@ impl Service for AppState {
         let db = self.db.as_ref().unwrap();
         let mut writer = WriterState::default();
         let floor = writer.recover(db).await.map_err(Error::other)?;
+        self.resource_metrics
+            .recover(db)
+            .await
+            .map_err(Error::other)?;
         let owners = crate::history::read::territories_at(db, crate::history::end_of_time())
             .await
             .map_err(Error::other)?
@@ -228,6 +232,12 @@ impl Service for AppState {
         } else {
             serde_json::from_slice(&bytes)?
         };
+        if let Some(db) = &self.db {
+            self.resource_metrics
+                .recover(db)
+                .await
+                .map_err(Error::other)?;
+        }
         let LiveState {
             seq,
             timestamp,

@@ -36,6 +36,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(client_release::run_cli(rest));
     }
 
+    if let Some((command, rest)) = args.split_first()
+        && command == "ticks"
+    {
+        return history::ticks::run_cli(rest).await;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -97,6 +103,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     services::season_scalar_estimator::warm_cache(&state).await;
 
     tokio::spawn(services::territory_poller::run(state.clone()));
+    tokio::spawn(history::ticks::run(state.clone()));
     tokio::spawn(services::warcontroller_poller::run(state.clone()));
     tokio::spawn(services::guild_evictor::run(state.clone()));
     tokio::spawn(services::extra_data_loader::run(state.clone()));
