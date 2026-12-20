@@ -13,6 +13,9 @@ case "${EVENT:-}" in
   *) finish full ;;
 esac
 [[ "$base" =~ ^[0-9a-f]{40}$ && "$base" != 0000000000000000000000000000000000000000 ]] || finish full
+if [[ "$EVENT" == push || "$EVENT" == merge_group ]] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+  git fetch --quiet --no-tags --depth=1 origin "$base" || finish full
+fi
 
 changes="$(mktemp)"
 trap 'rm -f "$changes"' EXIT

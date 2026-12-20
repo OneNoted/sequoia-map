@@ -600,26 +600,38 @@ fn activate(
         .to_owned();
     let activation = receipts.stage("activate", || {
         target.json(&["activate", &release, "--expect", expected], None)
-    })?;
-    let checked = match receipts.stage("verify", || {
+    });
+    let mut changed = match &activation {
+        Ok(result) => result["changed"] == true,
+        Err(_) => expected != release,
+    };
+    let verification = receipts.stage("verify", || {
         let status = target.status()?;
-        ensure!(
-            status["current"] == release,
-            "active release changed during verification"
-        );
+        if status["current"] != release {
+            changed = false;
+            bail!("expected release {release}, found {}", status["current"]);
+        }
         let version = current_release(&status)?["asset_version"].as_str();
         verify_served(target, manifest, version)
-    }) {
-        Ok(checked) => checked,
-        Err(error) => {
-            if activation["changed"] == true {
-                receipts.stage("rollback", || {
-                    target.json(&["rollback", "--expect", &release], None)
-                })?;
-            }
-            bail!("the served release failed its check and was rolled back: {error:#}");
+    });
+    if let Err(error) = &verification
+        && changed
+        && expected != "none"
+    {
+        receipts
+            .stage("rollback", || {
+                target.json(&["activate", expected, "--expect", &release], None)
+            })
+            .with_context(|| format!("verification failed ({error:#}) and rollback failed"))?;
+        bail!("the served release failed its check and was rolled back: {error:#}");
+    }
+    let activation = activation.with_context(|| match &verification {
+        Ok(_) => {
+            format!("release {release} is live and verified, but activation reported an error")
         }
-    };
+        Err(error) => format!("could not confirm release {release}: {error:#}"),
+    })?;
+    let checked = verification?;
     print_json(&json!({
         "current": release,
         "previous": activation["previous"],
@@ -890,13 +902,14 @@ impl Receipts {
             "detail": detail,
         });
         eprintln!("{record}");
-        writeln!(
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?,
-            "{record}"
-        )?;
+        if let Err(error) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .and_then(|mut file| writeln!(file, "{record}"))
+        {
+            eprintln!("could not save the {name} receipt: {error}");
+        }
         result
     }
 }
