@@ -274,8 +274,17 @@ build and check compatibility without publishing.
 
 The command records the current release before building. It refuses to overwrite a
 concurrent activation. If the backend keys differ, it stops before compiling.
-Use `mise run release:status` to identify the live source commit. For a client-only
-backport, apply the browser fix on that revision. Otherwise release the server first.
+Use `mise run release:status` to find the current release's `source_commit`. For a
+client-only backport, branch from that commit and cherry-pick the browser fix.
+If the branch predates `ship`, bring over the build tools first. Check that the
+tool versions still match the branch's Dockerfile and Cargo.lock.
+
+```bash
+git restore --source=origin/main --staged --worktree -- .cargo/config.toml tools/xtask mise.toml scripts/ci-lane.sh scripts/test-ci-lane.sh
+git commit -m "Use the faster build on the deployed client revision"
+```
+
+For changes that require a new backend, release the server first.
 The automatic publication workflow needs the [one-time cutover](#one-time-production-cutover)
 before the host can pick up published images.
 

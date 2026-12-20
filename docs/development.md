@@ -79,8 +79,7 @@ of `origin/main` and includes staged, unstaged and untracked files.
 | Map, claims editor, renderer or engine | `mise run ci:client` runs formatting, WASM Clippy and native tests for the four browser crates |
 | Server, shared code, public map assets, dependencies, unknown files, missing base or empty local diff | `mise run verify:all` |
 | Stylesheet only | View it in `mise run dev`. The release step builds the stylesheet. |
-| The repository tool | `mise run lint:tools` and `mise run test:tools` |
-| Workflows or the CI lane script | `mise run lint:ci` and `mise run test:ci` |
+| The repository tool or CI selection rules | `mise run verify:all` |
 | A Dockerfile | qualify the image from a `build-only` Deploy Images run ([deployment](deployment.md#coolify)) |
 
 `mise run verify:all` runs formatting, Clippy on native, WASM, gateway and tool targets,
@@ -89,6 +88,9 @@ PostgreSQL read only `TEST_DATABASE_URL`; `mise run test:db` (part of `mise run 
 recreates a `sequoia_test` database in this worktree's PostgreSQL for each run unless
 you set `TEST_DATABASE_URL` to another disposable database. Development data is never
 used for tests.
+
+The browser checks skip packaging. `mise run ship` and the image build enforce the
+WASM size budget. To check the release before merging, run `cargo xtask web --release`.
 
 Hosted CI uses the same path rules in `scripts/ci-lane.sh`. Only the full job starts
 PostgreSQL and runs `mise run ci`. A push to main can reuse a successful pull request
