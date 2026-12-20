@@ -1,0 +1,64 @@
+name: Browser build dependencies
+description: Restore the pinned toolchain and Cargo outputs prepared on main
+inputs:
+  kind:
+    description: map or checks
+    required: true
+  warm:
+    description: Populate a missing cache on main without running the tests
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: rust
+      shell: bash
+      run: |
+        version="$(python3 -c 'import tomllib; print(tomllib.load(open("mise.toml","rb"))["tools"]["rust"]["version"])')"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        key: browser-${{ inputs.kind }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', 'tools/xtask/Cargo.lock', 'tools/xtask/src/**', '.cargo/config.toml', 'mise.toml', 'mise.lock', '.github/actions/browser/action.yml', 'scripts/check-client.sh') }}
+        lookup-only: ${{ inputs.warm }}
+        path: |
+          ~/.rustup/toolchains/${{ steps.rust.outputs.version }}-x86_64-unknown-linux-gnu
+          ~/.cargo/registry
+          target
+          .data/browser-bin
+    - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        version: 2026.10.17
+        install_args: rust aqua:WebAssembly/binaryen aqua:tailwindlabs/tailwindcss
+        cache: false
+    - if: steps.cache.outputs.cache-hit == 'true' && inputs.warm != 'true'
+      shell: bash
+      env:
+        VERSION: ${{ steps.rust.outputs.version }}
+      run: rustup override set "$VERSION"
+    - if: steps.cache.outputs.cache-hit != 'true' && inputs.kind == 'map'
+      shell: bash
+      run: |
+        mkdir -p .data/browser-bin
+        cp "$(mise which wasm-opt)" "$(mise which tailwindcss)" .data/browser-bin/
+        cargo build --locked --manifest-path tools/xtask/Cargo.toml
+        install -s tools/xtask/target/debug/xtask .data/browser-bin/xtask
+    - if: inputs.warm == 'true' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+      run: |
+        if [[ "$KIND" == map ]]; then
+          cargo build --profile web --locked --target wasm32-unknown-unknown -p sequoia-client
+        else
+          bash scripts/check-client.sh --prepare
+        fi
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      if: inputs.warm == 'true' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+      with:
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+        path: |
+          ~/.rustup/toolchains/${{ steps.rust.outputs.version }}-x86_64-unknown-linux-gnu
+          ~/.cargo/registry
+          target
+          .data/browser-bin

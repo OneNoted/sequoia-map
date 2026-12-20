@@ -46,25 +46,66 @@ candidate() {
   echo "$refs"
 }
 
+map_only() {
+  git merge-base --is-ancestor "$1" HEAD &&
+    ! git diff --quiet "$1" HEAD -- client/src client/index.html client/input.css &&
+    git diff --quiet "$1" HEAD -- . ':!client/src' ':!client/index.html' ':!client/input.css' \
+      ':!docs' ':!README.md' ':!AGENTS.md' ':!.github/workflows/ci.yml'
+}
+
+release="$RUNNER_TEMP/baseline/release.json"
 if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
   base="$PR_BASE"
+  if map_only "$base" && baseline >/dev/null && map_only "$(jq -er .commit "$release")"; then
+    {
+      echo "tree=$tree"
+      echo 'matrix=["server"]'
+      echo 'map_only=true'
+      echo "map_base=$(jq -er '.map_base // .images.server' "$release")"
+    } >> "$GITHUB_OUTPUT"
+    exit 0
+  fi
 elif [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]] && previous="$(baseline)"; then
-  base="$(jq -er .commit "$RUNNER_TEMP/baseline/release.json")"
+  base="$(jq -er .commit "$release")"
   images="$previous"
 fi
-if [[ -n "${base:-}" ]] && git merge-base --is-ancestor "$base" HEAD &&
-   plan="$("$SELECTOR" release plan --base "$base" --head HEAD)"; then
-  selected="$(jq -ce .images <<< "$plan")"
-  echo "Selected $selected since $base."
+
+if [[ "${1:-}" == map ]]; then
+  map_only "${base:?No published baseline available}"
+  selected='["server"]'
+  for delay in 0 2 4 8; do
+    if ((delay)); then sleep "$delay"; fi
+    if prebuilt="$(candidate)"; then break; fi
+  done
+  [[ -n "$prebuilt" ]]
 else
-  echo "Building every image for a manual run or missing baseline."
+  cargo build --locked --manifest-path tools/xtask/Cargo.toml --no-default-features \
+    --config 'profile.dev.package."*".opt-level=0'
+  selector=tools/xtask/target/debug/xtask
+  key="$("$selector" release key --commit HEAD)"
+  echo "backend_key=$key" >> "$GITHUB_OUTPUT"
+  if [[ -n "${base:-}" ]] && git merge-base --is-ancestor "$base" HEAD &&
+     plan="$("$selector" release plan --base "$base" --head HEAD)"; then
+    selected="$(jq -ce .images <<< "$plan")"
+    echo "Selected $selected since $base."
+  else
+    echo "Building every image for a manual run or missing baseline."
+  fi
+  prebuilt='{}'
+  if [[ "$selected" != '[]' && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+    prebuilt="$(candidate)" || prebuilt='{}'
+  fi
 fi
 
-prebuilt='{}'
-if [[ "$selected" != '[]' && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
-  prebuilt="$(candidate)" || prebuilt='{}'
+map_base=''
+if ! jq -e 'index("server")' <<< "$selected" >/dev/null; then
+  if [[ -s "$release" ]]; then map_base="$(jq -r '.map_base // empty' "$release")"; fi
+elif [[ "${1:-}" == map ]] || { [[ -f "$RUNNER_TEMP/candidate/map-base" ]] && jq -e '.server' <<< "$prebuilt" >/dev/null; }; then
+  map_base="$(cat "$RUNNER_TEMP/candidate/map-base")"
+  [[ "$map_base" == "$(jq -er '.map_base // .images.server' "$release")" ]]
 fi
 {
+  echo "map_base=$map_base"
   echo "tree=$tree"
   echo "baseline=$images"
   echo "prebuilt=$prebuilt"

@@ -2,3 +2,6 @@ paths:
   ".github/workflows/{ci,deploy-images}.yml":
     ignore:
       - 'reusable workflow call "\$/\.github/workflows/build-images\.yml" at "uses" is not following the format'
+  ".github/workflows/{browser-cache,ci,build-images}.yml":
+    ignore:
+      - 'specifying action "\$/\.github/actions/browser" in invalid format because ref is missing'

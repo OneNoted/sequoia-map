@@ -15,7 +15,14 @@ after merging because a workflow token's push does not start workflows.
 Ordinary pushes to main also start [Deploy Images](../.github/workflows/deploy-images.yml).
 The last successful publication supplies unchanged digests. The selector
 recomputes the required images and reuses checked digests from the merged PR
-only when the Git tree matches. Missing candidates are rebuilt on main.
+only when the Git tree matches.
+
+Changes confined to the map’s source, HTML and CSS can replace just
+`/app/client/dist` in the published server image. The build checks the backend
+key and keeps the claims bundle. The release records the original base image
+so successive map changes do not accumulate layers. Main checks the tree,
+the base and the candidate digest before signing. Changes to shared code,
+the claims editor or the server use the regular image builds.
 The embedded source revision identifies the build commit. The signed release
 identifies the commit on main.
 

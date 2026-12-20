@@ -3,8 +3,6 @@ name: CI
 on:
   push:
     branches: ["main"]
-  repository_dispatch:
-    types: [map-merged]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
@@ -49,21 +47,20 @@ jobs:
       - name: Choose the checks
         id: lane
         env:
-          EVENT: ${{ github.event_name == 'repository_dispatch' && 'push' || github.event_name }}
-          BEFORE: ${{ github.event.before || github.event.client_payload.before || github.event.merge_group.base_sha }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci-lane.sh
 
       - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
-        if: steps.lane.outputs.lane != 'docs'
+        if: steps.lane.outputs.lane == 'full'
         with:
           version: 2026.10.17
           install_args: rust
           cache: false
 
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-        id: cache
-        if: steps.lane.outputs.lane != 'docs'
+        if: steps.lane.outputs.lane == 'full'
         with:
           key: ${{ steps.lane.outputs.lane }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -72,12 +69,17 @@ jobs:
             services/sequoia-ingest -> target
             tools/xtask -> target
 
+      - uses: $/.github/actions/browser
+        if: steps.lane.outputs.lane == 'client'
+        with:
+          kind: checks
+
       - name: Check client
-        if: steps.lane.outputs.lane == 'client' && (steps.lane.outputs.checked != 'true' || steps.cache.outputs.cache-hit != 'true')
-        run: mise run ci:client
+        if: steps.lane.outputs.lane == 'client'
+        run: bash scripts/check-client.sh
 
       - name: Check workspace
-        if: steps.lane.outputs.lane == 'full' && (steps.lane.outputs.checked != 'true' || steps.cache.outputs.cache-hit != 'true')
+        if: steps.lane.outputs.lane == 'full'
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/sequoia_test
         run: |
@@ -101,6 +103,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MAP_ONLY: ${{ needs.images.outputs.map_only }}
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY"
@@ -113,6 +116,6 @@ jobs:
             exit 0
           fi
           title="$(jq -r '.title' <<< "$pr")"
-          gh api --method PUT "$api/pulls/$PR/merge" -f sha="$HEAD_SHA" -f merge_method=squash \
-            -f commit_title="$title (#$PR)" | jq -e 'select(.merged) | .sha'
-          gh api --method POST "$api/dispatches" -f event_type=map-merged -f "client_payload[before]=$BASE_SHA"
+          merged="$(gh api --method PUT "$api/pulls/$PR/merge" -f sha="$HEAD_SHA" -f merge_method=squash \
+            -f commit_title="$title (#$PR)" | jq -er 'select(.merged) | .sha')"
+          gh api --method POST "$api/dispatches" -f event_type=map-merged -f "client_payload[merged]=$merged" -f "client_payload[map_only]=$MAP_ONLY"

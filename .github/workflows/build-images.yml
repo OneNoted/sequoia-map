@@ -7,6 +7,10 @@ on:
         type: boolean
         default: false
     outputs:
+      map_base:
+        value: ${{ jobs.changes.outputs.map_base }}
+      map_only:
+        value: ${{ jobs.changes.outputs.map_only }}
       matrix:
         value: ${{ jobs.changes.outputs.matrix }}
       baseline:
@@ -26,32 +30,25 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: read
       pull-requests: read
+      packages: write
     outputs:
+      map_base: ${{ steps.filter.outputs.map_base }}
+      map_only: ${{ steps.filter.outputs.map_only }}
       matrix: ${{ steps.filter.outputs.matrix }}
       tree: ${{ steps.filter.outputs.tree }}
       prebuilt: ${{ steps.filter.outputs.prebuilt }}
-      backend_key: ${{ steps.key.outputs.backend_key }}
+      backend_key: ${{ steps.filter.outputs.backend_key }}
       baseline: ${{ steps.filter.outputs.baseline }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 0
-
-      - name: Build The Release Selector
-        run: |
-          cargo build --locked --manifest-path tools/xtask/Cargo.toml --no-default-features \
-            --config 'profile.dev.package."*".opt-level=0'
-          echo "SELECTOR=${GITHUB_WORKSPACE}/tools/xtask/target/debug/xtask" >> "${GITHUB_ENV}"
-
-      - name: Record The Backend Key
-        id: key
-        run: echo "backend_key=$("${SELECTOR}" release key --commit "${GITHUB_SHA}")" >> "${GITHUB_OUTPUT}"
 
       - name: Detect Deploy-Relevant Changes
         id: filter
@@ -60,10 +57,32 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: bash ops/live/select.sh
 
+      - uses: $/.github/actions/browser
+        if: steps.filter.outputs.map_only == 'true'
+        with:
+          kind: map
+
+      - name: Build the map over the published server
+        if: steps.filter.outputs.map_only == 'true'
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          MAP_BASE: ${{ steps.filter.outputs.map_base }}
+        run: bash ops/live/map-image.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.filter.outputs.map_only == 'true'
+        with:
+          name: digest-${{ steps.filter.outputs.tree }}-server
+          path: |
+            server.digest
+            map-base
+          if-no-files-found: error
+          overwrite: true
+
   build-images:
     name: Build ${{ matrix.image }} Image
     needs: changes
-    if: needs.changes.outputs.matrix != '[]' && needs.changes.outputs.prebuilt == '{}'
+    if: needs.changes.outputs.map_only != 'true' && needs.changes.outputs.matrix != '[]' && needs.changes.outputs.prebuilt == '{}'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

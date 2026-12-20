@@ -93,8 +93,15 @@ The browser checks skip packaging. `mise run ship` and the image build enforce t
 WASM size budget. To check the release before merging, run `cargo xtask web --release`.
 
 Hosted CI uses the same path rules in `scripts/ci-lane.sh`. Only the full job starts
-PostgreSQL and runs `mise run ci`. A push to main can reuse a successful pull request
-run for the same tree and base when its dependency cache is warm.
+PostgreSQL and runs `mise run ci`. Automatic merges dispatch the release directly.
+A regular push to main can skip the checks when the same tree and base passed
+in a pull request. Neither decision depends on a cache hit.
+
+[Prepare browser dependencies](../.github/workflows/browser-cache.yml) runs
+on main. It looks up the pinned compiler, build tools and Cargo outputs for
+browser tests and the map release separately. A miss prepares the missing
+build without running tests. A PR can still build from scratch while the
+cache is being prepared.
 
 ## Rendering diagnostics
 

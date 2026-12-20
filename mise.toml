@@ -212,8 +212,8 @@ run = "bash ops/coolify/tofu.sh apply"
 description = "Lint the workflows and CI scripts"
 run = [
   "actionlint",
-  "shellcheck scripts/ci-lane.sh scripts/test-ci-lane.sh ops/live/select.sh",
-  "zizmor --offline --no-progress .github/workflows",
+  "shellcheck scripts/check-client.sh scripts/ci-lane.sh scripts/test-ci-lane.sh ops/live/select.sh ops/live/map-image.sh",
+  "zizmor --offline --no-progress .github/workflows .github/actions",
 ]
 
 [tasks."test:ci"]
@@ -222,11 +222,7 @@ run = "bash scripts/test-ci-lane.sh"
 
 [tasks."ci:client"]
 description = "Check the browser clients, renderer and map engine"
-run = [
-  "cargo fmt --all --check",
-  "cargo clippy --locked -p sequoia-client -p sequoia-claims-client -p sequoia-browser-map -p sequoia-map-engine --target wasm32-unknown-unknown -- -D warnings",
-  "cargo test --locked -p sequoia-client -p sequoia-claims-client -p sequoia-browser-map -p sequoia-map-engine",
-]
+run = "bash scripts/check-client.sh"
 
 [tasks.ci]
 description = "Run the hosted CI checks: formatting, Clippy and the PostgreSQL tests"
