@@ -250,6 +250,7 @@ impl Terrain {
             && let Some(slot) = self.decodes.remove(&tile.id)
             && let Decode::Ready(quality, bitmap) = slot.replace(Decode::Pending)
         {
+            waiting |= quality < tile.quality;
             if self.quality(tile.id).is_none_or(|have| have < quality) {
                 match self.build(device, queue, gl, tile, quality, &bitmap) {
                     Some(texture) => {
