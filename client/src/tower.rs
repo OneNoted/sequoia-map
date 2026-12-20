@@ -416,11 +416,14 @@ fn StatRow(
         }
     };
     let on_wheel = move |ev: web_sys::WheelEvent| {
+        if ev.ctrl_key() || ev.delta_y() == 0.0 {
+            return;
+        }
         ev.prevent_default();
         let value = level.get_untracked();
         if ev.delta_y() < 0.0 {
             set(value + 1);
-        } else if ev.delta_y() > 0.0 {
+        } else {
             set(value.saturating_sub(1));
         }
     };
