@@ -798,6 +798,7 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
                             Some(history_probe_nonce),
                         );
                         if should_wait_for_history_probe(history_is_available, probe_nonce) {
+                            route_mode_sync_in_flight.set(true);
                             return;
                         }
 
