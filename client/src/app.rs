@@ -778,7 +778,7 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
         move || {
             let path = location.pathname.get();
             let target_mode = map_mode_from_path(&path);
-            let current_mode = map_mode.get();
+            let current_mode = map_mode.get_untracked();
             let history_is_available = history_available.get();
             let probe_nonce = history_probe_nonce.get();
 
@@ -798,6 +798,7 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
                             Some(history_probe_nonce),
                         );
                         if should_wait_for_history_probe(history_is_available, probe_nonce) {
+                            route_mode_sync_in_flight.set(true);
                             return;
                         }
 
@@ -855,7 +856,7 @@ pub fn MapPage(entry_territory: Option<String>) -> impl IntoView {
     Effect::new({
         move || {
             let mode_now = map_mode.get();
-            let path_now = location.pathname.get();
+            let path_now = location.pathname.get_untracked();
 
             if route_mode_sync_in_flight.get() {
                 if map_mode_from_path(&path_now) == mode_now {
