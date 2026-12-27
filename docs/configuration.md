@@ -83,6 +83,11 @@ tiles until an earlier tile finishes. No decoded terrain cache is retained.
 The encoded cache is capped at four entries and 48 MiB; production's container
 limit is 768 MiB.
 
+The image sets `MALLOC_MMAP_THRESHOLD_=1048576` so that glibc returns the renderer's
+buffers to the system. Without it the freed memory stays with the process, and fewer than
+ten full-size renders in a row reach the container limit. Set it when running the
+binary outside the image too.
+
 ## Gateway and deployment settings
 
 The [gateway guide](../services/sequoia-ingest/README.md) owns ingest configuration,
