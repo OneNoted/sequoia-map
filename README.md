@@ -52,6 +52,7 @@ mise run verify
 ## Documentation
 
 - [Development](docs/development.md): setup, the dev stack, caches and checks.
+- [API](docs/api.md): how the server limits load.
 - [Configuration](docs/configuration.md): server settings and backend integration.
 - [Deployment and operations](docs/deployment.md): Compose, Coolify, backups and monitoring.
 - [Iris gateway](services/sequoia-ingest/README.md): enrollment, quorum and ingest settings.

@@ -1,6 +1,7 @@
 pub mod api;
 pub mod auth;
 pub mod claims;
+pub mod guard;
 pub mod history;
 pub mod http_util;
 pub mod ingest;
