@@ -141,6 +141,16 @@ pub(crate) fn build_app(state: AppState) -> Router {
             axum::routing::get(routes::map_image::get_map_png),
         )
         .route_layer(shared(1, 3));
+    let captures = Router::new()
+        .route(
+            "/api/history/captures",
+            axum::routing::get(routes::captures::captures),
+        )
+        .route(
+            "/api/history/captures/summary",
+            axum::routing::get(routes::captures::captures_summary),
+        )
+        .route_layer(shared(4, 256));
 
     let app = Router::new()
         .route("/", axum::routing::get(serve_map_root))
@@ -214,6 +224,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .merge(replay)
         .merge(history)
         .merge(images)
+        .merge(captures)
         .merge(routes::members::router());
 
     app.layer(CompressionLayer::new())

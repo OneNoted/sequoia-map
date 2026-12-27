@@ -192,6 +192,7 @@ pub struct AppState {
     pub next_seq: Arc<AtomicU64>,
     /// Owns ownership changes to the live map and their durable history.
     pub history: Arc<HistoryWriter>,
+    pub captures: Arc<crate::history::captures::Captures>,
     pub resource_metrics: Arc<crate::history::ticks::Metrics>,
     pub event_tx: broadcast::Sender<PreSerializedEvent>,
     pub guild_cache: Arc<DashMap<String, CachedGuild>>,
@@ -525,6 +526,7 @@ impl AppState {
             next_poll: Default::default(),
             next_seq: Arc::new(AtomicU64::new(0)),
             history: Arc::new(HistoryWriter::default()),
+            captures: Arc::default(),
             resource_metrics: Arc::default(),
             event_tx,
             guild_cache: Arc::new(DashMap::new()),
