@@ -102,7 +102,8 @@ pub struct Index {
     territories: Vec<String>,
     identities: HashMap<u32, Identity>,
     guilds: Vec<Guild>,
-    interned: HashMap<String, u32>,
+    by_uuid: HashMap<String, u32>,
+    by_name: HashMap<String, u32>,
 }
 
 impl Default for Index {
@@ -116,7 +117,8 @@ impl Default for Index {
             territories: Vec::new(),
             identities: HashMap::new(),
             guilds: Vec::new(),
-            interned: HashMap::new(),
+            by_uuid: HashMap::new(),
+            by_name: HashMap::new(),
         }
     }
 }
@@ -297,6 +299,10 @@ fn top<'a, T>(
         .collect()
 }
 
+fn is_made_up(uuid: &str) -> bool {
+    uuid.as_bytes().get(14) == Some(&b'5')
+}
+
 impl Index {
     fn knows(&self, batch: &Batch) -> bool {
         let ids = batch.rows.guild.iter().chain(&batch.rows.previous);
@@ -319,20 +325,27 @@ impl Index {
         }
         for (id, uuid, name, prefix) in guilds {
             let id = id as u32;
-            let key = if uuid.is_empty() { &name } else { &uuid };
-            let guild = match self.interned.get(key) {
-                Some(&guild) => guild,
-                None => {
-                    let guild = self.guilds.len() as u32;
-                    self.interned.insert(key.clone(), guild);
-                    self.guilds.push(Guild {
-                        uuid,
-                        shown: id,
-                        newest: 0,
-                    });
-                    guild
-                }
+            let uuid = if is_made_up(&uuid) { "" } else { &uuid };
+            let named = self.by_name.get(name.trim()).copied();
+            let known = if uuid.is_empty() {
+                named
+            } else {
+                let nameless = named.filter(|&guild| self.guilds[guild as usize].uuid.is_empty());
+                self.by_uuid.get(uuid).copied().or(nameless)
             };
+            let guild = known.unwrap_or_else(|| {
+                self.guilds.push(Guild {
+                    uuid: String::new(),
+                    shown: id,
+                    newest: 0,
+                });
+                self.guilds.len() as u32 - 1
+            });
+            if !uuid.is_empty() {
+                self.guilds[guild as usize].uuid = uuid.to_owned();
+                self.by_uuid.insert(uuid.to_owned(), guild);
+            }
+            self.by_name.entry(name.trim().to_owned()).or_insert(guild);
             self.identities.entry(id).or_insert(Identity {
                 guild,
                 name,
@@ -1046,6 +1059,50 @@ mod tests {
         let shown = json!({"uuid": "u-a", "name": "Alpha Reborn", "prefix": "ALR"});
         assert_eq!(ours["guild"], shown);
         assert_eq!(ours["captures"][3]["guild"], shown);
+    }
+
+    #[test]
+    fn records_without_a_real_id_join_the_guild_of_that_name() {
+        const MADE_UP: &str = "93bbc8a4-5623-5b74-abf9-92afcfa9d806";
+        const OTHER: &str = "36110dbb-a6bc-5994-a48d-a7d0725a0fb9";
+        const REAL: &str = "ee860b7c-9a1d-49cf-9f19-ab673ba0f23b";
+        let row = |id, uuid: &str, name: &str| (id, uuid.to_owned(), name.to_owned(), "SEQ".into());
+        let old = [row(10, MADE_UP, "Sequoia"), row(11, OTHER, "Gone")];
+        let new = [
+            row(12, REAL, "Sequoia"),
+            row(13, "u-d", "Sequoia"),
+            row(14, "", "Sequoia"),
+        ];
+        let rows = [
+            (1, 0, "01:00:00", 1, 10, 11),
+            (2, 0, "02:00:00", 1, 11, 10),
+            (3, 0, "03:00:00", 1, 12, 11),
+            (4, 0, "04:00:00", 1, 13, 14),
+        ];
+        let territories = || vec![(1, "Ragni".to_owned())];
+
+        let mut at_once = Index::default();
+        at_once.learn((territories(), [&old[..], &new[..]].concat()));
+        at_once.append(batch(&rows));
+        let mut later = Index::default();
+        later.learn((territories(), old.to_vec()));
+        later.append(batch(&rows[..2]));
+        later.learn((territories(), [&old[..], &new[..]].concat()));
+        later.append(batch(&rows[2..]));
+
+        for index in [&at_once, &later] {
+            let ours = Filter {
+                guild: guild(index, REAL),
+                ..Filter::default()
+            };
+            let found = page(index, ours, None, 10);
+            assert_eq!(found["total"], 4);
+            assert_eq!(found["guild"]["uuid"], REAL);
+            assert_eq!(found["captures"][3]["guild"]["uuid"], REAL);
+            assert_eq!(found["captures"][3]["previous"]["uuid"], Value::Null);
+            assert_eq!(found["captures"][0]["guild"]["uuid"], "u-d");
+            assert_eq!(index.find_guild(MADE_UP), None);
+        }
     }
 
     #[test]
