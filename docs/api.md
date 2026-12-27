@@ -44,7 +44,9 @@ curl 'https://map.example.com/api/history/captures?guild=SEQ&territory=ragni&lim
 ```
 
 - `total` counts the whole window, not the page.
-- Guilds appear under their newest recorded name. `uuid` is null for a few old records.
+- Guilds appear under their newest recorded name. Imported records from before February 2026
+  carry no real guild ID, so they belong to the guild that has their name. `uuid` is null for
+  guilds that only appear in those.
 - `held_seconds` is how long the previous owner had held the territory. It is null when
   their own capture is not on record.
 - `next` is null on the last page. Treat it as opaque. It stays valid when new captures
