@@ -169,6 +169,8 @@ ARG SOURCE_COMMIT=
 # The commit the embedded clients were built from, whatever SOURCE_COMMIT a platform sets.
 RUN printf '%s\n' "${SOURCE_COMMIT}" > /app/source-commit
 
+# https://sourceware.org/glibc/manual/latest/html_node/Memory-Allocation-Tunables.html
+ENV MALLOC_MMAP_THRESHOLD_=1048576
 ENV RUST_LOG=info
 ENV SOURCE_COMMIT=${SOURCE_COMMIT}
 EXPOSE 3000

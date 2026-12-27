@@ -19,7 +19,7 @@ use crate::client_release::{
     self, CLAIMS_CLIENT, MAP_CLIENT, ServedClient, ServedRelease, ServedReleases, Snapshot,
 };
 use crate::config::client_root;
-use crate::routes;
+use crate::routes::{self, guard::Guard};
 use crate::state::AppState;
 
 const X_ROBOTS_TAG: &str = "x-robots-tag";
@@ -63,6 +63,95 @@ pub(crate) fn build_app(state: AppState) -> Router {
         }
     };
 
+    let guard = Guard::default();
+    let shared = |running, waiting| {
+        middleware::from_fn_with_state(guard.lane(running, waiting), routes::guard::share)
+    };
+    let upstream = Router::new()
+        .route(
+            "/api/guild/{name}",
+            axum::routing::get(routes::api::get_guild),
+        )
+        .route(
+            "/api/guilds/online",
+            axum::routing::get(routes::api::get_guilds_online),
+        )
+        .route(
+            "/api/guilds/catalog",
+            axum::routing::get(routes::claims::get_guild_catalog),
+        )
+        .route(
+            "/api/map/intel",
+            axum::routing::get(routes::api::get_map_intel),
+        )
+        .route(
+            "/api/map/intel/overlay",
+            axum::routing::get(routes::api::get_map_intel_overlay),
+        )
+        .route_layer(shared(8, 64));
+    let seasons = Router::new()
+        .route(
+            "/api/season/windows",
+            axum::routing::get(routes::api::get_season_windows),
+        )
+        .route(
+            "/api/season/series",
+            axum::routing::get(routes::api::get_season_series),
+        )
+        .route(
+            "/api/season/race",
+            axum::routing::get(routes::api::get_season_race),
+        )
+        .route_layer(shared(2, 32));
+    let replay = Router::new()
+        .route(
+            "/api/history/at",
+            axum::routing::get(routes::history::history_at),
+        )
+        .route_layer(shared(2, 32));
+    let history = Router::new()
+        .route(
+            "/api/history/events",
+            axum::routing::get(routes::history::history_events),
+        )
+        .route(
+            "/api/history/sr-samples",
+            axum::routing::get(routes::history::history_sr_samples),
+        )
+        .route(
+            "/api/history/bounds",
+            axum::routing::get(routes::history::history_bounds),
+        )
+        .route(
+            "/api/history/heat/meta",
+            axum::routing::get(routes::history::history_heat_meta),
+        )
+        .route(
+            "/api/history/heat",
+            axum::routing::get(routes::history::history_heat),
+        )
+        .route_layer(shared(2, 32));
+    let images = Router::new()
+        .route(
+            "/api/live/map.webp",
+            axum::routing::get(routes::map_image::get_map_webp),
+        )
+        .route(
+            "/api/live/map.png",
+            axum::routing::get(routes::map_image::get_map_png),
+        )
+        .route_layer(shared(1, 3));
+    let captures = Router::new()
+        .route(
+            "/api/history/captures",
+            axum::routing::get(routes::captures::captures),
+        )
+        .route(
+            "/api/history/captures/summary",
+            axum::routing::get(routes::captures::captures_summary),
+        )
+        .route_layer(shared(4, 256));
+
     let app = Router::new()
         .route("/", axum::routing::get(serve_map_root))
         .route("/index.html", axum::routing::get(redirect_index_to_root))
@@ -79,52 +168,12 @@ pub(crate) fn build_app(state: AppState) -> Router {
             axum::routing::get(routes::api::get_live_state),
         )
         .route(
-            "/api/live/map.webp",
-            axum::routing::get(routes::map_image::get_map_webp),
-        )
-        .route(
-            "/api/live/map.png",
-            axum::routing::get(routes::map_image::get_map_png),
-        )
-        .route(
-            "/api/guild/{name}",
-            axum::routing::get(routes::api::get_guild),
-        )
-        .route(
-            "/api/guilds/online",
-            axum::routing::get(routes::api::get_guilds_online),
-        )
-        .route(
-            "/api/guilds/catalog",
-            axum::routing::get(routes::claims::get_guild_catalog),
-        )
-        .route(
             "/api/claims/bootstrap/geometry",
             axum::routing::get(routes::claims::get_claims_bootstrap_geometry),
         )
         .route(
             "/api/season/scalar/current",
             axum::routing::get(routes::api::get_season_scalar_current),
-        )
-        .route(
-            "/api/season/windows",
-            axum::routing::get(routes::api::get_season_windows),
-        )
-        .route(
-            "/api/season/series",
-            axum::routing::get(routes::api::get_season_series),
-        )
-        .route(
-            "/api/season/race",
-            axum::routing::get(routes::api::get_season_race),
-        )
-        .route(
-            "/api/map/intel",
-            axum::routing::get(routes::api::get_map_intel),
-        )
-        .route(
-            "/api/map/intel/overlay",
-            axum::routing::get(routes::api::get_map_intel_overlay),
         )
         .route(
             "/api/claims",
@@ -166,34 +215,16 @@ pub(crate) fn build_app(state: AppState) -> Router {
             axum::routing::get(routes::war_activity::get_war_activity)
                 .layer(middleware::map_response(routes::http_util::mark_private)),
         )
-        .route(
-            "/api/history/at",
-            axum::routing::get(routes::history::history_at),
-        )
-        .route(
-            "/api/history/events",
-            axum::routing::get(routes::history::history_events),
-        )
-        .route(
-            "/api/history/sr-samples",
-            axum::routing::get(routes::history::history_sr_samples),
-        )
-        .route(
-            "/api/history/bounds",
-            axum::routing::get(routes::history::history_bounds),
-        )
-        .route(
-            "/api/history/heat/meta",
-            axum::routing::get(routes::history::history_heat_meta),
-        )
-        .route(
-            "/api/history/heat",
-            axum::routing::get(routes::history::history_heat),
-        )
         .route("/api", axum::routing::any(api_not_found))
         .route("/api/{*path}", axum::routing::any(api_not_found))
         .route("/claims", axum::routing::get(serve_claims_route))
         .route("/claims/{*path}", axum::routing::get(serve_claims_route))
+        .merge(upstream)
+        .merge(seasons)
+        .merge(replay)
+        .merge(history)
+        .merge(images)
+        .merge(captures)
         .merge(routes::members::router());
 
     app.layer(CompressionLayer::new())

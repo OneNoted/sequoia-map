@@ -104,6 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tokio::spawn(services::territory_poller::run(state.clone()));
     tokio::spawn(history::ticks::run(state.clone()));
+    tokio::spawn(history::captures::run(state.clone()));
     tokio::spawn(services::warcontroller_poller::run(state.clone()));
     tokio::spawn(services::guild_evictor::run(state.clone()));
     tokio::spawn(services::extra_data_loader::run(state.clone()));

@@ -2,6 +2,7 @@
 //! compact storage (migrations 013 and 014), bounded reads and conversion from the legacy tables.
 
 pub mod archive;
+pub mod captures;
 pub mod checkpoint;
 pub mod convert;
 pub mod read;
