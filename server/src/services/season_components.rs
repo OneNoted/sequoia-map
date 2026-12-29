@@ -94,7 +94,7 @@ pub async fn build_components(
 
     let observation_rows: Vec<ObservationRow> = sqlx::query_as(
         "SELECT guild_name, observed_at, season_rating, territory_count \
-         FROM season_guild_observations \
+         FROM season_samples \
          WHERE season_id = $1 \
            AND LOWER(guild_name) = ANY($2) \
            AND observed_at >= $3 \

@@ -257,7 +257,7 @@ async fn persist_guild_observations(
     }
 
     let mut query_builder = QueryBuilder::<Postgres>::new(
-        "INSERT INTO season_guild_observations \
+        "INSERT INTO season_samples \
          (observed_at, season_id, guild_name, guild_uuid, guild_prefix, territory_count, season_rating, sr_gain_5m, sample_rank) ",
     );
     query_builder.push_values(rows, |mut builder, row| {
@@ -272,7 +272,6 @@ async fn persist_guild_observations(
             .push_bind(row.sr_gain_5m)
             .push_bind(row.sample_rank);
     });
-    query_builder.push(" ON CONFLICT (observed_at, guild_name) DO NOTHING");
     query_builder
         .build()
         .execute(pool)
@@ -642,7 +641,7 @@ mod tests {
         crate::db_migrations::run(&pool)
             .await
             .expect("run migrations");
-        sqlx::query("TRUNCATE TABLE season_guild_observations, season_guild_latest")
+        sqlx::query("TRUNCATE TABLE season_guild_observations, season_change, season_poll, season_guild_latest")
             .execute(&pool)
             .await
             .expect("truncate season observations");
@@ -670,7 +669,7 @@ mod tests {
 
         // The gain compares with the guild's previous observation, within one season only.
         let gains: Vec<(DateTime<Utc>, Option<i32>)> = sqlx::query_as(
-            "SELECT observed_at, sr_gain_5m FROM season_guild_observations \
+            "SELECT observed_at, sr_gain_5m FROM season_samples \
              WHERE guild_name = 'Alpha' AND observed_at IN ($1, $2, $3) ORDER BY observed_at",
         )
         .bind(start)

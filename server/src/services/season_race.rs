@@ -153,22 +153,11 @@ pub async fn build_race_response(
         .or(fallback_scalar);
 
     let latest_rows: Vec<LatestGuildRow> = sqlx::query_as(
-        // The window can end before the season's last observation, so each guild of the
-        // season is probed through (guild_name, observed_at DESC) for its newest row inside it.
         "SELECT latest.guild_name, COALESCE(latest.guild_uuid, ''), COALESCE(latest.guild_prefix, ''), \
                 latest.territory_count, latest.season_rating, latest.observed_at \
          FROM season_guild_latest guild \
-         CROSS JOIN LATERAL ( \
-             SELECT guild_name, guild_uuid, guild_prefix, territory_count, season_rating, observed_at \
-             FROM season_guild_observations \
-             WHERE guild_name = guild.guild_name \
-               AND season_id = guild.season_id \
-               AND observed_at >= $2 \
-               AND observed_at <= $3 \
-             ORDER BY observed_at DESC \
-             LIMIT 1 \
-         ) latest \
-         WHERE guild.season_id = $1 \
+         CROSS JOIN LATERAL season_at(guild.guild_name, $3, guild.season_id) latest \
+         WHERE guild.season_id = $1 AND latest.observed_at >= $2 \
          ORDER BY latest.season_rating DESC, latest.territory_count DESC, latest.guild_name ASC \
          LIMIT $4",
     )
@@ -207,7 +196,7 @@ pub async fn build_race_response(
     let guild_names: Vec<String> = latest_rows.iter().map(|row| row.0.clone()).collect();
     let recent_rows: Vec<SeriesRow> = sqlx::query_as(
         "SELECT guild_name, observed_at, season_rating, territory_count \
-         FROM season_guild_observations \
+         FROM season_samples \
          WHERE season_id = $1 \
            AND guild_name = ANY($2) \
            AND observed_at >= $3 \
@@ -227,7 +216,7 @@ pub async fn build_race_response(
          FROM ( \
              SELECT DISTINCT ON (guild_name, date_trunc('hour', observed_at)) \
                  guild_name, observed_at, season_rating, territory_count \
-             FROM season_guild_observations \
+             FROM season_samples \
              WHERE season_id = $1 \
                AND guild_name = ANY($2) \
                AND observed_at >= $3 \

@@ -476,21 +476,18 @@ pub async fn takes_between(
     .await
 }
 
-/// Each season's first and last observation, one index probe per season.
 pub async fn season_windows(
     pool: &sqlx::PgPool,
 ) -> Result<Vec<(i32, DateTime<Utc>, DateTime<Utc>)>, sqlx::Error> {
     sqlx::query_as(
-        "WITH RECURSIVE seasons(id) AS ( \
-             SELECT max(season_id) FROM season_guild_observations \
+        "SELECT season_id, min(first_seen), max(last_seen) FROM ( \
+             SELECT season_id, observed_at AS first_seen, observed_at AS last_seen \
+             FROM season_unpacked WHERE observed_at >= (SELECT visible_since FROM season_storage) \
              UNION ALL \
-             SELECT (SELECT max(season_id) FROM season_guild_observations WHERE season_id < s.id) \
-             FROM seasons s WHERE s.id IS NOT NULL \
-         ) \
-         SELECT id, \
-             (SELECT min(observed_at) FROM season_guild_observations WHERE season_id = id), \
-             (SELECT max(observed_at) FROM season_guild_observations WHERE season_id = id) \
-         FROM seasons WHERE id IS NOT NULL ORDER BY id DESC",
+             SELECT season_id, CASE WHEN first_seen >= visible_since THEN first_seen \
+                 ELSE (SELECT min(observed_at) FROM season_poll WHERE id = ANY(sightings) AND observed_at >= visible_since) END, \
+                 last_seen FROM season_change CROSS JOIN season_storage WHERE last_seen >= visible_since \
+         ) ranges GROUP BY season_id ORDER BY season_id DESC",
     )
     .fetch_all(pool)
     .await

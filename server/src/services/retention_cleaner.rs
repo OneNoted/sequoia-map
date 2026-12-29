@@ -59,44 +59,24 @@ async fn run_cleanup_once(
             }
         };
 
-    let total_season_observations = match expire_season_observations(pool, season_cutoff).await {
-        Ok(removed) => removed,
-        Err(e) => {
-            warn!("Failed to delete old season guild observations: {e}");
-            0
-        }
-    };
-
-    if total_events > 0
-        || total_snapshots > 0
-        || total_scalar_samples > 0
-        || total_season_observations > 0
+    if let Err(e) = sqlx::query(
+        "WITH cutoff AS ( \
+             UPDATE season_storage SET visible_since = greatest(visible_since, $1) \
+             RETURNING visible_since \
+         ) DELETE FROM season_guild_latest WHERE observed_at < (SELECT visible_since FROM cutoff)",
+    )
+    .bind(season_cutoff)
+    .execute(pool)
+    .await
     {
+        warn!("Failed to expire season observations: {e}");
+    }
+
+    if total_events > 0 || total_snapshots > 0 || total_scalar_samples > 0 {
         info!(
-            "Retention cleanup: removed {total_events} events and {total_snapshots} snapshots older than {territory_retention_days}d; removed {total_scalar_samples} scalar samples and {total_season_observations} season observations older than {season_retention_days}d"
+            "Retention cleanup: removed {total_events} events and {total_snapshots} snapshots older than {territory_retention_days}d; removed {total_scalar_samples} scalar samples older than {season_retention_days}d"
         );
     }
-}
-
-/// Delete season observations older than the cutoff, along with latest rows that no longer
-/// have one. Both happen in one transaction so a latest row never outlives its observations.
-async fn expire_season_observations(
-    pool: &sqlx::PgPool,
-    season_cutoff: chrono::DateTime<chrono::Utc>,
-) -> Result<i64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    let removed = sqlx::query("DELETE FROM season_guild_observations WHERE observed_at < $1")
-        .bind(season_cutoff)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    // A guild's newest observation is older than the cutoff only once all of them are gone.
-    sqlx::query("DELETE FROM season_guild_latest WHERE observed_at < $1")
-        .bind(season_cutoff)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(removed as i64)
 }
 
 #[cfg(test)]
@@ -130,7 +110,7 @@ mod tests {
             .await
             .expect("run migrations");
         sqlx::query(
-            "TRUNCATE TABLE season_scalar_samples, season_guild_observations, season_guild_latest, guild_color_cache RESTART IDENTITY",
+            "TRUNCATE TABLE season_scalar_samples, season_guild_observations, season_change, season_poll, season_guild_latest, guild_color_cache RESTART IDENTITY",
         )
         .execute(&pool)
         .await
@@ -168,7 +148,7 @@ mod tests {
         .expect("insert current sample");
 
         sqlx::query(
-            "INSERT INTO season_guild_observations \
+            "INSERT INTO season_samples \
              (observed_at, season_id, guild_name, guild_uuid, guild_prefix, territory_count, season_rating) \
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
@@ -183,7 +163,7 @@ mod tests {
         .await
         .expect("insert old season observation");
         sqlx::query(
-            "INSERT INTO season_guild_observations \
+            "INSERT INTO season_samples \
              (observed_at, season_id, guild_name, guild_uuid, guild_prefix, territory_count, season_rating) \
              VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
@@ -212,19 +192,22 @@ mod tests {
             .expect("select remaining season");
         assert_eq!(season.0, 29);
 
-        let obs_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM season_guild_observations")
+        let obs_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM season_samples")
             .fetch_one(&pool)
             .await
             .expect("count remaining season observations");
         assert_eq!(obs_count.0, 1);
 
-        let obs_season: (i32,) =
-            sqlx::query_as("SELECT season_id FROM season_guild_observations LIMIT 1")
-                .fetch_one(&pool)
-                .await
-                .expect("select remaining season observation");
+        let obs_season: (i32,) = sqlx::query_as("SELECT season_id FROM season_samples LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .expect("select remaining season observation");
         assert_eq!(obs_season.0, 29);
 
+        sqlx::query("UPDATE season_storage SET visible_since = '-infinity'")
+            .execute(&pool)
+            .await
+            .expect("reset retention");
         sqlx::query("SELECT pg_advisory_unlock($1)")
             .bind(REAL_DB_TEST_LOCK)
             .execute(&mut *lock_conn)
