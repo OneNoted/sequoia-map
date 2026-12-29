@@ -214,7 +214,7 @@ impl MapImages {
 }
 
 impl Shared {
-    fn render(&self, scene: &MapScene, key: ImageKey) -> Result<Bytes, MapImageError> {
+    fn render(self: &Arc<Self>, scene: &MapScene, key: ImageKey) -> Result<Bytes, MapImageError> {
         let (spec, _) = key;
         let assets = self.assets()?;
         let frame = Frame::for_width(spec.width);
@@ -223,7 +223,7 @@ impl Shared {
         let terrain_done = Instant::now();
         paint::paint(&mut canvas, scene, frame, &assets);
         let paint_done = Instant::now();
-        let bytes = Bytes::from(encode::encode(&canvas, spec.format)?);
+        let bytes = Bytes::from(encode::encode(&canvas, spec.format)?.into_boxed_slice());
         drop(canvas);
         tracing::info!(
             width = frame.width(),
@@ -257,7 +257,7 @@ impl Shared {
     }
 
     /// Keeps only the newest image per format and width; older scenes are never served again.
-    fn remember(&self, key: ImageKey, bytes: Bytes) {
+    fn remember(self: &Arc<Self>, key: ImageKey, bytes: Bytes) {
         let mut cache = lock(&self.encoded);
         cache.retain(|((spec, _), _)| *spec != key.0);
         // Serve oversized exports without retaining them: even one entry must fit
@@ -271,6 +271,14 @@ impl Shared {
         {
             cache.pop_back();
         }
+        let shared = Arc::downgrade(self);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(shared) = shared.upgrade() {
+                lock(&shared.encoded).retain(|(cached, _)| *cached != key);
+            }
+        });
     }
 }
 
@@ -287,8 +295,20 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn oversized_exports_are_not_retained_or_replaced_with_a_stale_scene() {
+    #[tokio::test(start_paused = true)]
+    async fn unused_images_expire_after_the_scene_minute() {
+        let images = MapImages::new("/nonexistent-map-assets");
+        let key = (ImageSpec::new(ImageFormat::Png, None).unwrap(), 1);
+        images.shared.remember(key, Bytes::from_static(b"preview"));
+        tokio::time::advance(std::time::Duration::from_secs(59)).await;
+        assert!(images.shared.cached(key).is_some());
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(images.shared.cached(key).is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_exports_are_not_retained_or_replaced_with_a_stale_scene() {
         let images = MapImages::new("/nonexistent-map-assets");
         let spec = ImageSpec::new(ImageFormat::Png, None).expect("default width");
         let other = ImageSpec::new(ImageFormat::Webp, None).expect("default width");
