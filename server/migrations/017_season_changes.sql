@@ -33,15 +33,22 @@ CREATE VIEW season_unpacked AS
 SELECT * FROM season_guild_observations
 WHERE observed_at >= (SELECT packed_before FROM season_storage);
 
-CREATE VIEW season_samples AS
-SELECT * FROM season_unpacked WHERE observed_at >= (SELECT visible_since FROM season_storage)
+CREATE FUNCTION season_range(lo timestamptz, hi timestamptz)
+RETURNS SETOF season_guild_observations LANGUAGE sql STABLE AS $$
+SELECT * FROM season_unpacked
+WHERE observed_at >= (SELECT visible_since FROM season_storage) AND observed_at BETWEEN lo AND hi
 UNION ALL
 SELECT s.observed_at, c.season_id, c.guild_name, c.guild_uuid, c.guild_prefix,
        c.territory_count, c.season_rating, s.created_at, s.sr_gain_5m, s.sample_rank
 FROM season_change c
 CROSS JOIN LATERAL unnest(sightings, created, gains, ranks)
     AS s(observed_at, created_at, sr_gain_5m, sample_rank)
-WHERE s.observed_at >= (SELECT visible_since FROM season_storage);
+WHERE c.day BETWEEN (lo AT TIME ZONE 'UTC')::date AND (hi AT TIME ZONE 'UTC')::date
+  AND s.observed_at >= (SELECT visible_since FROM season_storage)
+  AND s.observed_at BETWEEN lo AND hi
+$$;
+
+CREATE VIEW season_samples AS SELECT * FROM season_range('-infinity', 'infinity');
 
 CREATE FUNCTION record_season_sample() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE

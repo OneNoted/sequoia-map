@@ -227,7 +227,7 @@ async fn season_leaderboard_at(
                 o.territory_count, o.season_rating, o.sr_gain_5m, o.sample_rank \
          FROM UNNEST($2::text[]) AS g(name) \
          CROSS JOIN LATERAL ( \
-             SELECT * FROM season_guild_observations \
+             SELECT * FROM season_samples \
              WHERE guild_name = g.name AND observed_at <= $1 \
              ORDER BY observed_at DESC LIMIT 1 \
          ) o",
@@ -518,7 +518,7 @@ pub async fn history_sr_samples(
     let season_sr_rows: Vec<SeasonObservationRow> = sqlx::query_as::<_, SeasonObservationRow>(
         "SELECT observed_at, season_id, guild_name, guild_uuid, guild_prefix, territory_count, \
                 season_rating, sr_gain_5m, sample_rank \
-         FROM season_guild_observations \
+         FROM season_range($1, $2) \
          WHERE observed_at > $1 AND observed_at <= $2 \
          ORDER BY observed_at ASC, sample_rank ASC NULLS LAST, season_rating DESC, \
                   territory_count DESC, guild_name ASC \
@@ -1043,7 +1043,7 @@ mod tests {
 
         let sr_sample_time = now - chrono::TimeDelta::seconds(30);
         sqlx::query(
-            "INSERT INTO season_guild_observations \
+            "INSERT INTO season_samples \
              (observed_at, season_id, guild_name, guild_uuid, guild_prefix, territory_count, \
               season_rating, sr_gain_5m, sample_rank) \
              VALUES \
