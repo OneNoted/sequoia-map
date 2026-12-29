@@ -31,7 +31,8 @@ time and ID. The exporter compares every field against a second scan of the
 same snapshot before sealing it. The source column warning covers the two
 aliases above and the required absence of raw payloads. Back up both dataset
 files, the Parquet files and their seals. Repeat `check` after freezing writes
-at cutover. It fails on new months without seals or changes to sealed months. Preserve the sequence high water mark and idempotency keys on the
+at cutover. It fails on new months without seals or changes to sealed months.
+Preserve the sequence high water mark and idempotency keys on the
 destination. Until those keys are accounted for, keep full reports in the database.
 
 ## Gateway

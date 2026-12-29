@@ -370,11 +370,11 @@ See [gateway configuration](../services/sequoia-ingest/README.md) and
 
 The backup container writes a gzip-compressed logical dump directly to a private
 partial file. A successful dump is renamed into `/backups/scheduled`. Restarts
-respect the last completion time. The defaults are one per day and two local
+respect the last completion time. The defaults are one every six hours and two local
 copies. Set positive integers for `BACKUP_INTERVAL_HOURS` and `BACKUP_KEEP`.
 Earlier and manual backups outside that directory stay untouched.
 
-Schedule `ops/backup/offsite.sh` after the daily dump on a trusted host with
+Schedule `ops/backup/offsite.sh` after each scheduled dump on a trusted host with
 a dedicated initialized Restic repository in the backup bucket. Set
 `SEQUOIA_COMPOSE_EXEC` to the remote Compose command, `RESTIC_REPOSITORY`
 to the map prefix, and supply Restic and bucket credentials there only.
