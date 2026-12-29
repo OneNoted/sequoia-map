@@ -310,15 +310,10 @@ pub async fn list_resolved_windows(
     .await
     .map_err(|_| SeasonDataError::Internal)?;
 
-    let inferred_rows: Vec<InferredSeasonRow> = sqlx::query_as(
-        "SELECT season_id, MIN(observed_at), MAX(observed_at) \
-         FROM season_guild_observations \
-         GROUP BY season_id \
-         ORDER BY season_id ASC",
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|_| SeasonDataError::Internal)?;
+    let mut inferred_rows: Vec<InferredSeasonRow> = crate::history::read::season_windows(pool)
+        .await
+        .map_err(|_| SeasonDataError::Internal)?;
+    inferred_rows.reverse();
 
     let windows = merge_windows(metadata_rows, inferred_rows, active, api_windows);
     Ok(windows)
