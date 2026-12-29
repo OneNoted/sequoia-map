@@ -95,7 +95,7 @@ The guild, season, map intel, map image and history endpoints share one guard
 
 - Identical requests at the same time share one computation.
 - An answer with a public `max-age` is reused for that long, with an `Age` header. At most
-  24 MiB of answers up to 4 MiB each are kept.
+  8 MiB of answers up to 4 MiB each are kept.
 - Each group of endpoints runs a few computations at once and queues a bounded number. Past
   that it answers 503 with `Retry-After`.
 

@@ -13,7 +13,7 @@ use futures::future::{BoxFuture, Shared};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-const KEPT_BYTES: usize = 24 * 1024 * 1024;
+const KEPT_BYTES: usize = 8 * 1024 * 1024;
 const KEPT_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 const KEPT_ANSWERS: usize = 1024;
 
@@ -161,14 +161,17 @@ pub async fn share(State(lane): State<Lane>, request: Request, next: Next) -> Re
                     let _admitted = admitted;
                     let _running = running.acquire_owned().await.ok()?;
                     let (parts, body) = next.run(request).await.into_parts();
-                    let answer = Arc::new(Answer {
+                    let mut answer = Answer {
                         status: parts.status,
                         headers: parts.headers,
                         body: to_bytes(body, usize::MAX).await.ok()?,
                         made: Instant::now(),
-                    });
+                    };
+                    if answer.body.is_unique() && answer.reusable_for().is_some() {
+                        answer.body = Bytes::from(Vec::from(answer.body).into_boxed_slice());
+                    }
                     guard.settle(&key_of, &answer);
-                    Some(answer)
+                    Some(Arc::new(answer))
                 });
                 let pending = work.map(|answer| answer.ok().flatten()).boxed().shared();
                 let entry = Entry {
