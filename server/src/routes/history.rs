@@ -226,11 +226,7 @@ async fn season_leaderboard_at(
         "SELECT o.observed_at, o.season_id, o.guild_name, o.guild_uuid, o.guild_prefix, \
                 o.territory_count, o.season_rating, o.sr_gain_5m, o.sample_rank \
          FROM UNNEST($2::text[]) AS g(name) \
-         CROSS JOIN LATERAL ( \
-             SELECT * FROM season_samples \
-             WHERE guild_name = g.name AND observed_at <= $1 \
-             ORDER BY observed_at DESC LIMIT 1 \
-         ) o",
+         CROSS JOIN LATERAL season_at(g.name, $1) o",
     )
     .bind(target)
     .bind(guild_names)

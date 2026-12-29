@@ -155,20 +155,9 @@ pub async fn build_race_response(
     let latest_rows: Vec<LatestGuildRow> = sqlx::query_as(
         "SELECT latest.guild_name, COALESCE(latest.guild_uuid, ''), COALESCE(latest.guild_prefix, ''), \
                 latest.territory_count, latest.season_rating, latest.observed_at \
-         FROM ( \
-             SELECT * FROM season_guild_latest \
-             WHERE season_id = $1 AND observed_at BETWEEN $2 AND $3 \
-             UNION ALL \
-             SELECT prior.* FROM season_guild_latest guild \
-             CROSS JOIN LATERAL ( \
-                 SELECT season_id, guild_name, guild_uuid, guild_prefix, territory_count, season_rating, observed_at \
-                 FROM season_samples \
-                 WHERE guild_name = guild.guild_name AND season_id = guild.season_id \
-                   AND observed_at BETWEEN $2 AND $3 \
-                 ORDER BY observed_at DESC LIMIT 1 \
-             ) prior \
-             WHERE guild.season_id = $1 AND guild.observed_at > $3 \
-         ) latest \
+         FROM season_guild_latest guild \
+         CROSS JOIN LATERAL season_at(guild.guild_name, $3, guild.season_id) latest \
+         WHERE guild.season_id = $1 AND latest.observed_at >= $2 \
          ORDER BY latest.season_rating DESC, latest.territory_count DESC, latest.guild_name ASC \
          LIMIT $4",
     )

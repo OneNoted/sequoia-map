@@ -485,7 +485,7 @@ pub async fn season_windows(
              FROM season_unpacked WHERE observed_at >= (SELECT visible_since FROM season_storage) \
              UNION ALL \
              SELECT season_id, CASE WHEN first_seen >= visible_since THEN first_seen \
-                 ELSE (SELECT min(t) FROM unnest(sightings) t WHERE t >= visible_since) END, \
+                 ELSE (SELECT min(observed_at) FROM season_poll WHERE id = ANY(sightings) AND observed_at >= visible_since) END, \
                  last_seen FROM season_change CROSS JOIN season_storage WHERE last_seen >= visible_since \
          ) ranges GROUP BY season_id ORDER BY season_id DESC",
     )

@@ -1,3 +1,10 @@
+CREATE TABLE season_poll (
+    id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    observed_at timestamptz NOT NULL,
+    created_at timestamptz NOT NULL,
+    UNIQUE (observed_at, created_at)
+);
+
 CREATE TABLE season_change (
     guild_name text NOT NULL,
     day date NOT NULL,
@@ -8,13 +15,11 @@ CREATE TABLE season_change (
     guild_prefix text,
     first_seen timestamptz NOT NULL,
     last_seen timestamptz NOT NULL,
-    sightings timestamptz[] NOT NULL,
-    created timestamptz[] NOT NULL,
+    sightings integer[] NOT NULL,
     gains integer[] NOT NULL,
     ranks integer[] NOT NULL,
     UNIQUE NULLS NOT DISTINCT (guild_name, day, season_id, season_rating, territory_count, guild_uuid, guild_prefix),
-    CHECK (cardinality(sightings) = cardinality(created)
-       AND cardinality(sightings) = cardinality(gains)
+    CHECK (cardinality(sightings) = cardinality(gains)
        AND cardinality(sightings) = cardinality(ranks))
 );
 
@@ -38,38 +43,45 @@ RETURNS SETOF season_guild_observations LANGUAGE sql STABLE AS $$
 SELECT * FROM season_unpacked
 WHERE observed_at >= (SELECT visible_since FROM season_storage) AND observed_at BETWEEN lo AND hi
 UNION ALL
-SELECT s.observed_at, c.season_id, c.guild_name, c.guild_uuid, c.guild_prefix,
-       c.territory_count, c.season_rating, s.created_at, s.sr_gain_5m, s.sample_rank
+SELECT p.observed_at, c.season_id, c.guild_name, c.guild_uuid, c.guild_prefix,
+       c.territory_count, c.season_rating, p.created_at, s.sr_gain_5m, s.sample_rank
 FROM season_change c
-CROSS JOIN LATERAL unnest(sightings, created, gains, ranks)
-    AS s(observed_at, created_at, sr_gain_5m, sample_rank)
+CROSS JOIN LATERAL unnest(sightings, gains, ranks) AS s(poll, sr_gain_5m, sample_rank)
+JOIN season_poll p ON p.id = s.poll
 WHERE c.day BETWEEN (lo AT TIME ZONE 'UTC')::date AND (hi AT TIME ZONE 'UTC')::date
-  AND s.observed_at >= (SELECT visible_since FROM season_storage)
-  AND s.observed_at BETWEEN lo AND hi
+  AND p.observed_at >= (SELECT visible_since FROM season_storage)
+  AND p.observed_at BETWEEN lo AND hi
 $$;
 
 CREATE VIEW season_samples AS SELECT * FROM season_range('-infinity', 'infinity');
 
 CREATE FUNCTION record_season_sample() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
+    poll integer;
+    written timestamptz := coalesce(NEW.created_at, now());
     sample_day date := (NEW.observed_at AT TIME ZONE 'UTC')::date;
 BEGIN
-    IF EXISTS (SELECT FROM season_change WHERE guild_name = NEW.guild_name
-               AND day = sample_day AND NEW.observed_at = ANY(sightings))
+    IF EXISTS (SELECT FROM season_change c JOIN season_poll p ON p.id = ANY(c.sightings)
+               WHERE c.guild_name = NEW.guild_name AND c.day = sample_day
+                 AND p.observed_at = NEW.observed_at)
        OR EXISTS (SELECT FROM season_unpacked WHERE guild_name = NEW.guild_name
                   AND observed_at = NEW.observed_at) THEN
         RETURN NULL;
     END IF;
+    SELECT id INTO poll FROM season_poll WHERE observed_at = NEW.observed_at AND created_at = written;
+    IF NOT FOUND THEN
+        INSERT INTO season_poll (observed_at, created_at) VALUES (NEW.observed_at, written)
+        RETURNING id INTO poll;
+    END IF;
     INSERT INTO season_change AS c VALUES (
         NEW.guild_name, sample_day, NEW.season_id, NEW.season_rating, NEW.territory_count,
         NEW.guild_uuid, NEW.guild_prefix, NEW.observed_at, NEW.observed_at,
-        ARRAY[NEW.observed_at], ARRAY[coalesce(NEW.created_at, now())],
+        ARRAY[poll],
         ARRAY[NEW.sr_gain_5m], ARRAY[NEW.sample_rank])
     ON CONFLICT (guild_name, day, season_id, season_rating, territory_count, guild_uuid, guild_prefix)
     DO UPDATE SET first_seen = least(c.first_seen, NEW.observed_at),
                   last_seen = greatest(c.last_seen, NEW.observed_at),
                   sightings = c.sightings || excluded.sightings,
-                  created = c.created || excluded.created,
                   gains = c.gains || excluded.gains,
                   ranks = c.ranks || excluded.ranks;
 
@@ -98,18 +110,33 @@ BEGIN
     IF EXISTS (SELECT FROM season_unpacked WHERE observed_at < lo) THEN
         RAISE EXCEPTION 'pack days in order';
     END IF;
+    INSERT INTO season_poll (observed_at, created_at)
+    SELECT DISTINCT observed_at, created_at FROM season_unpacked
+    WHERE observed_at >= lo AND observed_at < hi
+    ON CONFLICT DO NOTHING;
     INSERT INTO season_change AS c
     SELECT guild_name, d, season_id, season_rating, territory_count, guild_uuid, guild_prefix,
-           min(observed_at), max(observed_at), array_agg(observed_at), array_agg(created_at),
-           array_agg(sr_gain_5m), array_agg(sample_rank)
-    FROM season_unpacked WHERE observed_at >= lo AND observed_at < hi
+           min(observed_at), max(observed_at), array_agg(p.id ORDER BY observed_at),
+           array_agg(sr_gain_5m ORDER BY observed_at), array_agg(sample_rank ORDER BY observed_at)
+    FROM season_unpacked JOIN season_poll p USING (observed_at, created_at)
+    WHERE observed_at >= lo AND observed_at < hi
     GROUP BY guild_name, season_id, season_rating, territory_count, guild_uuid, guild_prefix
     ON CONFLICT (guild_name, day, season_id, season_rating, territory_count, guild_uuid, guild_prefix)
     DO UPDATE SET first_seen = least(c.first_seen, excluded.first_seen),
                   last_seen = greatest(c.last_seen, excluded.last_seen),
                   sightings = c.sightings || excluded.sightings,
-                  created = c.created || excluded.created,
                   gains = c.gains || excluded.gains,
                   ranks = c.ranks || excluded.ranks;
     UPDATE season_storage SET packed_before = hi;
 END $$;
+
+CREATE FUNCTION season_at(guild text, moment timestamptz, season integer DEFAULT NULL)
+RETURNS SETOF season_guild_observations LANGUAGE sql STABLE AS $$
+    SELECT * FROM season_range(coalesce((
+        SELECT max(day)::timestamp AT TIME ZONE 'UTC' FROM season_change
+        WHERE guild_name = guild AND (season IS NULL OR season_id = season)
+          AND day <= (moment AT TIME ZONE 'UTC')::date AND first_seen <= moment
+    ), '-infinity'), moment)
+    WHERE guild_name = guild AND (season IS NULL OR season_id = season)
+    ORDER BY observed_at DESC LIMIT 1
+$$;

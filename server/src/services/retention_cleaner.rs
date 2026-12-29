@@ -110,7 +110,7 @@ mod tests {
             .await
             .expect("run migrations");
         sqlx::query(
-            "TRUNCATE TABLE season_scalar_samples, season_guild_observations, season_change, season_guild_latest, guild_color_cache RESTART IDENTITY",
+            "TRUNCATE TABLE season_scalar_samples, season_guild_observations, season_change, season_poll, season_guild_latest, guild_color_cache RESTART IDENTITY",
         )
         .execute(&pool)
         .await

@@ -641,7 +641,7 @@ mod tests {
         crate::db_migrations::run(&pool)
             .await
             .expect("run migrations");
-        sqlx::query("TRUNCATE TABLE season_guild_observations, season_change, season_guild_latest")
+        sqlx::query("TRUNCATE TABLE season_guild_observations, season_change, season_poll, season_guild_latest")
             .execute(&pool)
             .await
             .expect("truncate season observations");
