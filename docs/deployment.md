@@ -368,9 +368,23 @@ See [gateway configuration](../services/sequoia-ingest/README.md) and
 
 ## Backups and restore
 
-The `postgres-backup` service writes compressed logical backups to the
-`pgbackups` volume every six hours and retains them for 14 days. Override with
-`BACKUP_INTERVAL_HOURS` and `BACKUP_RETENTION_DAYS`.
+The backup container writes a gzip-compressed logical dump directly to a private
+partial file. A successful dump is renamed into `/backups/scheduled`. Restarts
+respect the last completion time. The defaults are one per day and two local
+copies. Set positive integers for `BACKUP_INTERVAL_HOURS` and `BACKUP_KEEP`.
+Earlier and manual backups outside that directory stay untouched.
+
+Schedule `ops/backup/offsite.sh` after the daily dump on a trusted host with
+a dedicated initialized Restic repository in the backup bucket. Set
+`SEQUOIA_COMPOSE_EXEC` to the remote Compose command, `RESTIC_REPOSITORY`
+to the map prefix, and supply Restic and bucket credentials there only.
+The script refuses stale backups, streams the decompressed SQL into encrypted
+storage, and keeps seven daily and four weekly snapshots. Alert on nonzero
+exit. Validate a restore into an empty disposable database with
+`restic dump latest /sequoia.sql | psql -X -v ON_ERROR_STOP=1` under
+`set -o pipefail`. Verify counts before changing local retention. The live
+release controller never recreates this service. Apply the Compose change
+separately after provisioning the off-site schedule.
 
 ```bash
 ./ops/backup/list_backups.sh

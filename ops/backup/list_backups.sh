@@ -6,5 +6,5 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 read -r -a compose <<< "${SEQUOIA_COMPOSE_EXEC:-docker compose}"
 
 "${compose[@]}" exec -T postgres-backup sh -s <<'SCRIPT'
-ls -lh /backups/sequoia_*.sql.gz 2>/dev/null || echo "No backups found in /backups"
+ls -lht /backups/scheduled/sequoia_*.sql.gz /backups/sequoia_*.sql.gz 2>/dev/null || true
 SCRIPT

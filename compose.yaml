@@ -152,8 +152,8 @@ services:
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
       POSTGRES_DB: ${POSTGRES_DB:-sequoia}
       POSTGRES_USER: ${POSTGRES_USER:-sequoia}
-      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-6}
-      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_KEEP: ${BACKUP_KEEP:-2}
     mem_limit: 512m
     mem_reservation: 128m
     volumes:
@@ -167,26 +167,34 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
-    command: >
+    command: |
       sh -ec '
-      mkdir -p /backups;
+      umask 077
+      mkdir -p /backups/scheduled
+      test "$$BACKUP_KEEP" -gt 0
+      test "$$BACKUP_INTERVAL_HOURS" -gt 0
       while true; do
-        until pg_isready -h "$${POSTGRES_HOST}" -p "$${POSTGRES_PORT}" -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" >/dev/null 2>&1; do
-          echo "[backup] waiting for postgres at $${POSTGRES_HOST}:$${POSTGRES_PORT}";
-          sleep 5;
-        done;
-        ts=$$(date -u +%Y%m%dT%H%M%SZ);
-        file="/backups/sequoia_$${ts}.sql";
-        echo "[backup] creating $${file}.gz";
-        if pg_dump -h "$${POSTGRES_HOST}" -p "$${POSTGRES_PORT}" -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" --clean --if-exists --no-owner --no-privileges > "$${file}"; then
-          gzip -f "$${file}";
+        now=$$(date -u +%s)
+        latest=$$(ls -1t /backups/scheduled/sequoia_*.sql.gz 2>/dev/null | head -n 1)
+        if [ -n "$$latest" ]; then
+          due=$$(( $$(stat -c %Y "$$latest") + BACKUP_INTERVAL_HOURS * 3600 - now ))
+          if [ "$$due" -gt 0 ]; then
+            sleep "$$due"
+            continue
+          fi
+        fi
+        file=/backups/scheduled/sequoia_$$(date -u +%Y%m%dT%H%M%SZ).sql.gz
+        if pg_dump -h "$$POSTGRES_HOST" -p "$$POSTGRES_PORT" -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" --clean --if-exists --no-owner --no-privileges -Z gzip:9 -f "/backups/scheduled/.pending"; then
+          mv "/backups/scheduled/.pending" "$$file"
+          echo "[backup] wrote $$file"
+          ls -1t /backups/scheduled/sequoia_*.sql.gz | tail -n +$$((BACKUP_KEEP + 1)) | while read -r old; do
+            rm -f "$$old"
+          done
         else
-          echo "[backup] pg_dump failed";
-          rm -f "$${file}";
-        fi;
-        find /backups -type f -name "sequoia_*.sql.gz" -mtime +"$${BACKUP_RETENTION_DAYS}" -delete;
-        echo "[backup] done at $$(date -u +%FT%TZ)";
-        sleep "$$(( BACKUP_INTERVAL_HOURS * 3600 ))";
+          echo "[backup] pg_dump failed" >&2
+          rm -f "/backups/scheduled/.pending"
+          sleep 300
+        fi
       done
       '
 

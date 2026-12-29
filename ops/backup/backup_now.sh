@@ -10,9 +10,10 @@ read -r -a compose <<< "${SEQUOIA_COMPOSE_EXEC:-docker compose}"
 echo "Creating on-demand PostgreSQL backup..."
 "${compose[@]}" exec -T postgres-backup sh -s <<'SCRIPT'
 set -e
+umask 077
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 file="/backups/sequoia_${ts}.sql"
-pg_dump -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists --no-owner --no-privileges > "$file"
-gzip -f "$file"
+pg_dump -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists --no-owner --no-privileges -Z gzip:9 -f "$file.partial"
+mv "$file.partial" "$file.gz"
 echo "[backup] wrote ${file}.gz"
 SCRIPT

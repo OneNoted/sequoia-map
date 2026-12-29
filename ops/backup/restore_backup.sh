@@ -10,7 +10,7 @@ BACKUP_PATH="${1:-latest}"
 
 if [[ "$BACKUP_PATH" == "latest" ]]; then
   BACKUP_PATH="$("${compose[@]}" exec -T postgres-backup sh -s <<'SCRIPT'
-ls -1t /backups/sequoia_*.sql.gz 2>/dev/null | head -n1
+ls -1t /backups/scheduled/sequoia_*.sql.gz /backups/sequoia_*.sql.gz 2>/dev/null | head -n1
 SCRIPT
 )"
 fi
