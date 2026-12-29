@@ -31,8 +31,7 @@ pub async fn run(state: AppState) {
     let active = state.writer_gate.read().await;
     let territory_url = wynncraft_territory_url();
     let mut cached_extra = state.extra_terr.read().await.clone();
-    let mut cached_colors = state.guild_colors.read().await.clone();
-    let mut cached_colors_normalized = build_guild_color_lookup(&cached_colors);
+    let mut cached_colors_normalized = build_guild_color_lookup(&*state.guild_colors.read().await);
     drop(active);
     let override_ttl = canonical_override_ttl();
 
@@ -63,8 +62,8 @@ pub async fn run(state: AppState) {
                     cached_extra = state.extra_terr.read().await.clone();
                     supplemental_changed = true;
                 }
+                let cached_colors = state.guild_colors.read().await;
                 if state.guild_colors_dirty.swap(false, Ordering::AcqRel) {
-                    cached_colors = state.guild_colors.read().await.clone();
                     cached_colors_normalized = build_guild_color_lookup(&cached_colors);
                     supplemental_changed = true;
                 }
@@ -79,6 +78,7 @@ pub async fn run(state: AppState) {
                     override_ttl,
                 );
 
+                drop(cached_colors);
                 process_polled_map(
                     &state,
                     new_map,
