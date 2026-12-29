@@ -32,7 +32,9 @@ CREATE TABLE season_storage (
     visible_since timestamptz NOT NULL DEFAULT '-infinity'
 );
 
-INSERT INTO season_storage DEFAULT VALUES;
+INSERT INTO season_storage (packed_before)
+SELECT CASE WHEN EXISTS (SELECT FROM season_guild_observations)
+            THEN '-infinity'::timestamptz ELSE 'infinity'::timestamptz END;
 
 CREATE VIEW season_unpacked AS
 SELECT * FROM season_guild_observations
@@ -61,6 +63,13 @@ DECLARE
     written timestamptz := coalesce(NEW.created_at, now());
     sample_day date := (NEW.observed_at AT TIME ZONE 'UTC')::date;
 BEGIN
+    IF (SELECT packed_before FROM season_storage FOR SHARE) = '-infinity' THEN
+        INSERT INTO season_guild_observations VALUES (
+            NEW.observed_at, NEW.season_id, NEW.guild_name, NEW.guild_uuid, NEW.guild_prefix,
+            NEW.territory_count, NEW.season_rating, written, NEW.sr_gain_5m, NEW.sample_rank)
+        ON CONFLICT DO NOTHING;
+        RETURN NEW;
+    END IF;
     IF EXISTS (SELECT FROM season_change c JOIN season_poll p ON p.id = ANY(c.sightings)
                WHERE c.guild_name = NEW.guild_name AND c.day = sample_day
                  AND p.observed_at = NEW.observed_at)

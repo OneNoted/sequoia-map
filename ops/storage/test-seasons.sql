@@ -14,6 +14,16 @@ INSERT INTO season_guild_observations VALUES
 ('2026-01-02 10:15Z', 2, 'A', 'a', 'A', 0, 1, now(), NULL, 1);
 CREATE TEMP TABLE expected AS TABLE season_guild_observations;
 \ir ../../server/migrations/017_season_changes.sql
+INSERT INTO season_samples VALUES
+('2026-01-01 11:00Z', 1, 'B', 'b', 'B', 1, 16, now(), 1, 1);
+INSERT INTO expected VALUES
+('2026-01-01 11:00Z', 1, 'B', 'b', 'B', 1, 16, now(), 1, 1);
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM season_guild_observations WHERE season_rating=16) THEN
+        RAISE EXCEPTION 'rollback image cannot see new sample';
+    END IF;
+END $$;
 SELECT pack_season_day('2026-01-01');
 SELECT pack_season_day('2026-01-01');
 INSERT INTO season_samples VALUES
@@ -30,7 +40,11 @@ BEGIN
         UNION ALL (TABLE season_samples EXCEPT ALL TABLE expected)) THEN
         RAISE EXCEPTION 'samples differ';
     END IF;
-    IF (SELECT season_rating FROM season_guild_latest WHERE season_id=2) <> 6 THEN
+    IF (SELECT season_rating FROM season_at('A', '2026-01-02 10:21Z', 2)) IS DISTINCT FROM 1
+        OR (SELECT sr_gain_5m FROM season_at('A', '2026-01-02 10:21Z')) IS DISTINCT FROM -5 THEN
+        RAISE EXCEPTION 'point lookup differs';
+    END IF;
+    IF (SELECT season_rating FROM season_guild_latest WHERE season_id=2) IS DISTINCT FROM 6 THEN
         RAISE EXCEPTION 'latest rating changed';
     END IF;
 END $$;
