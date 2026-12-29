@@ -120,8 +120,8 @@ where
     }
 }
 
-fn json(value: impl Serialize) -> serde_json::Result<Vec<u8>> {
-    serde_json::to_vec(&value)
+fn json(value: std::io::Result<impl Serialize>) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&value.map_err(serde_json::Error::io)?)
 }
 
 pub async fn captures(
@@ -250,7 +250,7 @@ mod tests {
         let (one, two) = tokio::join!(twice.extend(&pool), twice.extend(&pool));
         assert_eq!((one.expect("load"), two.expect("load")), (3, 3));
         let page = twice.read(|index| {
-            serde_json::to_value(index.page(Default::default(), None, 10)).expect("page")
+            serde_json::to_value(index.page(Default::default(), None, 10).unwrap()).expect("page")
         });
         assert_eq!(page.expect("index")["total"], 3);
 

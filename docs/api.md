@@ -78,9 +78,15 @@ guild out: `top_takers` took the most from it and `top_losers` lost the most to 
 Both 503 answers carry `Retry-After`. Windows that ended over an hour ago may be cached for a
 day, anything else for 5 seconds.
 
-The server answers from memory: it loads the captures once, a few seconds after it becomes
-the active writer, and reads newer ones from the database at most every 3 seconds, when
-somebody asks. If the database is unavailable it serves what it has.
+A few seconds after becoming the active writer, the server builds a local capture index.
+It reads newer captures from the database on demand, at most once every 3 seconds.
+If the database is unavailable it serves what it has.
+
+The index uses an anonymous temporary file on the server. Place `TMPDIR` on writable
+disk with room for roughly 80 bytes per capture plus partially filled blocks. The file
+closes with the process and is rebuilt from PostgreSQL on the next start. The server
+keeps block boundaries and counts in memory so it can locate a page without scanning
+the full history.
 
 ## Load protection
 

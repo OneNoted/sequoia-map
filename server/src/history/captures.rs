@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::io;
 use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -11,6 +12,9 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::state::AppState;
+use storage::{List, Row, Store};
+
+mod storage;
 
 const UNKNOWN: u32 = u32::MAX;
 const AFTER_HANDOFF: Duration = Duration::from_secs(5);
@@ -23,63 +27,8 @@ type TerritoryRow = (i16, String);
 type GuildRow = (i32, String, String, String);
 type Dictionaries = (Vec<TerritoryRow>, Vec<GuildRow>);
 
-#[derive(Default)]
-struct Columns {
-    at: Vec<u32>,
-    territory: Vec<u16>,
-    guild: Vec<u32>,
-    previous: Vec<u32>,
-}
-
-impl Columns {
-    fn insert(&mut self, row: usize, at: u32, territory: u16, guild: u32, previous: u32) {
-        self.at.insert(row, at);
-        self.territory.insert(row, territory);
-        self.guild.insert(row, guild);
-        self.previous.insert(row, previous);
-    }
-
-    fn sort_by_time(&mut self) {
-        fn reorder<T: Copy>(column: &mut Vec<T>, order: &[u32]) {
-            *column = order.iter().map(|&row| column[row as usize]).collect();
-        }
-        if self.at.is_sorted() {
-            return;
-        }
-        let mut order: Vec<u32> = (0..self.at.len() as u32).collect();
-        order.sort_by_key(|&row| self.at[row as usize]);
-        reorder(&mut self.at, &order);
-        reorder(&mut self.territory, &order);
-        reorder(&mut self.guild, &order);
-        reorder(&mut self.previous, &order);
-    }
-}
-
-struct Batch {
-    through: (i64, i16),
-    rows: Columns,
-}
-
-impl Batch {
-    fn after(through: (i64, i16)) -> Self {
-        Self {
-            through,
-            rows: Columns::default(),
-        }
-    }
-
-    fn push(&mut self, (seq, ordinal, at, territory, guild, previous): FactRow) {
-        self.through = (seq, ordinal);
-        let row = self.rows.at.len();
-        self.rows.insert(
-            row,
-            u32::try_from(at.timestamp()).unwrap_or(0),
-            territory as u16,
-            guild as u32,
-            previous.map_or(UNKNOWN, |id| id as u32),
-        );
-    }
-}
+const LOAD_BATCH: usize = 8192;
+const START: (i64, i16) = (i64::MIN, i16::MIN);
 
 struct Identity {
     guild: u32,
@@ -95,10 +44,11 @@ struct Guild {
 
 pub struct Index {
     through: (i64, i16),
-    rows: Columns,
-    by_territory: Vec<Vec<u32>>,
-    by_guild: Vec<Vec<u32>>,
-    by_taker: Vec<Vec<u32>>,
+    store: Store,
+    all: List,
+    last: Option<(u32, u32)>,
+    by_territory: Vec<List>,
+    by_guild: Vec<List>,
     territories: Vec<String>,
     identities: HashMap<u32, Identity>,
     guilds: Vec<Guild>,
@@ -109,11 +59,12 @@ pub struct Index {
 impl Default for Index {
     fn default() -> Self {
         Self {
-            through: (i64::MIN, i16::MIN),
-            rows: Columns::default(),
+            through: START,
+            store: Store::default(),
+            all: List::default(),
+            last: None,
             by_territory: Vec::new(),
             by_guild: Vec::new(),
-            by_taker: Vec::new(),
             territories: Vec::new(),
             identities: HashMap::new(),
             guilds: Vec::new(),
@@ -130,11 +81,6 @@ pub struct Filter {
     pub against: Option<u32>,
     pub from: Option<DateTime<Utc>>,
     pub to: Option<DateTime<Utc>>,
-}
-
-enum Rows<'a> {
-    All(Range<u32>),
-    Listed(&'a [u32]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,12 +213,6 @@ fn first_second(at: DateTime<Utc>) -> u32 {
     u32::try_from(seconds.max(0)).unwrap_or(u32::MAX)
 }
 
-fn within<'a>(list: &'a [u32], window: &Range<u32>) -> &'a [u32] {
-    let start = list.partition_point(|&row| row < window.start);
-    let end = list.partition_point(|&row| row < window.end);
-    &list[start..end]
-}
-
 fn count(counts: &mut [u32], id: u32) {
     if let Some(count) = counts.get_mut(id as usize) {
         *count += 1;
@@ -291,10 +231,13 @@ fn top<'a, T>(
         .filter(|&(id, &count)| count > 0 && Some(id) != left_out)
         .map(|(id, &count)| (Reverse(count), name(id), id))
         .collect();
+    if ranked.len() > limit {
+        ranked.select_nth_unstable(limit);
+        ranked.truncate(limit);
+    }
     ranked.sort_unstable();
     ranked
         .into_iter()
-        .take(limit)
         .map(|(count, _, id)| view(id, count.0))
         .collect()
 }
@@ -304,15 +247,15 @@ fn is_made_up(uuid: &str) -> bool {
 }
 
 impl Index {
-    fn knows(&self, batch: &Batch) -> bool {
-        let ids = batch.rows.guild.iter().chain(&batch.rows.previous);
-        ids.filter(|&&id| id != UNKNOWN)
-            .all(|id| self.identities.contains_key(id))
-            && batch.rows.territory.iter().all(|&id| {
-                self.territories
-                    .get(usize::from(id))
+    fn knows(&self, batch: &[FactRow]) -> bool {
+        batch.iter().all(|&(_, _, _, territory, guild, previous)| {
+            self.identities.contains_key(&(guild as u32))
+                && previous.is_none_or(|id| self.identities.contains_key(&(id as u32)))
+                && self
+                    .territories
+                    .get(territory as u16 as usize)
                     .is_some_and(|name| !name.is_empty())
-            })
+        })
     }
 
     fn learn(&mut self, (territories, guilds): Dictionaries) {
@@ -354,88 +297,81 @@ impl Index {
         }
     }
 
-    fn append(&mut self, mut batch: Batch) {
-        for row in 0..batch.rows.at.len() {
-            let at = batch.rows.at[row];
-            for (column, took) in [
-                (&mut batch.rows.previous, false),
-                (&mut batch.rows.guild, true),
-            ] {
-                let id = column[row];
-                let Some(identity) = self.identities.get(&id) else {
-                    column[row] = UNKNOWN;
-                    continue;
-                };
-                column[row] = identity.guild;
-                let guild = &mut self.guilds[identity.guild as usize];
-                if took || guild.newest == 0 {
-                    guild.shown = id;
-                }
-                if took {
-                    guild.newest = guild.newest.max(at);
-                }
-            }
-        }
-        self.through = batch.through;
+    fn append(&mut self, batch: Vec<FactRow>) -> io::Result<()> {
         self.by_territory
-            .resize_with(self.territories.len(), Vec::new);
-        self.by_guild.resize_with(self.guilds.len(), Vec::new);
-        self.by_taker.resize_with(self.guilds.len(), Vec::new);
-        if self.rows.at.is_empty() {
-            self.rows = batch.rows;
-            self.rows.sort_by_time();
-            self.list_all();
-            return;
-        }
-        let mut late = false;
-        let new = batch.rows;
-        for row in 0..new.at.len() {
-            let at = new.at[row];
-            let place = self.rows.at.partition_point(|&held| held <= at);
-            late |= place < self.rows.at.len();
-            self.rows.insert(
-                place,
+            .resize_with(self.territories.len(), List::default);
+        self.by_guild.resize_with(self.guilds.len(), List::default);
+        for (seq, ordinal, time, territory, id, previous_id) in batch {
+            let at = u32::try_from(time.timestamp()).unwrap_or(0);
+            let rank = match self.last {
+                Some((last, rank)) if at == last => rank + 1,
+                Some((last, _)) if at < last => {
+                    self.all.before(&self.store, (at, u32::MAX), UNKNOWN)?.0
+                        - self.all.before(&self.store, (at, 0), UNKNOWN)?.0
+                }
+                _ => 0,
+            };
+            let lookup = |id: i32| {
+                self.identities
+                    .get(&(id as u32))
+                    .map_or(UNKNOWN, |i| i.guild)
+            };
+            let guild = lookup(id);
+            let previous = previous_id.map_or(UNKNOWN, lookup);
+            let territory = u32::from(territory as u16);
+            let row = Row {
                 at,
-                new.territory[row],
-                new.guild[row],
-                new.previous[row],
-            );
-            if !late {
-                self.list(place);
+                rank,
+                territory,
+                guild,
+                previous,
+            };
+            let all = self.all.prepare(&mut self.store, row, UNKNOWN)?;
+            let region = self.by_territory.get_mut(territory as usize);
+            let region = region
+                .map(|list| list.prepare(&mut self.store, row, UNKNOWN))
+                .transpose()?;
+            let sides = [Some(guild), (previous != guild).then_some(previous)];
+            let splits = sides.map(|side| {
+                let Some(side) = side else { return Ok(None) };
+                self.by_guild
+                    .get_mut(side as usize)
+                    .map(|list| list.prepare(&mut self.store, row, side))
+                    .transpose()
+            });
+            let [won, lost] = splits;
+            let (won, lost) = (won?, lost?);
+            self.all.insert(&mut self.store, row, UNKNOWN, all);
+            if let Some(split) = region {
+                self.by_territory[territory as usize].insert(&mut self.store, row, UNKNOWN, split);
             }
+            for (side, split) in [(guild, won), (previous, lost)] {
+                if let Some(split) = split {
+                    self.by_guild[side as usize].insert(&mut self.store, row, side, split);
+                }
+            }
+            if let Some(g) = self.guilds.get_mut(previous as usize)
+                && g.newest == 0
+                && let Some(previous_id) = previous_id
+            {
+                g.shown = previous_id as u32;
+            }
+            if let Some(g) = self.guilds.get_mut(guild as usize) {
+                g.shown = id as u32;
+                g.newest = g.newest.max(at);
+            }
+            self.last = self.last.max(Some((at, rank)));
+            self.through = (seq, ordinal);
         }
-        if late {
-            self.list_all();
-        }
+        Ok(())
     }
 
-    fn list(&mut self, row: usize) {
-        fn add(lists: &mut [Vec<u32>], id: usize, row: usize) {
-            if let Some(rows) = lists.get_mut(id) {
-                rows.push(row as u32);
-            }
+    fn finish(&mut self) -> io::Result<()> {
+        self.all.finish(&mut self.store)?;
+        for list in self.by_territory.iter_mut().chain(&mut self.by_guild) {
+            list.finish(&mut self.store)?;
         }
-        let (guild, previous) = (self.rows.guild[row], self.rows.previous[row]);
-        let territory = usize::from(self.rows.territory[row]);
-        add(&mut self.by_territory, territory, row);
-        add(&mut self.by_taker, guild as usize, row);
-        add(&mut self.by_guild, guild as usize, row);
-        if previous != guild {
-            add(&mut self.by_guild, previous as usize, row);
-        }
-    }
-
-    fn list_all(&mut self) {
-        let lists = |index: &mut Self, tidy: fn(&mut Vec<u32>)| {
-            index.by_territory.iter_mut().for_each(tidy);
-            index.by_guild.iter_mut().for_each(tidy);
-            index.by_taker.iter_mut().for_each(tidy);
-        };
-        lists(self, Vec::clear);
-        for row in 0..self.rows.at.len() {
-            self.list(row);
-        }
-        lists(self, Vec::shrink_to_fit);
+        Ok(())
     }
 
     pub fn find_guild(&self, wanted: &str) -> Option<u32> {
@@ -501,94 +437,137 @@ impl Index {
         }
     }
 
-    fn candidates(&self, filter: Filter) -> Rows<'_> {
-        let first_from = |at| {
-            let second = first_second(at);
-            self.rows.at.partition_point(|&held| held < second) as u32
-        };
-        let start = filter.from.map_or(0, first_from);
-        let end = filter.to.map_or(self.rows.at.len() as u32, first_from);
-        let window = start..end.max(start);
+    fn candidates(&self, filter: Filter) -> &List {
         let territory = filter
             .territory
             .map(|id| &self.by_territory[usize::from(id)]);
         let guilds = [filter.guild, filter.against].map(|id| Some(&self.by_guild[id? as usize]));
-        let lists = [territory, guilds[0], guilds[1]].into_iter().flatten();
-        match lists.min_by_key(|list| list.len()) {
-            None => Rows::All(window),
-            Some(list) => Rows::Listed(within(list, &window)),
-        }
+        [territory, guilds[0], guilds[1]]
+            .into_iter()
+            .flatten()
+            .min_by_key(|list| list.len)
+            .unwrap_or(&self.all)
     }
 
-    fn hits(&self, filter: Filter, row: u32) -> bool {
-        let row = row as usize;
-        let (guild, previous) = (self.rows.guild[row], self.rows.previous[row]);
+    fn window(&self, list: &List, filter: Filter, id: u32) -> io::Result<(Range<u32>, u32)> {
+        let before = |time| list.before(&self.store, (first_second(time), 0), id);
+        let (start, taken) = filter.from.map_or(Ok((0, 0)), before)?;
+        let (end, wins) = filter.to.map_or(Ok((list.len, list.taken)), before)?;
+        Ok((start..end.max(start), wins.saturating_sub(taken)))
+    }
+
+    fn hits(filter: Filter, row: Row) -> bool {
         filter
             .territory
-            .is_none_or(|territory| territory == self.rows.territory[row])
+            .is_none_or(|id| u32::from(id) == row.territory)
             && filter.guild.is_none_or(|ours| {
                 let rival = |other| filter.against.is_none_or(|theirs| theirs == other);
-                (guild == ours && rival(previous)) || (previous == ours && rival(guild))
+                (row.guild == ours && rival(row.previous))
+                    || (row.previous == ours && rival(row.guild))
             })
     }
 
-    fn held(&self, row: u32) -> Option<u32> {
-        let territory = usize::from(self.rows.territory[row as usize]);
-        let captures = self.by_territory.get(territory)?;
-        let earlier = captures.partition_point(|&other| other < row);
-        let before = captures[..earlier].last().copied()? as usize;
-        let row = row as usize;
-        (self.rows.guild[before] == self.rows.previous[row])
-            .then(|| self.rows.at[row] - self.rows.at[before])
+    fn held(&self, row: Row) -> io::Result<Option<u32>> {
+        let Some(list) = self.by_territory.get(row.territory as usize) else {
+            return Ok(None);
+        };
+        Ok(list
+            .predecessor(&self.store, row)?
+            .filter(|prior| prior.guild == row.previous)
+            .map(|prior| row.at - prior.at))
     }
 
-    pub fn page(&self, filter: Filter, before: Option<Cursor>, limit: usize) -> Page<'_> {
-        let end = before.map_or(u32::MAX, |cursor| {
-            let second = self.rows.at.partition_point(|&held| held < cursor.at);
-            (second as u32).saturating_add(cursor.rank)
-        });
-        let (total, mut rows): (usize, Vec<u32>) = match self.candidates(filter) {
-            Rows::All(rows) => {
-                let page = (rows.start..rows.end.min(end)).rev().take(limit + 1);
-                (rows.len(), page.collect())
+    pub fn page(
+        &self,
+        filter: Filter,
+        before: Option<Cursor>,
+        limit: usize,
+    ) -> io::Result<Page<'_>> {
+        let list = self.candidates(filter);
+        let (window, _) = self.window(list, filter, UNKNOWN)?;
+        let mut end = window.end;
+        if let Some(cursor) = before {
+            let first = self.all.before(&self.store, (cursor.at, 0), UNKNOWN)?.0;
+            let pos = first.saturating_add(cursor.rank);
+            if pos < self.all.len {
+                let row = self.all.get(&self.store, pos)?;
+                end = end.min(list.before(&self.store, (row.at, row.rank), UNKNOWN)?.0);
             }
-            Rows::Listed(rows) => {
-                let hits = |row: &&u32| self.hits(filter, **row);
-                let earlier = &rows[..rows.partition_point(|&row| row < end)];
-                let page = earlier.iter().rev().filter(hits).take(limit + 1);
-                (rows.iter().filter(hits).count(), page.copied().collect())
-            }
+        }
+        let mut rows = std::collections::VecDeque::with_capacity(limit + 1);
+        let mut total = 0;
+        if filter.against.is_some() || (filter.territory.is_some() && filter.guild.is_some()) {
+            self.visit_filtered(list, window, filter, |pos, row| {
+                total += 1;
+                if pos < end {
+                    if rows.len() > limit {
+                        rows.pop_front();
+                    }
+                    rows.push_back(row);
+                }
+            })?;
+        } else {
+            total = window.len() as u32;
+            let start = window.start.max(end.saturating_sub(limit as u32 + 1));
+            list.visit(&self.store, start..end, |chunk| rows.extend(chunk))?;
+        }
+        let next = if rows.len() > limit {
+            rows.pop_front();
+            rows.front().map(|r| {
+                Cursor {
+                    at: r.at,
+                    rank: r.rank,
+                }
+                .to_string()
+            })
+        } else {
+            None
         };
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        let next = rows.last().filter(|_| more).map(|&row| {
-            let at = self.rows.at[row as usize];
-            let second = self.rows.at.partition_point(|&held| held < at) as u32;
-            let rank = row - second;
-            Cursor { at, rank }.to_string()
-        });
         let captures = rows
             .into_iter()
-            .map(|id| {
-                let row = id as usize;
-                Capture {
-                    at: moment(self.rows.at[row]).to_rfc3339(),
-                    territory: self.territory_name(self.rows.territory[row]),
-                    guild: self.guild_view(self.rows.guild[row]),
-                    previous: self.guild_view(self.rows.previous[row]),
-                    held_seconds: self.held(id),
-                }
+            .rev()
+            .map(|row| {
+                Ok(Capture {
+                    at: moment(row.at).to_rfc3339(),
+                    territory: self.territory_name(row.territory as u16),
+                    guild: self.guild_view(row.guild),
+                    previous: self.guild_view(row.previous),
+                    held_seconds: self.held(row)?,
+                })
             })
-            .collect();
-        Page {
+            .collect::<io::Result<_>>()?;
+        Ok(Page {
             scope: self.scope(filter),
-            total: total as u32,
+            total,
             captures,
             next,
-        }
+        })
     }
 
-    pub fn summary(&self, filter: Filter, limit: usize, per: Option<Per>) -> Summary<'_> {
+    fn visit_filtered(
+        &self,
+        list: &List,
+        window: Range<u32>,
+        filter: Filter,
+        mut visit: impl FnMut(u32, Row),
+    ) -> io::Result<()> {
+        let mut pos = window.start;
+        list.visit(&self.store, window, |chunk| {
+            for &row in chunk {
+                if Self::hits(filter, row) {
+                    visit(pos, row);
+                }
+                pos += 1;
+            }
+        })
+    }
+
+    pub fn summary(
+        &self,
+        filter: Filter,
+        limit: usize,
+        per: Option<Per>,
+    ) -> io::Result<Summary<'_>> {
         let ours = filter.guild.unwrap_or(UNKNOWN);
         let sides = |taken, lost| {
             let guild = filter.guild;
@@ -601,60 +580,89 @@ impl Index {
         let mut buckets: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut bucket_end = 0;
         let (mut total, mut taken, mut lost) = (0, 0, 0);
-        match self.candidates(filter) {
-            Rows::All(rows) => {
-                let sizes = |lists: &[Vec<u32>]| -> Vec<u32> {
-                    let size = |list: &Vec<u32>| within(list, &rows).len() as u32;
-                    lists.iter().map(size).collect()
+        let list = self.candidates(filter);
+        let (window, _) = self.window(list, filter, UNKNOWN)?;
+        if filter.guild.is_none() && filter.territory.is_none() {
+            total = window.len() as u32;
+            if total > 0 {
+                let bounds = Filter {
+                    from: filter.from.filter(|_| window.start != 0),
+                    to: filter.to.filter(|_| window.end != self.all.len),
+                    ..filter
                 };
-                total = rows.len() as u32;
-                territories = sizes(&self.by_territory);
-                takers = sizes(&self.by_taker);
-                losers = sizes(&self.by_guild);
-                for (lost, taken) in losers.iter_mut().zip(&takers) {
-                    *lost -= taken;
-                }
-                let at = &self.rows.at[rows.start as usize..rows.end as usize];
-                span = at.first().copied().zip(at.last().copied());
-                let mut rest = at;
-                while let (Some(per), Some(&first)) = (per, rest.first()) {
-                    let (start, end) = per.bounds(first);
-                    let size = rest.partition_point(|&at| at < end);
-                    buckets.push((start, size as u32, 0, 0));
-                    rest = &rest[size..];
-                }
-            }
-            Rows::Listed(rows) => {
-                for &row in rows.iter().filter(|&&row| self.hits(filter, row)) {
-                    let row = row as usize;
-                    let (territory, guild, previous) = (
-                        self.rows.territory[row],
-                        self.rows.guild[row],
-                        self.rows.previous[row],
-                    );
-                    let at = self.rows.at[row];
-                    let (took, gave) = (u32::from(guild == ours), u32::from(previous == ours));
-                    total += 1;
-                    taken += took;
-                    lost += gave;
-                    span = Some((span.map_or(at, |(first, _)| first), at));
-                    count(&mut takers, guild);
-                    count(&mut losers, previous);
-                    count(&mut territories, u32::from(territory));
-                    if let Some(per) = per {
-                        if buckets.is_empty() || at >= bucket_end {
-                            let (start, end) = per.bounds(at);
-                            buckets.push((start, 0, 0, 0));
-                            bucket_end = end;
+                if (bounds.from.is_some() || bounds.to.is_some())
+                    && window.len().div_ceil(storage::BLOCK) < territories.len() + takers.len()
+                {
+                    self.all.visit(&self.store, window.clone(), |rows| {
+                        for row in rows {
+                            count(&mut territories, row.territory);
+                            count(&mut takers, row.guild);
+                            if row.guild != row.previous {
+                                count(&mut losers, row.previous);
+                            }
                         }
-                        if let Some(bucket) = buckets.last_mut() {
-                            bucket.1 += 1;
-                            bucket.2 += took;
-                            bucket.3 += gave;
-                        }
+                    })?;
+                } else {
+                    for (id, list) in self.by_territory.iter().enumerate() {
+                        territories[id] = self.window(list, bounds, UNKNOWN)?.0.len() as u32;
+                    }
+                    for (id, list) in self.by_guild.iter().enumerate() {
+                        let (rows, wins) = self.window(list, bounds, id as u32)?;
+                        takers[id] = wins;
+                        losers[id] = rows.len() as u32 - wins;
+                    }
+                }
+                let first = self.all.get(&self.store, window.start)?.at;
+                let last = self.all.get(&self.store, window.end - 1)?.at;
+                span = Some((first, last));
+                if let Some(per) = per {
+                    let mut pos = window.start;
+                    while pos < window.end {
+                        let at = self.all.get(&self.store, pos)?.at;
+                        let (start, end) = per.bounds(at);
+                        let next = if end > at {
+                            self.all
+                                .before(&self.store, (end, 0), UNKNOWN)?
+                                .0
+                                .min(window.end)
+                        } else {
+                            window.end
+                        };
+                        buckets.push((start, next - pos, 0, 0));
+                        pos = next;
                     }
                 }
             }
+        } else {
+            self.visit_filtered(list, window, filter, |_, row| {
+                let Row {
+                    territory,
+                    guild,
+                    previous,
+                    at,
+                    ..
+                } = row;
+                let (took, gave) = (u32::from(guild == ours), u32::from(previous == ours));
+                total += 1;
+                taken += took;
+                lost += gave;
+                span = Some((span.map_or(at, |(first, _)| first), at));
+                count(&mut takers, guild);
+                count(&mut losers, previous);
+                count(&mut territories, territory);
+                if let Some(per) = per {
+                    if buckets.is_empty() || at >= bucket_end {
+                        let (start, end) = per.bounds(at);
+                        buckets.push((start, 0, 0, 0));
+                        bucket_end = end;
+                    }
+                    if let Some(bucket) = buckets.last_mut() {
+                        bucket.1 += 1;
+                        bucket.2 += took;
+                        bucket.3 += gave;
+                    }
+                }
+            })?;
         }
         let rank_guilds = |counts: &[u32]| {
             top(
@@ -672,7 +680,7 @@ impl Index {
             .collect()
         };
         let (taken, lost) = sides(taken, lost);
-        Summary {
+        Ok(Summary {
             scope: self.scope(filter),
             total,
             taken,
@@ -705,8 +713,21 @@ impl Index {
                     })
                     .collect()
             }),
-        }
+        })
     }
+}
+
+async fn dictionaries(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Dictionaries, sqlx::Error> {
+    Ok((
+        sqlx::query_as("SELECT id, name FROM history_territory")
+            .fetch_all(&mut **tx)
+            .await?,
+        sqlx::query_as("SELECT id, uuid, name, prefix FROM history_guild ORDER BY id")
+            .fetch_all(&mut **tx)
+            .await?,
+    ))
 }
 
 #[derive(Default)]
@@ -727,51 +748,88 @@ impl Captures {
     }
 
     pub async fn extend(self: &Arc<Self>, pool: &sqlx::PgPool) -> Result<usize, sqlx::Error> {
-        let through = self
-            .read(|index| index.through)
-            .unwrap_or(Index::default().through);
-        let mut batch = Batch::after(through);
-        {
-            let mut rows = sqlx::query_as::<_, FactRow>(
+        let current = self.read(|index| index.through);
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let facts = |(seq, ordinal): (i64, i16), limit: Option<i64>| {
+            sqlx::query_as::<_, FactRow>(
                 "SELECT stream_seq, ordinal, recorded_at, territory_id, guild_id, prev_guild_id \
                  FROM history_fact WHERE take AND (stream_seq, ordinal) > ($1, $2) \
-                 ORDER BY stream_seq, ordinal",
+                 ORDER BY stream_seq, ordinal LIMIT $3",
             )
-            .bind(through.0)
-            .bind(through.1)
-            .fetch(pool);
-            while let Some(row) = rows.try_next().await? {
-                batch.push(row);
+            .bind(seq)
+            .bind(ordinal)
+            .bind(limit)
+        };
+        let Some(mut through) = current else {
+            let names = dictionaries(&mut tx).await?;
+            let (send, mut receive) = tokio::sync::mpsc::channel(1);
+            let worker = tokio::task::spawn_blocking(move || {
+                let mut index = Index::default();
+                index.learn(names);
+                while let Some(rows) = receive.blocking_recv() {
+                    index.append(rows)?;
+                }
+                index.finish()?;
+                Ok::<_, io::Error>(index)
+            });
+            {
+                let mut batches = facts(START, None).fetch(&mut *tx).try_chunks(LOAD_BATCH);
+                while let Some(rows) = batches.try_next().await.map_err(|error| error.1)? {
+                    if send.send(rows).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            drop(send);
+            let index = worker.await.map_err(io::Error::other)??;
+            tx.commit().await?;
+            let added = index.all.len as usize;
+            self.index
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(index);
+            return Ok(added);
+        };
+        let mut added = 0;
+        loop {
+            let rows = facts(through, Some(LOAD_BATCH as i64))
+                .fetch_all(&mut *tx)
+                .await?;
+            let Some(&(seq, ordinal, ..)) = rows.last() else {
+                break;
+            };
+            let count = rows.len();
+            let extra = if self.read(|index| index.knows(&rows)) == Some(true) {
+                Dictionaries::default()
+            } else {
+                dictionaries(&mut tx).await?
+            };
+            let captures = Arc::clone(self);
+            tokio::task::spawn_blocking(move || {
+                let mut index = captures
+                    .index
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(index) = index.as_mut()
+                    && index.through == through
+                {
+                    index.learn(extra);
+                    index.append(rows)?;
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .map_err(io::Error::other)??;
+            through = (seq, ordinal);
+            added += count;
+            if count < LOAD_BATCH {
+                break;
             }
         }
-        let added = batch.rows.at.len();
-        let known = self.read(|index| index.knows(&batch)).unwrap_or(false);
-        let dictionaries = if known {
-            Dictionaries::default()
-        } else {
-            (
-                sqlx::query_as("SELECT id, name FROM history_territory")
-                    .fetch_all(pool)
-                    .await?,
-                sqlx::query_as("SELECT id, uuid, name, prefix FROM history_guild ORDER BY id")
-                    .fetch_all(pool)
-                    .await?,
-            )
-        };
-        let captures = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let mut index = captures
-                .index
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            let index = index.get_or_insert_default();
-            if index.through == through {
-                index.learn(dictionaries);
-                index.append(batch);
-            }
-        })
-        .await
-        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+        tx.commit().await?;
         Ok(added)
     }
 
@@ -852,8 +910,8 @@ mod tests {
         )
     }
 
-    fn batch(rows: &[(i64, i16, &str, i16, i32, i32)]) -> Batch {
-        let mut batch = Batch::after((i64::MIN, i16::MIN));
+    fn batch(rows: &[(i64, i16, &str, i16, i32, i32)]) -> Vec<FactRow> {
+        let mut batch = Vec::new();
         for &(seq, ordinal, time, territory, guild, previous) in rows {
             batch.push((seq, ordinal, at(time), territory, guild, Some(previous)));
         }
@@ -863,20 +921,22 @@ mod tests {
     fn index() -> Index {
         let mut index = Index::default();
         index.learn(dictionaries());
-        index.append(batch(&[
-            (1, 0, "01:00:00", 1, 1, 2),
-            (2, 0, "02:00:00", 1, 2, 1),
-            (3, 0, "02:00:00", 2, 3, 2),
-            (3, 1, "02:00:00", 1, 3, 2),
-            (4, 0, "03:00:00", 1, 1, 3),
-            (5, 0, "04:00:00", 1, 4, 2),
-        ]));
+        index
+            .append(batch(&[
+                (1, 0, "01:00:00", 1, 1, 2),
+                (2, 0, "02:00:00", 1, 2, 1),
+                (3, 0, "02:00:00", 2, 3, 2),
+                (3, 1, "02:00:00", 1, 3, 2),
+                (4, 0, "03:00:00", 1, 1, 3),
+                (5, 0, "04:00:00", 1, 4, 2),
+            ]))
+            .unwrap();
         index
     }
 
     fn page(index: &Index, filter: Filter, before: Option<&str>, limit: usize) -> Value {
         let before = before.map(|cursor| cursor.parse().expect("cursor"));
-        serde_json::to_value(index.page(filter, before, limit)).expect("page")
+        serde_json::to_value(index.page(filter, before, limit).unwrap()).expect("page")
     }
 
     fn times(page: &Value) -> Vec<&str> {
@@ -942,7 +1002,7 @@ mod tests {
                 to: Some(at(to)),
                 ..Filter::default()
             };
-            index.page(filter, None, 10).total
+            index.page(filter, None, 10).unwrap().total
         };
         assert_eq!(total("02:00:00", "03:00:00"), 3);
         assert_eq!(total("02:00:00.5", "03:00:00.5"), 1);
@@ -957,11 +1017,13 @@ mod tests {
         assert_eq!(first["captures"][2]["territory"], "Ragni");
         assert_eq!(first["captures"][2]["guild"]["name"], "Charlie");
 
-        index.append(batch(&[
-            (6, 0, "05:00:00", 1, 2, 4),
-            (7, 0, "02:30:00", 2, 1, 3),
-            (8, 0, "00:30:00", 2, 2, 1),
-        ]));
+        index
+            .append(batch(&[
+                (6, 0, "05:00:00", 1, 2, 4),
+                (7, 0, "02:30:00", 2, 1, 3),
+                (8, 0, "00:30:00", 2, 2, 1),
+            ]))
+            .unwrap();
         let second = page(&index, Filter::default(), first["next"].as_str(), 2);
         assert_eq!(times(&second), ["02:00:00", "02:00:00"]);
         assert_eq!(second["captures"][0]["territory"], "Durum’s Isles");
@@ -999,10 +1061,12 @@ mod tests {
     #[test]
     fn a_late_row_is_filed_by_time_and_splits_the_held_time() {
         let mut index = index();
-        index.append(batch(&[
-            (6, 0, "02:20:00", 1, 1, 3),
-            (7, 0, "02:40:00", 1, 3, 1),
-        ]));
+        index
+            .append(batch(&[
+                (6, 0, "02:20:00", 1, 1, 3),
+                (7, 0, "02:40:00", 1, 3, 1),
+            ]))
+            .unwrap();
         let all = page(&index, Filter::default(), None, 10);
         assert_eq!(times(&all)[1..4], ["03:00:00", "02:40:00", "02:20:00"]);
         for capture in [1, 2, 3] {
@@ -1021,11 +1085,11 @@ mod tests {
         ];
         let mut loaded = Index::default();
         loaded.learn(dictionaries());
-        loaded.append(batch(&rows));
+        loaded.append(batch(&rows)).unwrap();
         let mut grown = Index::default();
         grown.learn(dictionaries());
         for row in rows {
-            grown.append(batch(&[row]));
+            grown.append(batch(&[row])).unwrap();
         }
         let all = page(&loaded, Filter::default(), None, 10);
         assert_eq!(
@@ -1045,7 +1109,7 @@ mod tests {
         );
         let new = batch(&[(9, 0, "06:00:00", 1, 5, 4)]);
         assert!(index.knows(&new));
-        index.append(new);
+        index.append(new).unwrap();
 
         let alpha = guild(&index, "alpha reborn");
         assert_eq!(alpha, guild(&index, "Alpha"));
@@ -1083,12 +1147,12 @@ mod tests {
 
         let mut at_once = Index::default();
         at_once.learn((territories(), [&old[..], &new[..]].concat()));
-        at_once.append(batch(&rows));
+        at_once.append(batch(&rows)).unwrap();
         let mut later = Index::default();
         later.learn((territories(), old.to_vec()));
-        later.append(batch(&rows[..2]));
+        later.append(batch(&rows[..2])).unwrap();
         later.learn((territories(), [&old[..], &new[..]].concat()));
-        later.append(batch(&rows[2..]));
+        later.append(batch(&rows[2..])).unwrap();
 
         for index in [&at_once, &later] {
             let ours = Filter {
@@ -1112,9 +1176,9 @@ mod tests {
             let guild = index.find_guild("Dup").expect("guild");
             index.guild_name(guild).to_owned()
         };
-        index.append(batch(&[(6, 0, "05:00:00", 1, 2, 4)]));
+        index.append(batch(&[(6, 0, "05:00:00", 1, 2, 4)])).unwrap();
         assert_eq!(name(&index), "Bravo");
-        index.append(batch(&[(7, 0, "06:00:00", 1, 3, 2)]));
+        index.append(batch(&[(7, 0, "06:00:00", 1, 3, 2)])).unwrap();
         assert_eq!(name(&index), "Charlie");
         assert_eq!(index.find_guild("nobody"), None);
         let nameless = index.find_guild("nameless").expect("guild");
@@ -1125,8 +1189,9 @@ mod tests {
     #[test]
     fn a_summary_counts_sides_rivals_and_buckets() {
         let index = index();
-        let summary =
-            |filter, per| serde_json::to_value(index.summary(filter, 1, per)).expect("summary");
+        let summary = |filter, per| {
+            serde_json::to_value(index.summary(filter, 1, per).unwrap()).expect("summary")
+        };
         let bravo = Filter {
             guild: guild(&index, "bravo"),
             ..Filter::default()
@@ -1204,5 +1269,66 @@ mod tests {
         let index = index();
         assert!(!index.knows(&batch(&[(9, 0, "06:00:00", 1, 9, 1)])));
         assert!(!index.knows(&batch(&[(9, 0, "06:00:00", 3, 1, 2)])));
+    }
+
+    #[test]
+    fn a_late_capture_in_a_sealed_second_keeps_existing_cursors_and_recomputes_holds() {
+        let mut index = Index::default();
+        index.learn(dictionaries());
+        let mut rows = Vec::new();
+        for seq in 1..=300 {
+            rows.push((seq, 0, at("01:00:00"), 1, 1, Some(2)));
+        }
+        rows.push((301, 0, at("03:00:00"), 1, 2, Some(3)));
+        index.append(rows).unwrap();
+        index.finish().unwrap();
+        let filter = Filter {
+            territory: Some(1),
+            ..Filter::default()
+        };
+        let first = page(&index, filter, None, 100);
+        assert!(first["captures"][0]["held_seconds"].is_null());
+        index
+            .append(batch(&[
+                (302, 0, "01:00:00", 1, 3, 1),
+                (302, 1, "02:00:00", 1, 3, 3),
+                (303, 0, "04:00:00", 2, 1, 3),
+            ]))
+            .unwrap();
+        let next = page(&index, filter, first["next"].as_str(), 500);
+        assert_eq!(next["total"], 303);
+        assert_eq!(times(&next).len(), 201);
+        let updated = page(&index, filter, None, 4);
+        assert_eq!(
+            times(&updated),
+            ["03:00:00", "02:00:00", "01:00:00", "01:00:00"]
+        );
+        assert_eq!(updated["captures"][0]["held_seconds"], 3600);
+        assert_eq!(updated["captures"][2]["held_seconds"], 0);
+        let filtered = Filter {
+            guild: guild(&index, "Bravo"),
+            against: guild(&index, "Alpha"),
+            ..filter
+        };
+        let page1 = page(&index, filtered, None, 137);
+        let page2 = page(&index, filtered, page1["next"].as_str(), 500);
+        assert_eq!(page1["total"], 300);
+        assert_eq!(times(&page2).len(), 163);
+        assert!(page2["next"].is_null());
+        let summary = index
+            .summary(
+                Filter {
+                    from: Some(at("01:00:00.1")),
+                    to: Some(at("04:00:00")),
+                    ..Filter::default()
+                },
+                10,
+                Some(Per::Day),
+            )
+            .unwrap();
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.top_losers.len(), 1);
+        assert_eq!(summary.top_losers[0].captures, 1);
+        assert_eq!(summary.buckets.unwrap()[0].total, 2);
     }
 }

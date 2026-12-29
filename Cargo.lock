@@ -2913,6 +2913,7 @@ dependencies = [
  "async-stream",
  "axum",
  "base64",
+ "bytemuck",
  "bytes",
  "chrono",
  "dashmap",
