@@ -19,16 +19,19 @@ guild and static dictionaries with their original IDs.
 
 ```sh
 set -eu
+cargo build --locked --release -p sequoia-archive
 for month in 2026-03 2026-04 2026-05 2026-06 2026-07; do
-    cargo run --locked --release -p sequoia-archive -- "$MAP/ops/storage/map_reports.sql" "$month" /archive
+    target/release/sequoia-archive "$MAP/ops/storage/map_reports.sql" "$month" /archive
 done
+target/release/sequoia-archive "$MAP/ops/storage/map_reports.sql" check /archive
 ```
 
 Files cover closed UTC receipt months. Each file is ordered by guild, receipt
 time and ID. The exporter compares every field against a second scan of the
-same snapshot before sealing it. Back up files and seals together. Rerun
-against the frozen source at cutover. Check for new rows outside the exported
-months. Preserve the sequence high water mark and idempotency keys on the
+same snapshot before sealing it. The source column warning covers the two
+aliases above and the required absence of raw payloads. Back up both dataset
+files, the Parquet files and their seals. Repeat `check` after freezing writes
+at cutover. It fails on new months without seals or changes to sealed months. Preserve the sequence high water mark and idempotency keys on the
 destination. Until those keys are accounted for, keep full reports in the database.
 
 ## Gateway
@@ -36,9 +39,11 @@ destination. Until those keys are accounted for, keep full reports in the databa
 Iris restores reporters, identities and unused challenges from SQLite. Keep
 those tables and their indexes. The service records raw submissions before
 corroboration and expires them after seven days by default. No startup or
-serving query reads them. Managed deployments write through the raw_reports
-view to managed_reports. Keep the view and triggers while the writer handoff
-uses them. Stop writes at handoff and run the following command on a trusted host with
+serving query reads them. Managed deployments write through the `raw_reports`
+view to `managed_reports`. Keep the view and triggers while the writer handoff
+uses them.
+
+Stop writes at handoff and run the following command on a trusted host with
 the SQLite database and its WAL together. Use a new destination. Switch only
 after success. The source stays intact. The copy reclaims free pages and uses
 full auto-vacuum to return pages after future retention deletes.
