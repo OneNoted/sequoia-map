@@ -141,11 +141,22 @@ END $$;
 
 CREATE FUNCTION season_at(guild text, moment timestamptz, season integer DEFAULT NULL)
 RETURNS SETOF season_guild_observations LANGUAGE sql STABLE AS $$
-    SELECT * FROM season_range(coalesce((
-        SELECT max(day)::timestamp AT TIME ZONE 'UTC' FROM season_change
-        WHERE guild_name = guild AND (season IS NULL OR season_id = season)
-          AND day <= (moment AT TIME ZONE 'UTC')::date AND first_seen <= moment
-    ), '-infinity'), moment)
-    WHERE guild_name = guild AND (season IS NULL OR season_id = season)
+    (SELECT * FROM season_unpacked
+     WHERE guild_name = guild AND (season IS NULL OR season_id = season)
+       AND observed_at BETWEEN (SELECT visible_since FROM season_storage) AND moment
+     ORDER BY observed_at DESC LIMIT 1)
+    UNION ALL
+    SELECT p.observed_at, c.season_id, c.guild_name, c.guild_uuid, c.guild_prefix,
+           c.territory_count, c.season_rating, p.created_at, s.gain, s.rank
+    FROM season_change c
+    CROSS JOIN LATERAL unnest(sightings, gains, ranks) AS s(poll, gain, rank)
+    JOIN season_poll p ON p.id = s.poll
+    WHERE c.guild_name = guild AND (season IS NULL OR c.season_id = season)
+      AND c.day = (
+          SELECT max(day) FROM season_change
+          WHERE guild_name = guild AND (season IS NULL OR season_id = season)
+            AND day <= (moment AT TIME ZONE 'UTC')::date AND first_seen <= moment
+      )
+      AND p.observed_at BETWEEN (SELECT visible_since FROM season_storage) AND moment
     ORDER BY observed_at DESC LIMIT 1
 $$;
