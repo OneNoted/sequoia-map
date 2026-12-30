@@ -771,6 +771,14 @@ impl Captures {
         self.read(|_| ()).is_some()
     }
 
+    pub async fn ready(&self) -> bool {
+        if self.available() {
+            return true;
+        }
+        let _refresh = self.checked.lock().await;
+        self.available()
+    }
+
     pub fn invalidate(&self) {
         self.index
             .write()
@@ -925,18 +933,15 @@ pub async fn run(state: AppState) {
     drop(state.writer_gate.read().await);
     tokio::time::sleep(AFTER_HANDOFF).await;
     loop {
-        if !state.captures.available() {
-            let mut checked = state.captures.checked.lock().await;
-            if !state.captures.available() {
-                let started = Instant::now();
-                match state.captures.extend(pool).await {
-                    Ok(captures) => {
-                        *checked = Some(Instant::now());
-                        let load_ms = started.elapsed().as_millis();
-                        tracing::info!(captures, load_ms, "capture index loaded");
-                    }
-                    Err(error) => tracing::warn!(%error, "capture index load failed"),
+        if !state.captures.ready().await {
+            let started = Instant::now();
+            match state.captures.extend(pool).await {
+                Ok(captures) => {
+                    *state.captures.checked.lock().await = Some(Instant::now());
+                    let load_ms = started.elapsed().as_millis();
+                    tracing::info!(captures, load_ms, "capture index loaded");
                 }
+                Err(error) => tracing::warn!(%error, "capture index load failed"),
             }
         }
         tokio::time::sleep(LOAD_RETRY).await;
@@ -1099,6 +1104,18 @@ mod tests {
             assert_eq!(index.page(filter, None, 3).unwrap().total, 0);
             assert_eq!(index.summary(filter, 5, Some(Per::Day)).unwrap().total, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_wait_for_publication_during_a_refresh() {
+        let captures = Captures::default();
+        assert!(!captures.ready().await);
+        let refreshing = captures.checked.lock().await;
+        let mut ready = Box::pin(captures.ready());
+        assert!(futures::poll!(&mut ready).is_pending());
+        captures.index.write().unwrap().replace(Index::default());
+        drop(refreshing);
+        assert!(ready.await);
     }
 
     #[test]

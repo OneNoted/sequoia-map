@@ -87,7 +87,7 @@ fn loading() -> Response {
 }
 
 pub async fn available(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if !state.captures.available() {
+    if !state.captures.ready().await {
         return loading();
     }
     next.run(request).await
@@ -358,7 +358,12 @@ mod tests {
         assert!(futures::poll!(&mut leaving).is_pending());
         drop(leaving);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while state.captures.read(|index| index.find_guild("new")) == Some(None) {
+        while state
+            .captures
+            .read(|index| index.find_guild("new"))
+            .flatten()
+            .is_none()
+        {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "the top-up was lost"
