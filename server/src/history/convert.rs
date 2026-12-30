@@ -8,7 +8,7 @@
 //! `rollback` copies what the new store recorded after the legacy tables stopped back into
 //! them, so the previous image can resume with the interval since cutover.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -271,7 +271,7 @@ fn legacy_guild_key(record: &LegacyOwnership) -> GuildKey {
     }
 }
 
-type GapFact = (i64, DateTime<Utc>, i16, i32, DateTime<Utc>);
+type GapFact = (i64, DateTime<Utc>, i16, i32, DateTime<Utc>, DateTime<Utc>);
 
 /// Split every checkpoint interval holding more facts than the replay budget with derived
 /// checkpoints. A derived checkpoint at `T` folds exactly the facts a seek would replay up
@@ -305,14 +305,6 @@ pub async fn derive_checkpoints(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error>
         if count <= budget {
             continue;
         }
-        let facts: Vec<GapFact> = sqlx::query_as(
-            "SELECT stream_seq, recorded_at, territory_id, guild_id, acquired_at FROM history_fact \
-             WHERE recorded_at > $1 AND recorded_at < $2 ORDER BY stream_seq, ordinal",
-        )
-        .bind(since_bound)
-        .bind(until_bound)
-        .fetch_all(pool)
-        .await?;
         let base: Vec<Holding> = match base_id {
             Some(id) => {
                 let bytes: Vec<u8> =
@@ -325,75 +317,91 @@ pub async fn derive_checkpoints(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error>
             }
             None => Vec::new(),
         };
-        for (taken_at, through_seq, holdings) in split_points(&base, &facts, budget as usize) {
-            sqlx::query(
-                "INSERT INTO history_checkpoint (taken_at, through_seq, source, ownership) \
-                 VALUES ($1, $2, 1, $3)",
-            )
-            .bind(taken_at)
-            .bind(through_seq)
-            .bind(checkpoint::encode(&holdings))
-            .execute(pool)
-            .await?;
-            derived += 1;
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "DECLARE gap_facts NO SCROLL CURSOR FOR \
+             SELECT stream_seq, recorded_at, territory_id, guild_id, acquired_at, \
+                min(recorded_at) OVER (ORDER BY stream_seq DESC, ordinal DESC \
+                                       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) \
+             FROM history_fact WHERE recorded_at > $1 AND recorded_at < $2 \
+             ORDER BY stream_seq, ordinal",
+        )
+        .bind(since_bound)
+        .bind(until_bound)
+        .execute(&mut *tx)
+        .await?;
+        let mut gap = Gap::new(base, budget as usize);
+        loop {
+            let facts: Vec<GapFact> = sqlx::query_as("FETCH FORWARD 4096 FROM gap_facts")
+                .fetch_all(&mut *tx)
+                .await?;
+            if facts.is_empty() {
+                break;
+            }
+            for fact in facts {
+                if let Some((taken_at, through_seq, ownership)) = gap.push(fact) {
+                    sqlx::query(
+                        "INSERT INTO history_checkpoint (taken_at, through_seq, source, ownership) \
+                         VALUES ($1, $2, 1, $3)",
+                    )
+                    .bind(taken_at)
+                    .bind(through_seq)
+                    .bind(ownership)
+                    .execute(&mut *tx)
+                    .await?;
+                    derived += 1;
+                }
+            }
         }
+        tx.commit().await?;
     }
     Ok(derived)
 }
 
-/// Checkpoints inside one interval: about every `budget` facts by recorded time, at times
-/// that separate the facts cleanly in both time and stream order.
-fn split_points(
-    base: &[Holding],
-    facts: &[GapFact],
+struct Gap {
+    owners: BTreeMap<i16, Holding>,
+    through: i64,
+    latest: DateTime<Utc>,
+    since_cut: usize,
     budget: usize,
-) -> Vec<(DateTime<Utc>, i64, Vec<Holding>)> {
-    let mut by_time: Vec<usize> = (0..facts.len()).collect();
-    by_time.sort_by_key(|&index| (facts[index].1, index));
-    // prefix_max_seq[k]: highest stream position among the first k facts by time;
-    // suffix_min_seq[k]: lowest among the rest.
-    let mut prefix_max_seq = vec![i64::MIN; facts.len() + 1];
-    for (k, &index) in by_time.iter().enumerate() {
-        prefix_max_seq[k + 1] = prefix_max_seq[k].max(facts[index].0);
-    }
-    let mut suffix_min_seq = vec![i64::MAX; facts.len() + 1];
-    for k in (0..facts.len()).rev() {
-        suffix_min_seq[k] = suffix_min_seq[k + 1].min(facts[by_time[k]].0);
-    }
+}
 
-    let mut points = Vec::new();
-    let mut last_cut = 0;
-    let mut k = budget;
-    while k < facts.len() {
-        let at = facts[by_time[k - 1]].1;
-        let clean = facts[by_time[k]].1 > at && prefix_max_seq[k] < suffix_min_seq[k];
-        if clean && k - last_cut >= budget / 2 {
-            let mut owners: HashMap<i16, Holding> = base
-                .iter()
-                .map(|holding| (holding.territory_id, *holding))
-                .collect();
-            for &(_, recorded_at, territory_id, guild_id, acquired_at) in facts {
-                if recorded_at <= at {
-                    owners.insert(
-                        territory_id,
-                        Holding {
-                            territory_id,
-                            guild_id,
-                            acquired_micros: micros(acquired_at),
-                        },
-                    );
-                }
-            }
-            let mut holdings: Vec<Holding> = owners.into_values().collect();
-            holdings.sort_unstable_by_key(|holding| holding.territory_id);
-            points.push((at, prefix_max_seq[k], holdings));
-            last_cut = k;
-            k += budget;
-        } else {
-            k += 1;
+impl Gap {
+    fn new(base: Vec<Holding>, budget: usize) -> Self {
+        Self {
+            owners: base.into_iter().map(|h| (h.territory_id, h)).collect(),
+            through: i64::MIN,
+            latest: DateTime::<Utc>::MIN_UTC,
+            since_cut: 0,
+            budget,
         }
     }
-    points
+
+    fn push(&mut self, fact: GapFact) -> Option<(DateTime<Utc>, i64, Vec<u8>)> {
+        let (seq, recorded_at, territory_id, guild_id, acquired_at, earliest_remaining) = fact;
+        let checkpoint = if self.since_cut >= self.budget
+            && self.through < seq
+            && self.latest < earliest_remaining
+        {
+            self.since_cut = 0;
+            let holdings: Vec<_> = self.owners.values().copied().collect();
+            Some((self.latest, self.through, checkpoint::encode(&holdings)))
+        } else {
+            None
+        };
+        self.owners.insert(
+            territory_id,
+            Holding {
+                territory_id,
+                guild_id,
+                acquired_micros: micros(acquired_at),
+            },
+        );
+        self.through = seq;
+        self.latest = self.latest.max(recorded_at);
+        self.since_cut += 1;
+        checkpoint
+    }
 }
 
 /// Convert legacy archive rows above the watermark in id order, keeping their ids.
@@ -1096,14 +1104,48 @@ mod tests {
     }
 
     fn cuts(facts: &[(i64, i64)], budget: usize) -> Vec<(i64, i64)> {
-        let facts: Vec<GapFact> = facts
+        let mut gap = Gap::new(Vec::new(), budget);
+        facts
             .iter()
-            .map(|&(seq, time)| (seq, at(time), seq as i16, 1, at(time)))
-            .collect();
-        split_points(&[], &facts, budget)
-            .iter()
-            .map(|(taken_at, through, _)| (taken_at.timestamp(), *through))
+            .enumerate()
+            .filter_map(|(i, &(seq, time))| {
+                let remaining = facts[i..].iter().map(|&(_, time)| time).min()?;
+                gap.push((seq, at(time), seq as i16, 1, at(time), at(remaining)))
+                    .map(|(taken_at, through, _)| (taken_at.timestamp(), through))
+            })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_gap_crossing_batches_replays_out_of_order_facts_in_stream_order() {
+        let Some((pool, _lock)) = test_database().await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO history_fact (stream_seq, recorded_at, territory_id, guild_id, acquired_at, ordinal, source, take)
+             SELECT n, to_timestamp(CASE WHEN n=4098 THEN 3999 ELSE n END), 1, n, to_timestamp(n), 0, 1, true
+             FROM generate_series(1, 8100) n"
+        ).execute(&pool).await.unwrap();
+        assert_eq!(derive_checkpoints(&pool).await.unwrap(), 2);
+        let rows: Vec<(i64, DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
+            "SELECT through_seq,taken_at,ownership FROM history_checkpoint ORDER BY through_seq",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        for ((through, taken, bytes), expected) in rows.into_iter().zip([4098, 8098]) {
+            assert_eq!(through, expected);
+            assert_eq!(taken, at(if expected == 4098 { 4097 } else { 8098 }));
+            assert_eq!(
+                checkpoint::decode(&bytes).unwrap(),
+                [Holding {
+                    territory_id: 1,
+                    guild_id: expected as i32,
+                    acquired_micros: micros(at(expected)),
+                }]
+            );
+        }
+        assert_eq!(derive_checkpoints(&pool).await.unwrap(), 0);
     }
 
     #[test]
