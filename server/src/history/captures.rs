@@ -18,7 +18,7 @@ mod storage;
 
 const UNKNOWN: u32 = u32::MAX;
 const AFTER_HANDOFF: Duration = Duration::from_secs(5);
-const LOAD_RETRY: Duration = Duration::from_secs(10);
+const LOAD_RETRY: Duration = Duration::from_secs(300);
 const TOP_UP_EVERY: Duration = Duration::from_secs(3);
 const TOP_UP_LIMIT: Duration = Duration::from_secs(2);
 
@@ -46,6 +46,7 @@ pub struct Index {
     through: (i64, i16),
     store: Store,
     all: List,
+    pruned: bool,
     last: Option<(u32, u32)>,
     by_territory: Vec<List>,
     by_guild: Vec<List>,
@@ -62,6 +63,7 @@ impl Default for Index {
             through: START,
             store: Store::default(),
             all: List::default(),
+            pruned: false,
             last: None,
             by_territory: Vec::new(),
             by_guild: Vec::new(),
@@ -295,12 +297,15 @@ impl Index {
                 prefix,
             });
         }
-    }
-
-    fn append(&mut self, batch: Vec<FactRow>) -> io::Result<()> {
         self.by_territory
             .resize_with(self.territories.len(), List::default);
         self.by_guild.resize_with(self.guilds.len(), List::default);
+    }
+
+    fn append(&mut self, batch: Vec<FactRow>) -> io::Result<()> {
+        if batch.len() > (u32::MAX - self.all.len) as usize {
+            return Err(io::Error::other("capture index capacity exceeded"));
+        }
         for (seq, ordinal, time, territory, id, previous_id) in batch {
             let at = u32::try_from(time.timestamp()).unwrap_or(0);
             let rank = match self.last {
@@ -374,12 +379,24 @@ impl Index {
         Ok(())
     }
 
+    fn expire(&mut self, cutoff: u32) {
+        let before = self.all.len;
+        self.all.expire(&mut self.store, cutoff, false);
+        self.pruned |= self.all.len < before;
+        for list in &mut self.by_territory {
+            list.expire(&mut self.store, cutoff, true);
+        }
+        for list in &mut self.by_guild {
+            list.expire(&mut self.store, cutoff, false);
+        }
+    }
+
     pub fn find_guild(&self, wanted: &str) -> Option<u32> {
         let same = |text: &str| text.trim().eq_ignore_ascii_case(wanted.trim());
         self.identities
             .iter()
             .filter_map(|(&id, identity)| {
-                let guild = &self.guilds[identity.guild as usize];
+                let guild = self.guilds.get(identity.guild as usize)?;
                 let current = u8::from(guild.shown == id);
                 let rank = if same(&guild.uuid) {
                     4
@@ -440,8 +457,8 @@ impl Index {
     fn candidates(&self, filter: Filter) -> &List {
         let territory = filter
             .territory
-            .map(|id| &self.by_territory[usize::from(id)]);
-        let guilds = [filter.guild, filter.against].map(|id| Some(&self.by_guild[id? as usize]));
+            .and_then(|id| self.by_territory.get(usize::from(id)));
+        let guilds = [filter.guild, filter.against].map(|id| self.by_guild.get(id? as usize));
         [territory, guilds[0], guilds[1]]
             .into_iter()
             .flatten()
@@ -474,7 +491,7 @@ impl Index {
         Ok(list
             .predecessor(&self.store, row)?
             .filter(|prior| prior.guild == row.previous)
-            .map(|prior| row.at - prior.at))
+            .and_then(|prior| row.at.checked_sub(prior.at)))
     }
 
     pub fn page(
@@ -508,6 +525,7 @@ impl Index {
             })?;
         } else {
             total = window.len() as u32;
+            let end = end.max(window.start);
             let start = window.start.max(end.saturating_sub(limit as u32 + 1));
             list.visit(&self.store, start..end, |chunk| rows.extend(chunk))?;
         }
@@ -586,7 +604,7 @@ impl Index {
             total = window.len() as u32;
             if total > 0 {
                 let bounds = Filter {
-                    from: filter.from.filter(|_| window.start != 0),
+                    from: filter.from.filter(|_| self.pruned || window.start != 0),
                     to: filter.to.filter(|_| window.end != self.all.len),
                     ..filter
                 };
@@ -609,7 +627,9 @@ impl Index {
                     for (id, list) in self.by_guild.iter().enumerate() {
                         let (rows, wins) = self.window(list, bounds, id as u32)?;
                         takers[id] = wins;
-                        losers[id] = rows.len() as u32 - wins;
+                        losers[id] = (rows.len() as u32)
+                            .checked_sub(wins)
+                            .ok_or_else(|| io::Error::other("invalid capture side count"))?;
                     }
                 }
                 let first = self.all.get(&self.store, window.start)?.at;
@@ -742,6 +762,29 @@ impl Captures {
         index.as_ref().map(read)
     }
 
+    pub fn cutoff() -> Option<DateTime<Utc>> {
+        let age = chrono::TimeDelta::try_days(crate::config::territory_history_retention_days())?;
+        Utc::now().checked_sub_signed(age)
+    }
+
+    pub fn available(&self) -> bool {
+        self.read(|_| ()).is_some()
+    }
+
+    pub fn invalidate(&self) {
+        self.index
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    #[cfg(test)]
+    pub fn fail_next_write(&self) {
+        let mut index = self.index.write().unwrap();
+        let store = &mut index.as_mut().unwrap().store;
+        store.fail_writes = true;
+    }
+
     #[cfg(test)]
     pub async fn forget_check(&self) {
         *self.checked.lock().await = None;
@@ -794,6 +837,7 @@ impl Captures {
             return Ok(added);
         };
         let mut added = 0;
+        let mut updating: Option<Index> = None;
         loop {
             let rows = facts(through, Some(LOAD_BATCH as i64))
                 .fetch_all(&mut *tx)
@@ -802,27 +846,34 @@ impl Captures {
                 break;
             };
             let count = rows.len();
-            let extra = if self.read(|index| index.knows(&rows)) == Some(true) {
+            let known = match &updating {
+                Some(index) => index.knows(&rows),
+                None => self.read(|index| index.knows(&rows)) == Some(true),
+            };
+            let extra = if known {
                 Dictionaries::default()
             } else {
                 dictionaries(&mut tx).await?
             };
-            let captures = Arc::clone(self);
-            tokio::task::spawn_blocking(move || {
-                let mut index = captures
-                    .index
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(index) = index.as_mut()
-                    && index.through == through
-                {
+            let mut index = match updating.take() {
+                Some(index) => index,
+                None => {
+                    let mut current = self.index.write().unwrap_or_else(PoisonError::into_inner);
+                    let Some(index) = current.take_if(|index| index.through == through) else {
+                        return Ok(0);
+                    };
+                    index
+                }
+            };
+            updating = Some(
+                tokio::task::spawn_blocking(move || {
                     index.learn(extra);
                     index.append(rows)?;
-                }
-                Ok::<_, io::Error>(())
-            })
-            .await
-            .map_err(io::Error::other)??;
+                    Ok::<_, io::Error>(index)
+                })
+                .await
+                .map_err(io::Error::other)??,
+            );
             through = (seq, ordinal);
             added += count;
             if count < LOAD_BATCH {
@@ -830,6 +881,12 @@ impl Captures {
             }
         }
         tx.commit().await?;
+        if let Some(index) = updating {
+            self.index
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(index);
+        }
         Ok(added)
     }
 
@@ -847,7 +904,7 @@ impl Captures {
         let (captures, pool) = (Arc::clone(self), pool.clone());
         let refresh = tokio::spawn(async move {
             let mut checked = captures.checked.lock().await;
-            if recent(&checked) {
+            if recent(&checked) || !captures.available() {
                 return;
             }
             match tokio::time::timeout(TOP_UP_LIMIT, captures.extend(&pool)).await {
@@ -868,16 +925,31 @@ pub async fn run(state: AppState) {
     drop(state.writer_gate.read().await);
     tokio::time::sleep(AFTER_HANDOFF).await;
     loop {
-        let started = Instant::now();
-        match state.captures.extend(pool).await {
-            Ok(captures) => {
-                let load_ms = started.elapsed().as_millis();
-                tracing::info!(captures, load_ms, "capture index loaded");
-                return;
+        if !state.captures.available() {
+            let mut checked = state.captures.checked.lock().await;
+            if !state.captures.available() {
+                let started = Instant::now();
+                match state.captures.extend(pool).await {
+                    Ok(captures) => {
+                        *checked = Some(Instant::now());
+                        let load_ms = started.elapsed().as_millis();
+                        tracing::info!(captures, load_ms, "capture index loaded");
+                    }
+                    Err(error) => tracing::warn!(%error, "capture index load failed"),
+                }
             }
-            Err(error) => tracing::warn!(%error, "capture index load failed"),
         }
         tokio::time::sleep(LOAD_RETRY).await;
+        if let Some(cutoff) = Captures::cutoff()
+            && let Some(index) = state
+                .captures
+                .index
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+        {
+            index.expire(first_second(cutoff));
+        }
     }
 }
 
@@ -949,6 +1021,89 @@ mod tests {
 
     fn guild(index: &Index, name: &str) -> Option<u32> {
         Some(index.find_guild(name).expect(name))
+    }
+
+    #[test]
+    fn expired_blocks_can_be_reused_without_changing_cursors_sides_or_holds() {
+        let mut index = Index::default();
+        index.learn(dictionaries());
+        let start = at("00:00:00");
+        let facts = |n: i64| {
+            (
+                n,
+                0,
+                start + chrono::TimeDelta::seconds(n),
+                1,
+                1 + (n % 2) as i32,
+                Some(2 - (n % 2) as i32),
+            )
+        };
+        index.append((0..1024).map(facts).collect()).unwrap();
+        index.finish().unwrap();
+        let from = start + chrono::TimeDelta::seconds(768);
+        let filter = Filter {
+            from: Some(from),
+            ..Filter::default()
+        };
+        let before = page(&index, filter, None, 300);
+        let first = page(&index, filter, None, 3);
+        let next = first["next"].as_str();
+        let second = page(&index, filter, next, 3);
+        let summary = |index: &Index| {
+            serde_json::to_value(index.summary(filter, 2, Some(Per::Day)).unwrap()).unwrap()
+        };
+        let expected = summary(&index);
+        index.expire(first_second(from));
+        assert_eq!(index.all.len, 256);
+        assert_eq!(page(&index, filter, None, 300), before);
+        assert_eq!(page(&index, filter, next, 3), second);
+        assert_eq!(summary(&index), expected);
+        index.append((1024..1536).map(facts).collect()).unwrap();
+        assert_eq!(index.summary(filter, 2, None).unwrap().total, 768);
+    }
+
+    #[test]
+    fn cursor_older_than_the_new_window_returns_an_empty_page() {
+        let mut index = index();
+        for sealed in [false, true] {
+            if sealed {
+                index.finish().unwrap();
+            }
+            let first = page(&index, Filter::default(), None, 3);
+            let filter = Filter {
+                from: Some(at("02:00:01")),
+                ..Filter::default()
+            };
+            let rest = page(&index, filter, first["next"].as_str(), 3);
+            assert_eq!(rest["captures"], json!([]));
+            assert_eq!(rest["total"], 2);
+            assert!(rest["next"].is_null());
+        }
+    }
+
+    #[test]
+    fn known_scopes_without_any_captures_have_empty_pages_and_summaries() {
+        let mut index = Index::default();
+        index.learn(dictionaries());
+        index.finish().unwrap();
+        for filter in [
+            Filter {
+                territory: index.find_territory("Ragni"),
+                ..Filter::default()
+            },
+            Filter {
+                guild: guild(&index, "Bravo"),
+                ..Filter::default()
+            },
+        ] {
+            assert_eq!(index.page(filter, None, 3).unwrap().total, 0);
+            assert_eq!(index.summary(filter, 5, Some(Per::Day)).unwrap().total, 0);
+        }
+    }
+
+    #[test]
+    fn rebuilding_a_missing_index_waits_minutes() {
+        assert!(LOAD_RETRY >= Duration::from_secs(120));
     }
 
     #[test]

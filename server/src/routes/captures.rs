@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, http::HeaderMap};
 use bytes::Bytes;
@@ -9,8 +10,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::http_util::json_bytes_response;
-use crate::config::territory_history_retention_days;
-use crate::history::captures::{Cursor, Filter, Index, Per};
+use crate::history::captures::{Captures, Cursor, Filter, Index, Per};
 use crate::state::AppState;
 
 const SETTLED: &str = "public, max-age=86400";
@@ -67,8 +67,7 @@ impl Scope {
         if against.is_some() && guild.is_none() {
             return Err(Refusal(StatusCode::BAD_REQUEST, "against_needs_guild"));
         }
-        let kept =
-            Utc::now().checked_sub_signed(TimeDelta::days(territory_history_retention_days()));
+        let kept = Captures::cutoff();
         Ok(Filter {
             territory: find(
                 &self.territory,
@@ -83,18 +82,25 @@ impl Scope {
     }
 }
 
+fn loading() -> Response {
+    Refusal(StatusCode::SERVICE_UNAVAILABLE, "history_loading").into_response()
+}
+
+pub async fn available(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if !state.captures.available() {
+        return loading();
+    }
+    next.run(request).await
+}
+
 async fn answer<Q, F>(state: AppState, scope: Scope, query: Q, build: F) -> Response
 where
     Q: Send + 'static,
     F: FnOnce(&Index, Filter, Q) -> serde_json::Result<Vec<u8>> + Send + 'static,
 {
-    let loading = || Refusal(StatusCode::SERVICE_UNAVAILABLE, "history_loading").into_response();
     let Some(pool) = state.db.as_ref() else {
         return loading();
     };
-    if state.captures.read(|_| ()).is_none() {
-        return loading();
-    }
     state.captures.top_up(pool).await;
     let settled = scope
         .to
@@ -103,8 +109,14 @@ where
     let body = tokio::task::spawn_blocking(move || {
         captures.read(|index| {
             let filter = scope.filter(index)?;
-            build(index, filter, query)
-                .map_err(|_| Refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal"))
+            build(index, filter, query).map_err(|error| {
+                tracing::error!(%error, "capture answer failed");
+                if error.is_io() {
+                    Refusal(StatusCode::SERVICE_UNAVAILABLE, "history_loading")
+                } else {
+                    Refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+                }
+            })
         })
     })
     .await;
@@ -114,7 +126,12 @@ where
             if settled { SETTLED } else { RECENT },
             None,
         ),
-        Ok(Some(Err(refusal))) => refusal.into_response(),
+        Ok(Some(Err(refusal))) => {
+            if refusal.0 == StatusCode::SERVICE_UNAVAILABLE {
+                state.captures.invalidate();
+            }
+            refusal.into_response()
+        }
         Ok(None) => loading(),
         Err(_) => Refusal(StatusCode::INTERNAL_SERVER_ERROR, "internal").into_response(),
     }
@@ -199,6 +216,62 @@ mod tests {
         .execute(pool)
         .await
         .expect("fact");
+    }
+
+    #[tokio::test]
+    async fn a_failed_top_up_never_publishes_or_caches_a_partial_total() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        let mut lock = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(REAL_DB_TEST_LOCK)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        crate::db_migrations::run(&pool).await.unwrap();
+        crate::test_support::reset_history(&pool).await;
+        sqlx::query("INSERT INTO history_territory (id, name) VALUES (1, 'Ragni')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO history_guild (id, uuid, name, prefix) VALUES (1, 'g1','One','ONE'), (2, 'g2','Two','TWO')")
+            .execute(&pool).await.unwrap();
+        let start = Utc::now() - TimeDelta::days(1);
+        insert(&pool, 1, start, 1, 2).await;
+        let state = AppState::new(Some(pool.clone()));
+        let app = crate::app::build_app(state.clone());
+        state.captures.extend(&pool).await.unwrap();
+        state.captures.fail_next_write();
+        sqlx::query("INSERT INTO history_fact (stream_seq, recorded_at, acquired_at, guild_id, prev_guild_id, ordinal, territory_id, source, take)
+            SELECT n, $1::timestamptz + n * interval '1 second', $1, 1, 2, 0, 1, 1, true FROM generate_series(2, 872) n")
+            .bind(start).execute(&pool).await.unwrap();
+        state.captures.forget_check().await;
+        let query = format!(
+            "/summary?to={}",
+            (start + TimeDelta::hours(2)).format("%Y-%m-%dT%H:%M:%SZ")
+        );
+        let (status, headers, _) = get(&app, &query).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(get(&app, "").await.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            crate::routes::api::health(axum::extract::State(state.clone()))
+                .await
+                .0["captures_available"],
+            false
+        );
+        assert_eq!(state.captures.extend(&pool).await.unwrap(), 872);
+        let (status, _, body) = get(&app, &query).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 872);
+        assert_eq!(
+            crate::routes::api::health(axum::extract::State(state))
+                .await
+                .0["captures_available"],
+            true
+        );
     }
 
     #[tokio::test]

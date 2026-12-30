@@ -20,20 +20,24 @@ pub(super) struct Row {
 #[derive(Default)]
 pub(super) struct Store {
     file: Option<File>,
+    #[cfg(test)]
+    pub(super) fail_writes: bool,
     next: u64,
     free: Vec<u64>,
 }
 
 impl Store {
     fn write(&mut self, rows: &[Row]) -> io::Result<u64> {
-        if self.file.is_none() {
-            self.file = Some(tempfile::tempfile()?);
+        #[cfg(test)]
+        if self.fail_writes {
+            return Err(io::ErrorKind::StorageFull.into());
         }
+        let file = match &self.file {
+            Some(file) => file,
+            None => self.file.insert(tempfile::tempfile()?),
+        };
         let offset = self.free.last().copied().unwrap_or(self.next);
-        self.file
-            .as_ref()
-            .unwrap()
-            .write_all_at(bytemuck::cast_slice(rows), offset)?;
+        file.write_all_at(bytemuck::cast_slice(rows), offset)?;
         if self.free.pop().is_none() {
             self.next += size_of::<[Row; BLOCK]>() as u64;
         }
@@ -41,10 +45,13 @@ impl Store {
     }
 
     fn read(&self, block: Block, buffer: &mut [Row; BLOCK]) -> io::Result<()> {
-        self.file.as_ref().unwrap().read_exact_at(
-            bytemuck::cast_slice_mut(&mut buffer[..block.len as usize]),
-            block.offset,
-        )
+        self.file
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing capture file"))?
+            .read_exact_at(
+                bytemuck::cast_slice_mut(&mut buffer[..block.len as usize]),
+                block.offset,
+            )
     }
 }
 
@@ -73,7 +80,9 @@ pub(super) struct Split {
 
 impl List {
     fn block(store: &mut Store, rows: &[Row], end: u32, taken: u32) -> io::Result<Block> {
-        let last = rows.last().unwrap();
+        let last = rows
+            .last()
+            .ok_or_else(|| io::Error::other("empty capture block"))?;
         Ok(Block {
             offset: store.write(rows)?,
             last: (last.at, last.rank),
@@ -97,6 +106,24 @@ impl List {
         self.tail = Vec::new();
         self.blocks.shrink_to_fit();
         Ok(())
+    }
+
+    pub fn expire(&mut self, store: &mut Store, cutoff: u32, keep_prior: bool) {
+        let expired = self.blocks.partition_point(|block| block.last.0 < cutoff);
+        let count = expired.saturating_sub(usize::from(keep_prior));
+        if count == 0 {
+            return;
+        }
+        let last = self.blocks[count - 1];
+        store
+            .free
+            .extend(self.blocks.drain(..count).map(|b| b.offset));
+        for block in &mut self.blocks {
+            block.end -= last.end;
+            block.taken -= last.taken;
+        }
+        self.len -= last.end;
+        self.taken -= last.taken;
     }
 
     pub fn prepare(
@@ -203,7 +230,10 @@ impl List {
         let index = self.blocks.partition_point(|b| b.end <= pos);
         let start = self.blocks[..index].last().map_or(0, |b| b.end);
         let mut buffer = [Row::default(); BLOCK];
-        Ok(self.rows(store, index, &mut buffer)?[(pos - start) as usize])
+        self.rows(store, index, &mut buffer)?
+            .get((pos - start) as usize)
+            .copied()
+            .ok_or_else(|| io::Error::other("missing capture row"))
     }
 
     pub fn visit(
@@ -212,6 +242,12 @@ impl List {
         range: Range<u32>,
         mut visit: impl FnMut(&[Row]),
     ) -> io::Result<()> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        if range.end > self.len {
+            return Err(io::Error::other("capture range exceeds list"));
+        }
         let mut index = self.blocks.partition_point(|b| b.end <= range.start);
         let mut start = self.blocks[..index].last().map_or(0, |b| b.end);
         let mut buffer = [Row::default(); BLOCK];
