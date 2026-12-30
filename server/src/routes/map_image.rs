@@ -139,7 +139,8 @@ async fn map_image_at(
             )) {
                 headers.insert(header::CONTENT_DISPOSITION, disposition);
             }
-            let mut response = Response::new(Body::from(bytes));
+            headers.insert(header::CONTENT_LENGTH, bytes.len().into());
+            let mut response = Response::new(Body::from_stream(bytes.stream()));
             response.headers_mut().extend(headers);
             response
         }

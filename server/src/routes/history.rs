@@ -375,8 +375,6 @@ pub async fn history_at(
         .t
         .parse::<DateTime<Utc>>()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let (fallback_colors, fallback_colors_normalized) =
-        merged_fallback_colors(&state, pool).await?;
 
     let ownership_fut = async {
         history::read::territories_at(pool, target)
@@ -393,6 +391,12 @@ pub async fn history_at(
         states,
     } = territories;
 
+    let (fallback_colors, fallback_colors_normalized) =
+        if ownership.values().any(|owner| owner.guild_color.is_none()) {
+            merged_fallback_colors(&state, pool).await?
+        } else {
+            Default::default()
+        };
     for record in ownership.values_mut() {
         record.guild_color = with_fallback_color(
             record.guild_color,
@@ -449,12 +453,18 @@ pub async fn history_events(
         ),
         None => (i64::MIN, i16::MIN),
     };
-    let (fallback_colors, fallback_colors_normalized) =
-        merged_fallback_colors(&state, pool).await?;
 
     let page = history::read::fact_page(pool, from, to, after, limit, query.include_states)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (fallback_colors, fallback_colors_normalized) = if page.facts.iter().any(|fact| {
+        fact.guild_color.is_none()
+            || (fact.prev_guild_name.is_some() && fact.prev_guild_color.is_none())
+    }) {
+        merged_fallback_colors(&state, pool).await?
+    } else {
+        Default::default()
+    };
     let events = page
         .facts
         .into_iter()

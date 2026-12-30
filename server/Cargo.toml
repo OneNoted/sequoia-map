@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 sequoia-shared = { path = "../shared" }
 axum = "0.8"
+socket2 = "0.6"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compression-br", "cors"] }
 # Rustls with the OS trust store (no OpenSSL to install or link); the other defaults kept.
@@ -26,6 +27,8 @@ sqlx-postgres = { version = "0.8", default-features = false, features = ["chrono
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 bytes = "1"
+bytemuck = { version = "1", features = ["derive"] }
+tempfile = "3"
 thiserror = "2"
 # Client releases: file digests, page integrity and the tower service used to serve them.
 sha2 = "0.10"
@@ -33,17 +36,14 @@ sha2 = "0.10"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 base64 = "0.22"
 tower = { version = "0.5", features = ["util"] }
-# Command-map image rendering: source tiles decode, resampling, vector drawing, glyph outlines
-# and output codecs. libwebp (through `webp`) is the one native dependency; it is used through
-# its safe encoder API for compact lossy WebP that Discord displays inline.
 fast_image_resize = "6.1"
 image-webp = "0.2.4"
 png = "0.18.1"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
-webp = { version = "0.3.1", default-features = false }
+libwebp-sys = "0.9.6"
 
 [dev-dependencies]
+webp = { version = "0.3.1", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 temp-env = "0.3"
-tempfile = "3"

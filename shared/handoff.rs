@@ -179,9 +179,9 @@ async fn request<S: Service>(control: &Mutex<Control<S>>, stream: &mut UnixStrea
     stream.write_all(&reply).await
 }
 
-pub async fn listen(service: impl Service) -> Result<()> {
+pub async fn listen(service: impl Service) -> Result<Vec<tokio::task::JoinHandle<()>>> {
     let Ok(name) = std::env::var("MAP_INSTANCE") else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let root = Path::new(ROOT);
     let path = root.join(format!("{name}.sock"));
@@ -200,7 +200,7 @@ pub async fn listen(service: impl Service) -> Result<()> {
     }
     let control = Arc::new(Mutex::new(control));
     let watchdog = control.clone();
-    tokio::spawn(async move {
+    let healing = tokio::spawn(async move {
         let mut tick = interval(Duration::from_millis(100));
         loop {
             tick.tick().await;
@@ -212,7 +212,7 @@ pub async fn listen(service: impl Service) -> Result<()> {
             }
         }
     });
-    tokio::spawn(async move {
+    let commands = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -226,5 +226,5 @@ pub async fn listen(service: impl Service) -> Result<()> {
             let _ = stream.try_write(b"failed\n");
         }
     });
-    Ok(())
+    Ok(vec![healing, commands])
 }
