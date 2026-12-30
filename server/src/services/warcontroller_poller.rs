@@ -8,16 +8,10 @@ use tracing::{debug, info, warn};
 
 use crate::config::{
     sequoia_backend_internal_token, warcontroller_max_staleness, warcontroller_poll_interval,
-    warcontroller_url,
 };
 use crate::state::{AppState, CachedWarController, PreSerializedEvent};
 
-pub async fn run(state: AppState) {
-    let Some(url) = warcontroller_url() else {
-        info!("SEQUOIA_BACKEND_BASE_URL is unset; war controller poller disabled");
-        return;
-    };
-
+pub async fn run(state: AppState, url: String) {
     let token = sequoia_backend_internal_token();
     if token.is_none() && url.contains("/internal/") {
         // The backend enforces the bearer token on the `/internal/` prefix, so this

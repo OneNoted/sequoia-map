@@ -99,19 +99,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("Stream sequence continues above {seq}");
     }
 
-    handoff::listen(state.clone()).await?;
+    for handle in handoff::listen(state.clone()).await? {
+        watch_essential("writer handoff", handle);
+    }
     services::season_scalar_estimator::warm_cache(&state).await;
 
-    tokio::spawn(services::territory_poller::run(state.clone()));
-    tokio::spawn(history::ticks::run(state.clone()));
-    tokio::spawn(history::captures::run(state.clone()));
-    tokio::spawn(services::warcontroller_poller::run(state.clone()));
-    tokio::spawn(services::guild_evictor::run(state.clone()));
-    tokio::spawn(services::extra_data_loader::run(state.clone()));
-    tokio::spawn(services::guild_color_loader::run(state.clone()));
-    tokio::spawn(services::season_scalar_estimator::run(state.clone()));
-
-    tokio::spawn(services::retention_cleaner::run(state.clone()));
+    spawn_essential(
+        "territory poller",
+        services::territory_poller::run(state.clone()),
+    );
+    spawn_essential("resource history", history::ticks::run(state.clone()));
+    spawn_essential("capture index", history::captures::run(state.clone()));
+    if let Some(url) = config::warcontroller_url() {
+        spawn_essential(
+            "war controller",
+            services::warcontroller_poller::run(state.clone(), url),
+        );
+    } else {
+        tracing::info!("SEQUOIA_BACKEND_BASE_URL is unset; war controller poller disabled");
+    }
+    spawn_essential(
+        "guild eviction",
+        services::guild_evictor::run(state.clone()),
+    );
+    spawn_essential(
+        "territory metadata",
+        services::extra_data_loader::run(state.clone()),
+    );
+    spawn_essential(
+        "guild colors",
+        services::guild_color_loader::run(state.clone()),
+    );
+    spawn_essential(
+        "season sampler",
+        services::season_scalar_estimator::run(state.clone()),
+    );
+    spawn_essential("retention", services::retention_cleaner::run(state.clone()));
 
     let app = app::build_app(state);
 
@@ -156,4 +179,81 @@ async fn shutdown_signal() {
     }
 
     tracing::info!("Shutdown signal received");
+}
+
+fn spawn_essential(
+    name: &'static str,
+    task: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::AbortHandle {
+    watch_essential(name, tokio::spawn(task))
+}
+
+fn watch_essential(
+    name: &'static str,
+    task: tokio::task::JoinHandle<()>,
+) -> tokio::task::AbortHandle {
+    let abort = task.abort_handle();
+    tokio::spawn(async move {
+        match task.await {
+            Err(error) if error.is_cancelled() => return,
+            Err(error) => tracing::error!(name, %error, "essential task failed"),
+            Ok(()) => tracing::error!(name, "essential task stopped unexpectedly"),
+        }
+        std::process::exit(1);
+    });
+    abort
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn losing_an_essential_task_stops_the_process() {
+        const MODE: &str = "SEQUOIA_TEST_TASK_EXIT";
+        if let Ok(mode) = std::env::var(MODE) {
+            let state = AppState::new(None);
+            spawn_essential("territory poller", async move {
+                let _writer = state.history.lock().await;
+                if mode == "panic" {
+                    panic!("poller failed with the history lock");
+                }
+            });
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            return;
+        }
+        for mode in ["panic", "return"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::losing_an_essential_task_stops_the_process",
+                    "--nocapture",
+                ])
+                .env(MODE, mode)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(1), "{mode}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_request_does_not_stop_the_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = app::build_app(AppState::new(None)).route(
+            "/panic",
+            axum::routing::get(async || -> &'static str { panic!("request failed") }),
+        );
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert!(client.get(format!("{base}/panic")).send().await.is_err());
+        let reply = client
+            .get(format!("{base}/api/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), reqwest::StatusCode::OK);
+        serving.abort();
+    }
 }

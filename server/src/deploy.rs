@@ -26,7 +26,7 @@ struct Handoff<W = WriterState> {
     access: Vec<([u8; 32], i64, bool)>,
 }
 
-pub struct Writer(tokio::task::JoinHandle<()>);
+pub struct Writer(tokio::task::AbortHandle);
 
 impl Drop for Writer {
     fn drop(&mut self) {
@@ -57,22 +57,25 @@ pub async fn writer(db: &sqlx::PgPool) -> Result<Writer> {
         sqlx::query("INSERT INTO map_writer(instance,backend) VALUES(current_setting('application_name'),pg_backend_pid()) ON CONFLICT(singleton) DO UPDATE SET instance=excluded.instance, backend=excluded.backend")
             .execute(&mut conn).await.map_err(Error::other)?;
     }
-    Ok(Writer(tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            if !matches!(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    sqlx::query("SELECT 1").execute(&mut conn)
-                )
-                .await,
-                Ok(Ok(_))
-            ) {
-                tracing::error!("lost PostgreSQL writer connection");
-                std::process::exit(1);
+    Ok(Writer(crate::spawn_essential(
+        "PostgreSQL writer",
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if !matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        sqlx::query("SELECT 1").execute(&mut conn)
+                    )
+                    .await,
+                    Ok(Ok(_))
+                ) {
+                    tracing::error!("lost PostgreSQL writer connection");
+                    std::process::exit(1);
+                }
             }
-        }
-    })))
+        },
+    )))
 }
 
 impl Service for AppState {
