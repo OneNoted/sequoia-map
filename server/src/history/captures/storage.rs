@@ -132,11 +132,11 @@ impl List {
         row: Row,
         guild: u32,
     ) -> io::Result<Option<Split>> {
+        if self.tail.len() == BLOCK {
+            self.seal(store)?;
+        }
         let key = (row.at, row.rank);
         if self.blocks.last().is_none_or(|b| b.last < key) {
-            if self.tail.len() == BLOCK {
-                self.seal(store)?;
-            }
             return Ok(None);
         }
         let index = self.blocks.partition_point(|b| b.last < key);
@@ -266,6 +266,46 @@ impl List {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shuffled_late_rows_match_a_sorted_list_before_and_after_sealing() {
+        for mut seed in 1..=8u32 {
+            let mut keys: Vec<_> = (0..512).collect();
+            for i in (1..keys.len()).rev() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                keys.swap(i, seed as usize % (i + 1));
+            }
+            let mut store = Store::default();
+            let mut list = List::default();
+            let mut sorted = Vec::new();
+            for key in keys {
+                let row = Row {
+                    at: key / 4,
+                    rank: key % 4,
+                    guild: key % 3,
+                    ..Row::default()
+                };
+                let split = list.prepare(&mut store, row, 1).unwrap();
+                list.insert(&mut store, row, 1, split);
+                sorted.push(row);
+            }
+            sorted.sort_unstable();
+            let check = |list: &List, store: &Store| {
+                let mut taken = 0;
+                for (n, &row) in sorted.iter().enumerate() {
+                    assert_eq!(
+                        list.before(store, (row.at, row.rank), 1).unwrap(),
+                        (n as u32, taken)
+                    );
+                    assert!(list.get(store, n as u32).unwrap() == row);
+                    taken += u32::from(row.guild == 1);
+                }
+            };
+            check(&list, &store);
+            list.finish(&mut store).unwrap();
+            check(&list, &store);
+        }
+    }
 
     #[test]
     fn positions_and_side_counts_survive_sealing_splitting_and_reusing_blocks() {

@@ -1444,6 +1444,39 @@ mod tests {
     }
 
     #[test]
+    fn late_capture_at_a_full_tail_preserves_the_last_second() {
+        let start = at("00:00:00");
+        let fact = |seq, seconds| {
+            (
+                seq,
+                0,
+                start + chrono::TimeDelta::seconds(seconds),
+                1,
+                1,
+                Some(2),
+            )
+        };
+        let mut index = Index::default();
+        index.learn(dictionaries());
+        index
+            .append((1..=128).map(|i| fact(i, 2 * i)).collect())
+            .unwrap();
+        index.append(vec![fact(129, 255)]).unwrap();
+        let filter = Filter {
+            from: Some(start + chrono::TimeDelta::seconds(256)),
+            ..Filter::default()
+        };
+        let totals = |index: &Index| {
+            let page = index.page(filter, None, 10).unwrap();
+            let summary = index.summary(filter, 2, None).unwrap();
+            (page.total, page.captures.len(), summary.total)
+        };
+        let open = totals(&index);
+        index.finish().unwrap();
+        assert_eq!([open, totals(&index)], [(1, 1, 1); 2]);
+    }
+
+    #[test]
     fn a_late_capture_in_a_sealed_second_keeps_existing_cursors_and_recomputes_holds() {
         let mut index = Index::default();
         index.learn(dictionaries());
