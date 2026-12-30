@@ -47,7 +47,7 @@ settings not listed here.
 | `GUILDS_ONLINE_MAX_CONCURRENCY` | Concurrent upstream guild requests | `20` |
 | `GUILD_SEASONS_CACHE_TTL_SECS` | Season-definition cache lifetime | `130` |
 | `SEQUOIA_CLIENT_ROOT` | Directory holding the built `client/dist` and `claims-client/dist`; `mise run dev` sets `.data/dev-web` | working directory |
-| `TMPDIR` | Writable disk for the [capture index](api.md#errors-and-caching) and map exports. A memory-backed filesystem charges these files to the memory limit. | `/home/sequoia` in the image, system temp directory otherwise |
+| `TMPDIR` | Writable disk for the [capture index](api.md#errors-and-caching) and map exports. A memory-backed filesystem charges these files to the memory limit. | `/tmp` in the image, system temp directory otherwise |
 | `MAP_IMAGE_ASSETS_DIR` | Tiles, fonts and icons for map image exports | `client/dist` under the client root |
 
 `compose.yaml` defaults territory-history retention to `36500` days, preserving imported

@@ -171,7 +171,7 @@ RUN printf '%s\n' "${SOURCE_COMMIT}" > /app/source-commit
 
 # https://sourceware.org/glibc/manual/latest/html_node/Memory-Allocation-Tunables.html
 ENV MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_TRIM_THRESHOLD_=131072
-ENV TMPDIR=/home/sequoia
+ENV TMPDIR=/tmp
 ENV RUST_LOG=info
 ENV SOURCE_COMMIT=${SOURCE_COMMIT}
 EXPOSE 3000
