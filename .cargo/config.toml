@@ -5,6 +5,7 @@ xtask = "run --quiet --locked --manifest-path tools/xtask/Cargo.toml --"
 rustflags = ["--cfg", "erase_components"]
 
 [profile.web]
+panic = "abort"
 inherits = "release"
 lto = "off"
 codegen-units = 16
