@@ -1,7 +1,3 @@
-# The deployed stack: PostgreSQL, the API server, the Iris ingest gateway, the edge proxy and
-# scheduled backups, from the images Deploy Images publishes. Coolify deploys this file; set
-# SEQUOIA_{SERVER,INGEST,EDGE}_IMAGE to run other tags. Development uses Mise, not Compose.
-
 x-default-logging: &default-logging
   driver: json-file
   options:
