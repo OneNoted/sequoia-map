@@ -4,9 +4,6 @@
 //! bytes. Rendering runs on Tokio's blocking pool one image at a time behind a short bounded
 //! queue, and the latest encoded image per format and width is cached.
 //!
-//! Terrain is resampled from the source tiles for every render instead of being cached: a
-//! near-source-resolution canvas is about 100 MB, and the server runs in a 768 MB container.
-
 mod assets;
 mod encode;
 mod frame;
@@ -17,7 +14,9 @@ mod scene;
 mod terrain;
 
 use std::collections::VecDeque;
+use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -32,18 +31,14 @@ use crate::asset_version::{asset_content_version, source_commit};
 use assets::Assets;
 use frame::Frame;
 
-/// Width when a request does not ask for one, and the most an export may be: about one pixel
-/// per block, the source terrain's resolution. A WebP at this width is about 7 MB, inside
-/// Discord's 10 MiB attachment limit, and a render peaks about 270 MB above the server's
-/// baseline, inside its 768 MB container.
 pub const DEFAULT_WIDTH: u32 = MAX_WIDTH;
 pub const MIN_WIDTH: u32 = 800;
 pub const MAX_WIDTH: u32 = 4096;
 
-/// Renders at once; each holds a full-size canvas plus the codec's working copy.
 const RENDER_CONCURRENCY: usize = 1;
 /// Requests that may hold or wait for a render before new ones are turned away.
-const RENDER_QUEUE: usize = 4;
+const RENDER_QUEUE: usize = 10;
+const DOWNLOAD_CHUNK: usize = 64 * 1024;
 const ENCODED_CACHE_ENTRIES: usize = 4;
 const ENCODED_CACHE_BYTES: usize = 48 * 1024 * 1024;
 
@@ -107,6 +102,8 @@ pub enum MapImageError {
     /// The render queue is full; retrying shortly is expected to succeed.
     #[error("map renderer is busy")]
     Busy,
+    #[error("map export storage failed: {0}")]
+    Storage(#[from] std::io::Error),
     #[error(transparent)]
     Assets(#[from] AssetError),
     #[error("cannot resample terrain tile {file}: {message}")]
@@ -117,6 +114,42 @@ pub enum MapImageError {
     Encode(String),
     #[error("map render task failed: {0}")]
     Task(#[from] tokio::task::JoinError),
+}
+
+#[derive(Clone, Debug)]
+struct Encoded {
+    file: Arc<File>,
+    len: usize,
+}
+
+#[derive(Debug)]
+pub struct Download {
+    encoded: Encoded,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Download {
+    pub fn len(&self) -> usize {
+        self.encoded.len
+    }
+
+    pub fn stream(self) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send {
+        futures::stream::try_unfold((self, 0usize), |(download, offset)| async move {
+            if offset == download.len() {
+                return Ok(None);
+            }
+            let len = (download.len() - offset).min(DOWNLOAD_CHUNK);
+            let file = download.encoded.file.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut chunk = vec![0; len];
+                file.read_exact_at(&mut chunk, offset as u64)?;
+                Ok::<_, std::io::Error>(Bytes::from(chunk))
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            Ok(Some((bytes, (download, offset + len))))
+        })
+    }
 }
 
 type ImageKey = (ImageSpec, u64);
@@ -132,7 +165,7 @@ struct Shared {
     /// Deployed source revision and asset contents: with the scene, they decide the bytes.
     revision: String,
     assets: Mutex<Option<Arc<Assets>>>,
-    encoded: Mutex<VecDeque<(ImageKey, Bytes)>>,
+    encoded: Mutex<VecDeque<(ImageKey, Encoded)>>,
     render: Arc<Semaphore>,
     queue: Arc<Semaphore>,
 }
@@ -186,14 +219,22 @@ impl MapImages {
     ///
     /// [`MapImageError::Busy`] when the render queue is full; otherwise an asset, drawing
     /// or codec failure.
-    pub async fn image(&self, scene: MapScene, spec: ImageSpec) -> Result<Bytes, MapImageError> {
+    pub async fn image(&self, scene: MapScene, spec: ImageSpec) -> Result<Download, MapImageError> {
+        let slot = Arc::clone(&self.shared.queue)
+            .try_acquire_owned()
+            .map_err(|_| MapImageError::Busy)?;
         let key = (spec, scene.fingerprint());
+        let encoded = self.encoded(scene, key).await?;
+        Ok(Download {
+            encoded,
+            _slot: slot,
+        })
+    }
+
+    async fn encoded(&self, scene: MapScene, key: ImageKey) -> Result<Encoded, MapImageError> {
         if let Some(bytes) = self.shared.cached(key) {
             return Ok(bytes);
         }
-        let _queued = Arc::clone(&self.shared.queue)
-            .try_acquire_owned()
-            .map_err(|_| MapImageError::Busy)?;
         let permit = Arc::clone(&self.shared.render)
             .acquire_owned()
             .await
@@ -214,7 +255,7 @@ impl MapImages {
 }
 
 impl Shared {
-    fn render(self: &Arc<Self>, scene: &MapScene, key: ImageKey) -> Result<Bytes, MapImageError> {
+    fn render(self: &Arc<Self>, scene: &MapScene, key: ImageKey) -> Result<Encoded, MapImageError> {
         let (spec, _) = key;
         let assets = self.assets()?;
         let frame = Frame::for_width(spec.width);
@@ -223,13 +264,18 @@ impl Shared {
         let terrain_done = Instant::now();
         paint::paint(&mut canvas, scene, frame, &assets);
         let paint_done = Instant::now();
-        let bytes = Bytes::from(encode::encode(&canvas, spec.format)?.into_boxed_slice());
-        drop(canvas);
+        let mut file = tempfile::tempfile()?;
+        encode::write(canvas, spec.format, &mut file)?;
+        let len = usize::try_from(file.metadata()?.len()).map_err(|_| MapImageError::Canvas)?;
+        let bytes = Encoded {
+            file: Arc::new(file),
+            len,
+        };
         tracing::info!(
             width = frame.width(),
             height = frame.height(),
             format = spec.format.extension(),
-            bytes = bytes.len(),
+            bytes = bytes.len,
             terrain_ms = (terrain_done - started).as_millis(),
             paint_ms = (paint_done - terrain_done).as_millis(),
             encode_ms = paint_done.elapsed().as_millis(),
@@ -249,7 +295,7 @@ impl Shared {
         Ok(assets)
     }
 
-    fn cached(&self, key: ImageKey) -> Option<Bytes> {
+    fn cached(&self, key: ImageKey) -> Option<Encoded> {
         lock(&self.encoded)
             .iter()
             .find(|(cached, _)| *cached == key)
@@ -257,17 +303,17 @@ impl Shared {
     }
 
     /// Keeps only the newest image per format and width; older scenes are never served again.
-    fn remember(self: &Arc<Self>, key: ImageKey, bytes: Bytes) {
+    fn remember(self: &Arc<Self>, key: ImageKey, bytes: Encoded) {
         let mut cache = lock(&self.encoded);
         cache.retain(|((spec, _), _)| *spec != key.0);
         // Serve oversized exports without retaining them: even one entry must fit
         // the cache budget, and its superseded scene must not remain cached.
-        if bytes.len() > ENCODED_CACHE_BYTES {
+        if bytes.len > ENCODED_CACHE_BYTES {
             return;
         }
         cache.push_front((key, bytes));
         while cache.len() > ENCODED_CACHE_ENTRIES
-            || cache.iter().map(|(_, bytes)| bytes.len()).sum::<usize>() > ENCODED_CACHE_BYTES
+            || cache.iter().map(|(_, bytes)| bytes.len).sum::<usize>() > ENCODED_CACHE_BYTES
         {
             cache.pop_back();
         }
@@ -295,11 +341,44 @@ mod tests {
 
     use super::*;
 
+    fn file(len: usize) -> Encoded {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(len as u64).unwrap();
+        Encoded {
+            file: Arc::new(file),
+            len,
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_downloads_hold_only_one_chunk_each_and_release_their_slots() {
+        use futures::TryStreamExt;
+        let images = MapImages::new("/nonexistent-map-assets");
+        let spec = ImageSpec::new(ImageFormat::Png, None).unwrap();
+        let scene = MapScene::new(&Default::default(), chrono::Utc::now());
+        let key = (spec, scene.fingerprint());
+        images.shared.remember(key, file(34 * 1024 * 1024));
+        let mut clients = Vec::new();
+        for _ in 0..RENDER_QUEUE {
+            let image = images.image(scene.clone(), spec).await.unwrap();
+            let mut stream = Box::pin(image.stream());
+            let chunk = stream.try_next().await.unwrap().unwrap();
+            assert_eq!(chunk.len(), DOWNLOAD_CHUNK);
+            clients.push(stream);
+        }
+        assert!(matches!(
+            images.image(scene.clone(), spec).await,
+            Err(MapImageError::Busy)
+        ));
+        clients.pop();
+        assert!(images.image(scene, spec).await.is_ok());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn unused_images_expire_after_the_scene_minute() {
         let images = MapImages::new("/nonexistent-map-assets");
         let key = (ImageSpec::new(ImageFormat::Png, None).unwrap(), 1);
-        images.shared.remember(key, Bytes::from_static(b"preview"));
+        images.shared.remember(key, file(7));
         tokio::time::advance(std::time::Duration::from_secs(59)).await;
         assert!(images.shared.cached(key).is_some());
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
@@ -312,22 +391,18 @@ mod tests {
         let images = MapImages::new("/nonexistent-map-assets");
         let spec = ImageSpec::new(ImageFormat::Png, None).expect("default width");
         let other = ImageSpec::new(ImageFormat::Webp, None).expect("default width");
-        images
-            .shared
-            .remember((spec, 1), Bytes::from_static(b"older scene"));
-        images
-            .shared
-            .remember((other, 1), Bytes::from_static(b"other export"));
+        images.shared.remember((spec, 1), file(11));
+        images.shared.remember((other, 1), file(12));
 
         images
             .shared
-            .remember((spec, 2), Bytes::from(vec![0; ENCODED_CACHE_BYTES + 1]));
+            .remember((spec, 2), file(ENCODED_CACHE_BYTES + 1));
 
         assert!(images.shared.cached((spec, 2)).is_none());
         assert!(images.shared.cached((spec, 1)).is_none());
         assert_eq!(
-            images.shared.cached((other, 1)),
-            Some(Bytes::from_static(b"other export"))
+            images.shared.cached((other, 1)).map(|encoded| encoded.len),
+            Some(12)
         );
     }
 
@@ -423,7 +498,10 @@ mod tests {
                     .expect("render");
                 let elapsed = started.elapsed();
                 let path = out.join(format!("map-{width}.{}", format.extension()));
-                std::fs::write(&path, &bytes).expect("write preview");
+                let mut out = File::create(&path).unwrap();
+                let mut input = &*bytes.encoded.file;
+                std::io::Seek::rewind(&mut input).unwrap();
+                std::io::copy(&mut input, &mut out).unwrap();
                 println!("{} {} bytes in {elapsed:?}", path.display(), bytes.len());
             }
         }

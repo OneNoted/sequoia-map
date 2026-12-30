@@ -19,27 +19,24 @@ const WEBP_METHOD: i32 = 4;
 /// conversion.
 const SHARP_YUV_MAX_PIXELS: u64 = 12_000_000;
 
-/// Encodes `canvas` in `format`.
-///
-/// # Errors
-///
-/// Returns [`MapImageError::Encode`] when the codec rejects the image.
-pub(super) fn encode(canvas: &Pixmap, format: ImageFormat) -> Result<Vec<u8>, MapImageError> {
+pub(super) fn write(
+    canvas: Pixmap,
+    format: ImageFormat,
+    out: &mut impl Write,
+) -> Result<(), MapImageError> {
     match format {
-        ImageFormat::Png => png(canvas, false),
-        ImageFormat::CompactPng => png(canvas, true),
+        ImageFormat::Png => png(&canvas, false, out),
+        ImageFormat::CompactPng => png(&canvas, true, out),
         ImageFormat::Webp => {
             let pixels = u64::from(canvas.width()) * u64::from(canvas.height());
-            webp(canvas, pixels <= SHARP_YUV_MAX_PIXELS)
+            webp(canvas, pixels <= SHARP_YUV_MAX_PIXELS, out)
         }
     }
 }
 
-/// Streams opaque RGB rows, optionally reducing precision without spatial resampling.
-fn png(canvas: &Pixmap, compact: bool) -> Result<Vec<u8>, MapImageError> {
+fn png(canvas: &Pixmap, compact: bool, out: &mut impl Write) -> Result<(), MapImageError> {
     let encode_error = |error: &dyn std::fmt::Display| MapImageError::Encode(error.to_string());
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, canvas.width(), canvas.height());
+    let mut encoder = png::Encoder::new(out, canvas.width(), canvas.height());
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Balanced);
@@ -72,7 +69,7 @@ fn png(canvas: &Pixmap, compact: bool) -> Result<Vec<u8>, MapImageError> {
     }
     stream.finish().map_err(|error| encode_error(&error))?;
     writer.finish().map_err(|error| encode_error(&error))?;
-    Ok(out)
+    Ok(())
 }
 
 /// Nearest eight-level channel value, retaining 0/255 and limiting error to four.
@@ -91,18 +88,53 @@ fn compact_rgb_table() -> [u8; 256] {
     })
 }
 
-fn webp(canvas: &Pixmap, sharp_yuv: bool) -> Result<Vec<u8>, MapImageError> {
-    let mut config = webp::WebPConfig::new()
+fn config(sharp_yuv: bool) -> Result<libwebp_sys::WebPConfig, MapImageError> {
+    let mut config = libwebp_sys::WebPConfig::new()
         .map_err(|()| MapImageError::Encode("libwebp rejected its default config".to_string()))?;
     config.quality = WEBP_QUALITY;
     config.method = WEBP_METHOD;
     config.use_sharp_yuv = i32::from(sharp_yuv);
-    // The token buffer adds about 100 MB at 4096 pixels wide and does not change the output.
     config.low_memory = 1;
-    let encoded = webp::Encoder::from_rgba(canvas.data(), canvas.width(), canvas.height())
-        .encode_advanced(&config)
-        .map_err(|error| MapImageError::Encode(format!("libwebp: {error:?}")))?;
-    Ok(encoded.to_vec())
+    Ok(config)
+}
+
+fn webp(canvas: Pixmap, sharp_yuv: bool, out: &mut impl Write) -> Result<(), MapImageError> {
+    use libwebp_sys::*;
+    let config = config(sharp_yuv)?;
+    let mut picture = WebPPicture::new().map_err(|()| MapImageError::Canvas)?;
+    picture.width = canvas.width() as i32;
+    picture.height = canvas.height() as i32;
+    picture.use_argb = i32::from(sharp_yuv);
+    let mut writer = std::mem::MaybeUninit::uninit();
+    /* SAFETY: https://github.com/webmproject/libwebp/blob/main/src/webp/encode.h
+    Import copies the tightly packed RGBA pixels owned by the pixmap.
+    The writer lives through the synchronous encode and owns the output until clear. */
+    unsafe {
+        let stride = picture.width * 4;
+        let imported = WebPPictureImportRGBA(&mut picture, canvas.data().as_ptr(), stride);
+        drop(canvas);
+        if imported == 0 {
+            WebPPictureFree(&mut picture);
+            return Err(MapImageError::Canvas);
+        }
+        WebPMemoryWriterInit(writer.as_mut_ptr());
+        let mut writer = writer.assume_init();
+        picture.writer = Some(WebPMemoryWrite);
+        picture.custom_ptr = std::ptr::from_mut(&mut writer).cast();
+        let encoded = WebPEncode(&config, &mut picture);
+        WebPPictureFree(&mut picture);
+        let result = if encoded == 0 || writer.mem.is_null() {
+            Err(MapImageError::Encode(format!(
+                "libwebp: {:?}",
+                picture.error_code
+            )))
+        } else {
+            out.write_all(std::slice::from_raw_parts(writer.mem, writer.size))
+                .map_err(MapImageError::Storage)
+        };
+        WebPMemoryWriterClear(&mut writer);
+        result
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +144,32 @@ mod tests {
     use tiny_skia::{Color, Paint, Rect, Transform};
 
     use super::*;
+
+    fn encode(canvas: &Pixmap, format: ImageFormat) -> Result<Vec<u8>, MapImageError> {
+        let mut bytes = Vec::new();
+        write(canvas.clone(), format, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn reference(canvas: &Pixmap, sharp: bool) -> Vec<u8> {
+        webp::Encoder::from_rgba(canvas.data(), canvas.width(), canvas.height())
+            .encode_advanced(&config(sharp).unwrap())
+            .unwrap()
+            .to_vec()
+    }
+
+    #[test]
+    fn direct_import_preserves_both_webp_conversions() {
+        let mut canvas = Pixmap::new(319, 411).unwrap();
+        for (i, p) in canvas.data_mut().chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[i as u8, (i / 91) as u8, (i * 13) as u8, 255]);
+        }
+        for sharp in [false, true] {
+            let mut bytes = Vec::new();
+            webp(canvas.clone(), sharp, &mut bytes).unwrap();
+            assert!(bytes == reference(&canvas, sharp));
+        }
+    }
 
     #[test]
     fn compact_png_keeps_dimensions_and_bounds_colours_while_default_is_exact() {
@@ -185,7 +243,7 @@ mod tests {
             .collect();
 
         let retained = |sharp_yuv: bool| {
-            let encoded = webp(&canvas, sharp_yuv).expect("webp");
+            let encoded = reference(&canvas, sharp_yuv);
             let mut decoder = image_webp::WebPDecoder::new(Cursor::new(encoded)).expect("decoder");
             let mut decoded = vec![0; decoder.output_buffer_size().expect("size")];
             decoder.read_image(&mut decoded).expect("decode");
@@ -199,6 +257,6 @@ mod tests {
             "plain {plain:.3}, sharp {sharp:.3}"
         );
         let chosen = encode(&canvas, ImageFormat::Webp).expect("webp");
-        assert!(chosen == webp(&canvas, true).expect("sharp webp"));
+        assert!(chosen == reference(&canvas, true));
     }
 }

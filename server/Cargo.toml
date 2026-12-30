@@ -35,16 +35,14 @@ sha2 = "0.10"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 base64 = "0.22"
 tower = { version = "0.5", features = ["util"] }
-# Command-map image rendering: source tiles decode, resampling, vector drawing, glyph outlines
-# and output codecs. libwebp (through `webp`) is the one native dependency; it is used through
-# its safe encoder API for compact lossy WebP that Discord displays inline.
 fast_image_resize = "6.1"
 image-webp = "0.2.4"
 png = "0.18.1"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
-webp = { version = "0.3.1", default-features = false }
+libwebp-sys = "0.9.6"
 
 [dev-dependencies]
+webp = { version = "0.3.1", default-features = false }
 tokio = { version = "1", features = ["test-util"] }
 temp-env = "0.3"
