@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 sequoia-shared = { path = "../shared" }
 axum = "0.8"
+socket2 = "0.6"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compression-br", "cors"] }
 # Rustls with the OS trust store (no OpenSSL to install or link); the other defaults kept.

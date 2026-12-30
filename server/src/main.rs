@@ -117,6 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr = config::server_bind();
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    socket2::SockRef::from(&listener).set_send_buffer_size(256 * 1024)?;
     tracing::info!("Sequoia Map server listening on {addr}");
 
     axum::serve(listener, app.into_make_service())
