@@ -10,9 +10,10 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+const RESPONSE_BYTES: usize = 48 * 1024 * 1024;
 const KEPT_BYTES: usize = 8 * 1024 * 1024;
 const KEPT_ANSWER_BYTES: usize = 4 * 1024 * 1024;
 const KEPT_ANSWERS: usize = 1024;
@@ -61,9 +62,30 @@ struct Kept {
     bytes: usize,
 }
 
-#[derive(Clone, Default)]
+struct Download {
+    bytes: Bytes,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Download {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+#[derive(Clone)]
 pub struct Guard {
     answers: Arc<Mutex<HashMap<Key, Entry>>>,
+    bytes: Arc<Semaphore>,
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        Self {
+            answers: Arc::default(),
+            bytes: Arc::new(Semaphore::new(RESPONSE_BYTES)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -84,6 +106,26 @@ impl Guard {
 
     fn answers(&self) -> MutexGuard<'_, HashMap<Key, Entry>> {
         self.answers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn download(&self, bytes: Bytes) -> Option<Bytes> {
+        if bytes.is_empty() {
+            return Some(bytes);
+        }
+        let permit = self
+            .bytes
+            .clone()
+            .try_acquire_many_owned(u32::try_from(bytes.len()).ok()?)
+            .ok()?;
+        let bytes = if bytes.is_unique() {
+            Bytes::from(Vec::from(bytes).into_boxed_slice())
+        } else {
+            bytes
+        };
+        Some(Bytes::from_owner(Download {
+            bytes,
+            _permit: permit,
+        }))
     }
 
     fn settle(&self, key: &Key, answer: &Answer) {
@@ -122,19 +164,20 @@ impl Guard {
     }
 }
 
-fn busy() -> Response {
-    let headers = [
-        (header::CACHE_CONTROL, "no-store"),
-        (header::RETRY_AFTER, "2"),
-    ];
-    let body = r#"{"error":"busy"}"#;
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        headers,
-        [(header::CONTENT_TYPE, "application/json")],
-        body,
-    )
-        .into_response()
+fn busy() -> Answer {
+    Answer {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        headers: HeaderMap::from_iter([
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::RETRY_AFTER, HeaderValue::from_static("2")),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+        ]),
+        body: Bytes::from_static(br#"{"error":"busy"}"#),
+        made: Instant::now(),
+    }
 }
 
 pub async fn share(State(lane): State<Lane>, request: Request, next: Next) -> Response {
@@ -153,7 +196,7 @@ pub async fn share(State(lane): State<Lane>, request: Request, next: Next) -> Re
             Some(entry) => entry.answer.clone(),
             None => {
                 let Ok(admitted) = Arc::clone(&lane.admitted).try_acquire_owned() else {
-                    return busy();
+                    return busy().response();
                 };
                 let (guard, running, key_of) =
                     (lane.guard.clone(), Arc::clone(&lane.running), key.clone());
@@ -161,15 +204,15 @@ pub async fn share(State(lane): State<Lane>, request: Request, next: Next) -> Re
                     let _admitted = admitted;
                     let _running = running.acquire_owned().await.ok()?;
                     let (parts, body) = next.run(request).await.into_parts();
-                    let mut answer = Answer {
-                        status: parts.status,
-                        headers: parts.headers,
-                        body: to_bytes(body, usize::MAX).await.ok()?,
-                        made: Instant::now(),
+                    let answer = match to_bytes(body, RESPONSE_BYTES).await {
+                        Ok(body) => guard.download(body).map_or_else(busy, |body| Answer {
+                            status: parts.status,
+                            headers: parts.headers,
+                            body,
+                            made: Instant::now(),
+                        }),
+                        Err(_) => busy(),
                     };
-                    if answer.body.is_unique() && answer.reusable_for().is_some() {
-                        answer.body = Bytes::from(Vec::from(answer.body).into_boxed_slice());
-                    }
                     guard.settle(&key_of, &answer);
                     Some(Arc::new(answer))
                 });
@@ -328,6 +371,38 @@ mod tests {
         probe.release();
         assert_eq!(probe.get("/a").await.expect("joined").1, "0");
         assert_eq!(probe.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn slow_downloads_keep_their_byte_permits_until_the_last_clone_drops() {
+        let app = Router::new()
+            .route("/{*path}", get(|| async { vec![1u8; 8 * 1024 * 1024] }))
+            .route_layer(from_fn_with_state(Guard::default().lane(1, 0), share));
+        let send = |n| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(format!("/{n}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let mut stalled = Vec::new();
+        for i in 0..8 {
+            let response = send(i).await.unwrap();
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                break;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            stalled.push(to_bytes(response.into_body(), usize::MAX).await.unwrap());
+        }
+        assert!(!stalled.is_empty() && stalled.len() < 8);
+        let copy = stalled.pop().unwrap().clone();
+        assert_eq!(
+            send(9).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(copy);
+        assert_eq!(send(10).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
