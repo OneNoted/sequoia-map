@@ -47,6 +47,7 @@ settings not listed here.
 | `GUILDS_ONLINE_MAX_CONCURRENCY` | Concurrent upstream guild requests | `20` |
 | `GUILD_SEASONS_CACHE_TTL_SECS` | Season-definition cache lifetime | `130` |
 | `SEQUOIA_CLIENT_ROOT` | Directory holding the built `client/dist` and `claims-client/dist`; `mise run dev` sets `.data/dev-web` | working directory |
+| `TMPDIR` | Writable disk for the [capture index](api.md#errors-and-caching) and map exports. A memory-backed filesystem charges these files to the memory limit. | `/home/sequoia` in the image, system temp directory otherwise |
 | `MAP_IMAGE_ASSETS_DIR` | Tiles, fonts and icons for map image exports | `client/dist` under the client root |
 
 `compose.yaml` defaults territory-history retention to `36500` days, preserving imported
@@ -75,18 +76,16 @@ default keeps plain conversion to bound memory. The Discord `/map` command attac
 proxy's observed limit for explicit width/height transformations; other proxy
 renditions can be larger. The command links the full-resolution export separately.
 
-One render runs at a time on the blocking pool behind a queue of four requests.
-Local release measurements at the default width took about 2.4 s for WebP and
-1.9 s for PNG, with total process peaks of 309 MiB and 267 MiB respectively.
-Terrain uses up to four workers; table-ordered composition can retain completed
-tiles until an earlier tile finishes. No decoded terrain cache is retained.
-The encoded cache is capped at four entries and 48 MiB; production's container
-limit is 768 MiB.
+One render runs at a time. At most ten requests can wait, render or download at once.
+The renderer processes up to three terrain tiles at a time in draw order. It
+encodes PNGs a row at a time. WebP imports the pixels before releasing the canvas
+and running the encoder. Both formats use anonymous temporary files and stream
+downloads in 64 KiB chunks. The cache keeps up to four files totaling at most
+48 MiB for one minute. Allow disk space for the cache and active downloads in
+addition to the capture index. Ten distinct full-size PNGs can use about 340 MiB.
 
-The image sets `MALLOC_MMAP_THRESHOLD_=1048576` so that glibc returns the renderer's
-buffers to the system. Without it the freed memory stays with the process, and fewer than
-ten full-size renders in a row reach the container limit. Set it when running the
-binary outside the image too.
+The server image sets `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072` and
+`MALLOC_TRIM_THRESHOLD_=131072` to return large allocations to the system.
 
 ## Gateway and deployment settings
 
