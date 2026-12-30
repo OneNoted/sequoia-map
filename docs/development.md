@@ -80,7 +80,7 @@ of `origin/main` and includes staged, unstaged and untracked files.
 | Server, shared code, public map assets, dependencies, unknown files, missing base or empty local diff | `mise run verify:all` |
 | Stylesheet only | View it in `mise run dev`. The release step builds the stylesheet. |
 | The repository tool or CI selection rules | `mise run verify:all` |
-| A Dockerfile | qualify the image from a `build-only` Deploy Images run ([deployment](deployment.md#coolify)) |
+| A Dockerfile | qualify the image from a `build-only` Deploy Images run ([deployment](deployment.md#live-releases)) |
 
 `mise run verify:all` runs formatting, Clippy on native, WASM, gateway and tool targets,
 every test, the CI lane tests and the release client build. The server tests that use
