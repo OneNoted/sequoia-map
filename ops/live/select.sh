@@ -3,7 +3,7 @@ set -euo pipefail
 
 api="repos/$GITHUB_REPOSITORY"
 tree="$(git rev-parse 'HEAD^{tree}')"
-all='["server","ingest","edge"]'
+all='["server","edge"]'
 images='{}'
 selected="$all"
 
@@ -19,7 +19,7 @@ baseline() {
     [[ "$published" == false ]] && continue
     [[ "$published" == true ]] || return 1
     gh run download "$run" --name live-release --dir "$RUNNER_TEMP/baseline" || return 1
-    jq -ce --arg sha "$sha" 'select(.commit == $sha) | .images | select(keys == ["edge","ingest","server"])' \
+    jq -ce --arg sha "$sha" 'select(.commit == $sha) | .images | select(keys == ["edge","server"])' \
       "$RUNNER_TEMP/baseline/release.json" || return 1
     return 0
   done <<< "$runs"

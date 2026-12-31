@@ -66,7 +66,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
-            services/sequoia-ingest -> target
             tools/xtask -> target
 
       - uses: $/.github/actions/browser

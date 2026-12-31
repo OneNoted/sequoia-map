@@ -93,7 +93,7 @@ jobs:
           PREBUILT: ${{ steps.map.outputs.prebuilt || needs.images.outputs.prebuilt }}
         run: |
           set -euo pipefail
-          jq -e 'length > 0 and (. - ["server","ingest","edge"] == [])' <<< "$MATRIX_JSON" >/dev/null
+          jq -e 'length > 0 and (. - ["server","edge"] == [])' <<< "$MATRIX_JSON" >/dev/null
           mkdir -p digests
           images=()
           digests=()
@@ -150,8 +150,8 @@ jobs:
           done
           api="$(git ls-tree HEAD -- Cargo.toml Cargo.lock Dockerfile .dockerignore shared server | sha256sum | cut -d' ' -f1)"
           jq -cn --arg base "$MAP_BASE" --arg commit "${GITHUB_SHA}" --arg api "${api}" --argjson images "${images}" \
-            --argjson run "${GITHUB_RUN_ID}" --argjson attempt "${GITHUB_RUN_ATTEMPT}" --rawfile compose compose.yaml \
-            '{commit:$commit,api:$api,images:$images,compose:$compose,run:$run,attempt:$attempt} +
+            --argjson run "${GITHUB_RUN_ID}" --argjson attempt "${GITHUB_RUN_ATTEMPT}" \
+            '{commit:$commit,api:$api,images:$images,run:$run,attempt:$attempt} +
              (if $base == "" then {} else {map_base:$base} end)' >release.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

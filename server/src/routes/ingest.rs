@@ -4,8 +4,7 @@ use std::sync::atomic::Ordering;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use sequoia_shared::{
@@ -380,18 +379,6 @@ pub async fn heartbeat(
         "timestamp": Utc::now().to_rfc3339(),
         "seq": state.next_seq.load(Ordering::Relaxed),
     })))
-}
-
-pub async fn get_live_wars() -> Response {
-    let mut response = Json(Vec::<serde_json::Value>::new()).into_response();
-    response
-        .headers_mut()
-        .insert("deprecation", HeaderValue::from_static("true"));
-    response.headers_mut().insert(
-        "warning",
-        HeaderValue::from_static("299 - \"deprecated endpoint; always returns empty array\""),
-    );
-    response
 }
 
 fn ensure_internal_ingest_auth(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {

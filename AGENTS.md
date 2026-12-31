@@ -6,8 +6,8 @@
 For an approved [client release](docs/deployment.md#client-releases), `mise run ship`
 builds once, switches the live clients and checks the public files.
 
-The ingest gateway and `tools/xtask` (client builds, the dev watcher, releases) each have
-their own Cargo workspace and lockfile. Root-level Cargo commands alone do not check them.
+`tools/xtask` (client builds, the dev watcher, releases) has its own Cargo workspace and
+lockfile. Root-level Cargo commands alone do not check it.
 Both browser clients and `browser-map` also need WASM-target checks; native builds use a GPU stand-in, not the real renderer.
 
 Both browser clients mount the map from the `browser-map` crate (canvas, camera

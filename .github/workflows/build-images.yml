@@ -24,7 +24,6 @@ permissions:
 env:
   REGISTRY: ghcr.io
   SERVER_IMAGE: ghcr.io/onenoted/sequoia-map-server
-  INGEST_IMAGE: ghcr.io/onenoted/sequoia-map-ingest
   EDGE_IMAGE: ghcr.io/onenoted/sequoia-map-edge
 
 jobs:
@@ -144,9 +143,6 @@ jobs:
               image="${SERVER_IMAGE}"
               dockerfile=./Dockerfile
               build_args+=(--build-arg "SOURCE_COMMIT=${GITHUB_SHA}") ;;
-            ingest)
-              image="${INGEST_IMAGE}"
-              dockerfile=./services/sequoia-ingest/Dockerfile ;;
             edge)
               image="${EDGE_IMAGE}"
               dockerfile=./ops/caddy/Dockerfile.coolify ;;

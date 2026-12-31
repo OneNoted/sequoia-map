@@ -187,10 +187,6 @@ pub(crate) fn build_app(state: AppState) -> Router {
             axum::routing::get(routes::claims::get_claim_layout),
         )
         .route(
-            "/api/wars/live",
-            axum::routing::get(routes::ingest::get_live_wars),
-        )
-        .route(
             "/api/events",
             axum::routing::get(routes::sse::territory_events),
         )

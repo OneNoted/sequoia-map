@@ -3,7 +3,6 @@
 .github
 **/target
 **/dist
-**/.trunk
 **/.cache
 .data
 mise.local.toml

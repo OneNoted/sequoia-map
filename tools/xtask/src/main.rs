@@ -22,8 +22,7 @@ const USAGE: &str = "usage:
   xtask release client [--base-release DIR | --from-target] [--out DIR]
   xtask release activate BUNDLE [--dry-run]
   xtask release status
-  xtask release rollback [--dry-run]
-  xtask release services SERVICE... [--dry-run]";
+  xtask release rollback [--dry-run]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

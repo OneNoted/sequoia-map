@@ -24,11 +24,10 @@ no Docker, Podman, Node, Python or global Cargo installs.
   and the API, exactly as production does;
 - `watch`, which rebuilds after each save and updates open pages.
 
-`mise run dev:full` adds `ingest`, the Iris gateway. `mise run stop` stops every daemon
-and `mise run logs` follows their output. `mise daemons status` and `mise daemons tui`
-show their state. Ports start at 3000 (API), 3900 (watcher), 3010 (gateway) and 15432
-(PostgreSQL) in a primary checkout; each linked worktree gets its own stable offset,
-so worktrees can run side by side. `mise daemons urls` lists them.
+`mise run stop` stops every daemon and `mise run logs` follows their output.
+`mise daemons status` and `mise daemons tui` show their state. Ports start at 3000
+(API), 3900 (watcher) and 15432 (PostgreSQL) in a primary checkout; each linked
+worktree gets its own stable offset, so worktrees can run side by side. `mise daemons urls` lists them.
 
 What a save does:
 
@@ -37,7 +36,6 @@ What a save does:
 | `client/input.css`, `claims-client/input.css` | the stylesheet is rebuilt and swapped in place; the page keeps its state |
 | client Rust (`client`, `claims-client`, `browser-map`, `wasm`) | the affected clients' WASM is rebuilt and their pages reload |
 | `server/`, `shared/` | the server is rebuilt; only a successful build restarts it, then pages reload |
-| `services/sequoia-ingest/` | the gateway is rebuilt and restarted, when it is running |
 
 A failed build leaves the last good version running and shows the error at the bottom
 of the page as well as in `mise run logs`.
@@ -61,7 +59,7 @@ sccache, so another worktree's edits cannot leak into your build. Builds outside
 work too, just without the shared cache. `sccache --show-stats` shows its hit rate.
 
 `mise run build` makes the release clients (with wasm-opt, integrity, compressed copies
-and the map's WASM size budget) and the release API and gateway. `cargo xtask web --release`
+and the map's WASM size budget) and the release API. `cargo xtask web --release`
 builds only the release clients, into `client/dist` and `claims-client/dist`, the layout the
 image and client releases use. Dev builds (`cargo xtask web` and the watcher) go to
 `.data/dev-web` instead, which the dev API serves through `SEQUOIA_CLIENT_ROOT`, so a release
@@ -82,7 +80,7 @@ of `origin/main` and includes staged, unstaged and untracked files.
 | The repository tool or CI selection rules | `mise run verify:all` |
 | A Dockerfile | qualify the image from a `build-only` Deploy Images run ([deployment](deployment.md#live-releases)) |
 
-`mise run verify:all` runs formatting, Clippy on native, WASM, gateway and tool targets,
+`mise run verify:all` runs formatting, Clippy on native, WASM and tool targets,
 every test, the CI lane tests and the release client build. The server tests that use
 PostgreSQL read only `TEST_DATABASE_URL`; `mise run test:db` (part of `mise run test`)
 recreates a `sequoia_test` database in this worktree's PostgreSQL for each run unless
@@ -114,9 +112,3 @@ machine for performance comparisons, and do not commit temporary instrumentation
 
 Map image exports (`/api/live/map.webp`) read tiles, fonts and icons from the served map
 client: `.data/dev-web/client/dist` in development, `client/dist` in the image.
-
-## Migrating from the old setup
-
-The Podman database (`sequoia-map-dev-postgres` and its volume) and Trunk servers are
-no longer used and are not deleted. To keep old local history, `pg_dump` it from the old
-container and restore it into `mise run psql`.

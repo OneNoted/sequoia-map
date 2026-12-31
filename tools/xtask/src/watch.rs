@@ -1,8 +1,8 @@
 //! The development watcher: rebuilds the smallest affected part after each save and tells
 //! open pages what changed.
 //!
-//! It runs as the `watch` Mise daemon beside `postgres`, `api` and `ingest`, which Mise's
-//! supervisor starts, checks and stops. A server or gateway change is built first and the
+//! It runs as the `watch` Mise daemon beside `postgres` and `api`, which Mise's
+//! supervisor starts, checks and stops. A server change is built first and the
 //! daemon restarted only when the build succeeds, so a compile error leaves the last good
 //! process running. Pages connect to `/events` on `WATCH_PORT`.
 
@@ -23,21 +23,15 @@ use crate::web::{self, CLAIMS, Client, MAP, Page, Profile};
 use crate::{run_diagnosed, run_status};
 
 /// Directories whose contents feed a build; `dist` and `target` below them are ignored.
-const WATCHED_DIRS: [&str; 7] = [
+const WATCHED_DIRS: [&str; 6] = [
     "client",
     "claims-client",
     "browser-map",
     "wasm",
     "shared",
     "server",
-    "services/sequoia-ingest/src",
 ];
-const WATCHED_FILES: [&str; 4] = [
-    "Cargo.toml",
-    "Cargo.lock",
-    "services/sequoia-ingest/Cargo.toml",
-    "services/sequoia-ingest/Cargo.lock",
-];
+const WATCHED_FILES: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
 
 /// What a set of changed paths needs rebuilt.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -47,7 +41,6 @@ struct Work {
     pages: BTreeSet<&'static str>,
     assets: bool,
     server: bool,
-    ingest: bool,
 }
 
 impl Work {
@@ -61,7 +54,6 @@ impl Work {
             "Cargo.toml" | "Cargo.lock" => {
                 self.wasm.extend(both);
                 self.server = true;
-                self.ingest = true;
             }
             "client/input.css" => {
                 self.css.insert(MAP.name);
@@ -91,10 +83,8 @@ impl Work {
             _ if path.starts_with("shared/") => {
                 self.wasm.extend(both);
                 self.server = true;
-                self.ingest = true;
             }
             _ if path.starts_with("server/") => self.server = true,
-            _ if path.starts_with("services/sequoia-ingest/") => self.ingest = true,
             _ => {}
         }
     }
@@ -248,17 +238,6 @@ fn rebuild(
         restart_daemon("api")?;
         listeners.send("reload", "all");
     }
-    if work.ingest && daemon_running("ingest")? {
-        run_diagnosed(Command::new(cargo()).current_dir(root).args([
-            "build",
-            "--locked",
-            "--color",
-            "never",
-            "--manifest-path",
-            "services/sequoia-ingest/Cargo.toml",
-        ]))?;
-        restart_daemon("ingest")?;
-    }
     Ok(())
 }
 
@@ -279,19 +258,6 @@ fn cargo() -> PathBuf {
 fn restart_daemon(name: &str) -> Result<()> {
     run_status(Command::new("mise").args(["daemons", "stop", name]))?;
     run_status(Command::new("mise").args(["daemons", "start", name]))
-}
-
-fn daemon_running(name: &str) -> Result<bool> {
-    let output = Command::new("mise")
-        .args(["daemons", "ls", "--json"])
-        .output()
-        .context("list daemons")?;
-    let daemons: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-    Ok(daemons.as_array().is_some_and(|daemons| {
-        daemons
-            .iter()
-            .any(|daemon| daemon["name"] == name && daemon["status"] == "running")
-    }))
 }
 
 /// Open pages listening for server-sent events.
@@ -366,11 +332,11 @@ mod tests {
         assert!(claims.css.is_empty());
 
         let server = work(&["server/src/routes/api.rs"]);
-        assert!(server.server && server.wasm.is_empty() && !server.ingest);
+        assert!(server.server && server.wasm.is_empty());
 
         let shared = work(&["shared/src/lib.rs"]);
         assert_eq!(shared.wasm, BTreeSet::from(["claims", "map"]));
-        assert!(shared.server && shared.ingest);
+        assert!(shared.server);
     }
 
     #[test]

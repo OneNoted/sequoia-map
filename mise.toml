@@ -52,16 +52,8 @@ port = { auto = true, base = 3900 }
 proxy = false
 ready_output = "pages ready"
 
-[daemons.ingest]
-run = "SEQUOIA_INGEST_BIND=127.0.0.1:$INGEST_PORT SEQUOIA_SERVER_URL=http://127.0.0.1:$API_PORT SEQUOIA_INTERNAL_INGEST_TOKEN=$INTERNAL_INGEST_TOKEN SEQUOIA_INGEST_DB_URL=sqlite://$PWD/.data/sequoia-ingest.db?mode=rwc exec services/sequoia-ingest/target/debug/sequoia-ingest"
-port = { auto = true, base = 3010 }
-proxy = false
-depends = ["api"]
-ready_cmd = "curl -sf -o /dev/null http://127.0.0.1:$INGEST_PORT/health"
-
 [daemon_groups]
 default = ["postgres", "api", "watch"]
-full = ["default", "ingest"]
 
 [tasks.default]
 description = "List development tasks"
@@ -72,16 +64,6 @@ description = "Start PostgreSQL, the API and the rebuild-and-reload watcher; pri
 run = [
   "cargo build --locked -p sequoia-server",
   "mise daemons start",
-  "mise daemons urls",
-]
-
-[tasks."dev:full"]
-description = "Start the dev stack and the Iris gateway"
-run = [
-  "cargo build --locked -p sequoia-server",
-  "cargo build --locked --manifest-path services/sequoia-ingest/Cargo.toml",
-  "mkdir -p .data",
-  "mise daemons start full",
   "mise daemons urls",
 ]
 
@@ -102,7 +84,6 @@ run = "psql"
 description = "Format every Rust workspace"
 run = [
   "cargo fmt --all",
-  "cargo fmt --manifest-path services/sequoia-ingest/Cargo.toml",
   "cargo fmt --manifest-path tools/xtask/Cargo.toml",
 ]
 
@@ -110,16 +91,14 @@ run = [
 description = "Check Rust formatting"
 run = [
   "cargo fmt --all --check",
-  "cargo fmt --manifest-path services/sequoia-ingest/Cargo.toml --check",
   "cargo fmt --manifest-path tools/xtask/Cargo.toml --check",
 ]
 
 [tasks.lint]
-description = "Run Clippy for native crates, both browser targets, the gateway and the tool"
+description = "Run Clippy for native crates, both browser targets and the tool"
 run = [
   "cargo clippy --locked --workspace --all-targets -- -D warnings",
   "cargo clippy --locked -p sequoia-client -p sequoia-claims-client -p sequoia-browser-map --target wasm32-unknown-unknown -- -D warnings",
-  "cargo clippy --locked --manifest-path services/sequoia-ingest/Cargo.toml --all-targets -- -D warnings",
   { task = "lint:tools" },
 ]
 
@@ -143,7 +122,7 @@ TEST_DATABASE_URL="$TEST_DATABASE_URL" cargo test --locked -p sequoia-server
 '''
 
 [tasks."test:tools"]
-description = "Test the repository tool: release selection, keys, pages and Compose handling"
+description = "Test the repository tool: release selection, keys and pages"
 run = "cargo test --locked --manifest-path tools/xtask/Cargo.toml"
 
 [tasks.test]
@@ -151,16 +130,14 @@ description = "Run every Rust test, the server's against a fresh test database"
 run = [
   { task = "test:db" },
   "cargo test --locked --workspace --exclude sequoia-server",
-  "cargo test --locked --manifest-path services/sequoia-ingest/Cargo.toml",
   { task = "test:tools" },
 ]
 
 [tasks.build]
-description = "Build both release clients (size-checked) and the release API and gateway"
+description = "Build both release clients (size-checked) and the release API"
 run = [
   "cargo xtask web --release",
   "cargo build --release --locked -p sequoia-server",
-  "cargo build --release --locked --manifest-path services/sequoia-ingest/Cargo.toml",
 ]
 
 [tasks."release:plan"]
@@ -186,10 +163,6 @@ run = "cargo xtask release status"
 [tasks."release:rollback"]
 description = "Activate the target's previous client release"
 run = "cargo xtask release rollback"
-
-[tasks."release:services"]
-description = "Pull and update only the named service images through SEQUOIA_COMPOSE_EXEC"
-run = "cargo xtask release services"
 
 [tasks."lint:ci"]
 description = "Lint the workflows and CI scripts"
