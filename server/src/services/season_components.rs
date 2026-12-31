@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use futures::TryStreamExt;
 use sequoia_shared::passive_sr_per_hour;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -10,6 +11,8 @@ use crate::services::season_data::ResolvedSeasonWindow;
 use crate::state::AppState;
 
 type ObservationRow = (String, DateTime<Utc>, i32, i16);
+/// Every observation of a season's guilds inside a window, oldest first, by exact guild name.
+pub(crate) type Observations = HashMap<String, Vec<GuildObservation>>;
 type ScalarRow = (DateTime<Utc>, f64);
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,10 +38,19 @@ pub struct ProjectedSeasonComponents {
 }
 
 #[derive(Debug, Clone)]
-struct GuildObservation {
-    observed_at: DateTime<Utc>,
-    season_rating: i64,
-    territory_count: usize,
+pub(crate) struct GuildObservation {
+    pub(crate) observed_at: DateTime<Utc>,
+    pub(crate) season_rating: i64,
+    pub(crate) territory_count: usize,
+}
+
+/// The newest observation of each hour.
+pub(crate) fn hourly(observations: &[GuildObservation]) -> impl Iterator<Item = &GuildObservation> {
+    let hour =
+        |observation: &GuildObservation| observation.observed_at.timestamp().div_euclid(3600);
+    observations
+        .chunk_by(move |left, right| hour(left) == hour(right))
+        .filter_map(<[_]>::last)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,10 +86,50 @@ struct RaidCountResponse {
     count: i64,
 }
 
-pub async fn build_components(
+/// One read answers the chart, the newest rating and the components. The index
+/// (guild_name, observed_at) carries every column it asks for.
+pub(crate) async fn load_observations(
+    pool: &sqlx::PgPool,
+    window: &ResolvedSeasonWindow,
+    guild_names: &[String],
+    range_end: DateTime<Utc>,
+) -> Result<Observations, sqlx::Error> {
+    let mut rows = sqlx::query_as::<_, ObservationRow>(
+        "SELECT guild_name, observed_at, season_rating, territory_count \
+         FROM season_guild_observations \
+         WHERE season_id = $1 \
+           AND guild_name = ANY($2) \
+           AND observed_at >= $3 \
+           AND observed_at <= $4 \
+         ORDER BY guild_name ASC, observed_at ASC",
+    )
+    .bind(window.season_id)
+    .bind(guild_names)
+    .bind(window.start_at)
+    .bind(range_end)
+    .fetch(pool);
+
+    let mut observations = Observations::new();
+    while let Some((guild_name, observed_at, season_rating, territory_count)) =
+        rows.try_next().await?
+    {
+        observations
+            .entry(guild_name)
+            .or_default()
+            .push(GuildObservation {
+                observed_at,
+                season_rating: i64::from(season_rating),
+                territory_count: usize::try_from(territory_count.max(0)).unwrap_or(0),
+            });
+    }
+    Ok(observations)
+}
+
+pub(crate) async fn build_components(
     state: &AppState,
     window: &ResolvedSeasonWindow,
     guild_names: &[String],
+    observations: &Observations,
     range_end: DateTime<Utc>,
 ) -> Result<HashMap<String, GuildSeasonComponents>, String> {
     let Some(pool) = state.db.as_ref() else {
@@ -86,28 +138,6 @@ pub async fn build_components(
     if guild_names.is_empty() {
         return Ok(HashMap::new());
     }
-
-    let normalized_names = guild_names
-        .iter()
-        .map(|name| name.trim().to_ascii_lowercase())
-        .collect::<Vec<_>>();
-
-    let observation_rows: Vec<ObservationRow> = sqlx::query_as(
-        "SELECT guild_name, observed_at, season_rating, territory_count \
-         FROM season_guild_observations \
-         WHERE season_id = $1 \
-           AND LOWER(guild_name) = ANY($2) \
-           AND observed_at >= $3 \
-           AND observed_at <= $4 \
-         ORDER BY LOWER(guild_name) ASC, observed_at ASC",
-    )
-    .bind(window.season_id)
-    .bind(&normalized_names)
-    .bind(window.start_at)
-    .bind(range_end)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| format!("load season observations: {e}"))?;
 
     let scalar_rows: Vec<ScalarRow> = sqlx::query_as(
         "SELECT sampled_at, scalar_weighted \
@@ -124,27 +154,18 @@ pub async fn build_components(
 
     let raid_activity = fetch_raid_activity(state, window, guild_names, range_end).await;
 
-    let mut observations_by_name: HashMap<String, Vec<GuildObservation>> = HashMap::new();
-    for (guild_name, observed_at, season_rating, territory_count) in observation_rows {
-        observations_by_name
-            .entry(guild_name.to_ascii_lowercase())
-            .or_default()
-            .push(GuildObservation {
-                observed_at,
-                season_rating: i64::from(season_rating),
-                territory_count: usize::try_from(territory_count.max(0)).unwrap_or(0),
-            });
-    }
-
     let start_day = window.start_at.date_naive();
     let observed_day = range_end.date_naive();
     let mut components_by_name = HashMap::new();
     for guild_name in guild_names {
         let key = guild_name.trim().to_ascii_lowercase();
-        let observations = observations_by_name.remove(&key).unwrap_or_default();
-        let total_by_day = fill_daily_totals(&observations, start_day, observed_day);
+        let observations = observations
+            .get(guild_name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let total_by_day = fill_daily_totals(observations, start_day, observed_day);
         let passive_by_day = integrate_passive_daily(
-            &observations,
+            observations,
             &scalar_rows,
             window.start_at,
             range_end,
@@ -612,11 +633,31 @@ fn daily_delta_series(series: &[SeasonComponentPoint]) -> Vec<SeasonComponentPoi
 #[cfg(test)]
 mod tests {
     use super::{
-        GuildSeasonComponents, SeasonComponentPoint, build_component_series, estimate_raid_sr_gain,
-        normalize_raid_count, project_components, projected_conquest_gain, projected_raid_gain,
+        GuildObservation, GuildSeasonComponents, SeasonComponentPoint, build_component_series,
+        estimate_raid_sr_gain, hourly, normalize_raid_count, project_components,
+        projected_conquest_gain, projected_raid_gain,
     };
+    use crate::test_support::ts;
     use chrono::NaiveDate;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn hourly_keeps_the_newest_observation_of_each_hour() {
+        let points = [
+            ("2026-03-01T10:05:00Z", 100),
+            ("2026-03-01T10:45:00Z", 140),
+            ("2026-03-01T11:10:00Z", 150),
+        ]
+        .map(|(at, season_rating)| GuildObservation {
+            observed_at: ts(at),
+            season_rating,
+            territory_count: 0,
+        });
+        let ratings = hourly(&points)
+            .map(|point| point.season_rating)
+            .collect::<Vec<_>>();
+        assert_eq!(ratings, [140, 150]);
+    }
 
     fn point(day: &str, value: i64) -> SeasonComponentPoint {
         SeasonComponentPoint {

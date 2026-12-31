@@ -6,13 +6,12 @@ use serde::Serialize;
 use sequoia_shared::{SeasonScalarSample, passive_sr_per_hour};
 
 use crate::config;
-use crate::services::season_components::{self, ProjectedSeasonComponents};
+use crate::services::season_components::{self, GuildObservation, ProjectedSeasonComponents};
 use crate::services::season_data::{self, SeasonDataError};
 use crate::services::season_scalar_forecast::{self, ScalarProjection};
 use crate::state::AppState;
 
 type LatestGuildRow = (String, String, String, i16, i32, DateTime<Utc>);
-type SeriesRow = (String, DateTime<Utc>, i32, i16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeasonRaceError {
@@ -99,12 +98,6 @@ pub struct SeasonRaceResponse {
     pub scalar_points: Vec<SeasonRaceScalarPoint>,
     pub entries: Vec<SeasonRaceEntry>,
     pub assumptions: SeasonRaceAssumptions,
-}
-
-#[derive(Debug, Clone)]
-struct SeriesObservation {
-    observed_at: DateTime<Utc>,
-    season_rating: i64,
 }
 
 pub async fn build_race_response(
@@ -205,71 +198,9 @@ pub async fn build_race_response(
     }
 
     let guild_names: Vec<String> = latest_rows.iter().map(|row| row.0.clone()).collect();
-    let recent_rows: Vec<SeriesRow> = sqlx::query_as(
-        "SELECT guild_name, observed_at, season_rating, territory_count \
-         FROM season_guild_observations \
-         WHERE season_id = $1 \
-           AND guild_name = ANY($2) \
-           AND observed_at >= $3 \
-           AND observed_at <= $4 \
-         ORDER BY guild_name ASC, observed_at ASC",
-    )
-    .bind(window.season_id)
-    .bind(&guild_names)
-    .bind(recent_query_start)
-    .bind(range_end)
-    .fetch_all(pool)
-    .await
-    .map_err(|_| SeasonRaceError::Internal)?;
-
-    let chart_rows: Vec<SeriesRow> = sqlx::query_as(
-        "SELECT guild_name, observed_at, season_rating, territory_count \
-         FROM ( \
-             SELECT DISTINCT ON (guild_name, date_trunc('hour', observed_at)) \
-                 guild_name, observed_at, season_rating, territory_count \
-             FROM season_guild_observations \
-             WHERE season_id = $1 \
-               AND guild_name = ANY($2) \
-               AND observed_at >= $3 \
-               AND observed_at <= $4 \
-             ORDER BY guild_name, date_trunc('hour', observed_at), observed_at DESC \
-         ) hourly \
-         ORDER BY guild_name ASC, observed_at ASC",
-    )
-    .bind(window.season_id)
-    .bind(&guild_names)
-    .bind(window.start_at)
-    .bind(range_end)
-    .fetch_all(pool)
-    .await
-    .map_err(|_| SeasonRaceError::Internal)?;
-
-    let mut recent_by_guild: HashMap<String, Vec<SeriesObservation>> = HashMap::new();
-    let mut latest_observed_territory_count: HashMap<String, usize> = HashMap::new();
-    for (guild_name, observed_at, season_rating, territory_count) in recent_rows {
-        recent_by_guild
-            .entry(guild_name.clone())
-            .or_default()
-            .push(SeriesObservation {
-                observed_at,
-                season_rating: i64::from(season_rating),
-            });
-        latest_observed_territory_count.insert(
-            guild_name,
-            usize::try_from(territory_count.max(0)).unwrap_or(0),
-        );
-    }
-
-    let mut series_by_guild: HashMap<String, Vec<SeriesObservation>> = HashMap::new();
-    for (guild_name, observed_at, season_rating, _territory_count) in chart_rows {
-        series_by_guild
-            .entry(guild_name)
-            .or_default()
-            .push(SeriesObservation {
-                observed_at,
-                season_rating: i64::from(season_rating),
-            });
-    }
+    let observations = season_components::load_observations(pool, &window, &guild_names, range_end)
+        .await
+        .map_err(|_| SeasonRaceError::Internal)?;
 
     let live_territory_counts = live_territory_counts(state).await;
     let passive_scalar = latest_scalar_sample_for_season(state, window.season_id)
@@ -279,12 +210,8 @@ pub async fn build_race_response(
         .as_ref()
         .map(ScalarProjection::current_scalar_weighted)
         .or(passive_scalar);
-    let actual_guild_names = latest_rows
-        .iter()
-        .map(|row| row.0.clone())
-        .collect::<Vec<_>>();
     let components_by_name =
-        season_components::build_components(state, &window, &actual_guild_names, range_end)
+        season_components::build_components(state, &window, &guild_names, &observations, range_end)
             .await
             .map_err(|_| SeasonRaceError::Internal)?;
 
@@ -297,20 +224,26 @@ pub async fn build_race_response(
         let current_rank = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         let current_sr = i64::from(season_rating);
         let live_count = live_territory_counts.get(&guild_name).copied().unwrap_or(0);
-        let fallback_count = latest_observed_territory_count
+        let observations = observations
             .get(&guild_name)
-            .copied()
-            .unwrap_or_else(|| usize::try_from(territory_count.max(0)).unwrap_or(0));
-        let current_territory_count = live_count.max(fallback_count);
-        let recent_observations = recent_by_guild.remove(&guild_name).unwrap_or_default();
-        let chart_observations = series_by_guild.remove(&guild_name).unwrap_or_default();
-        let components = components_by_name.get(&guild_name.to_ascii_lowercase());
-        let observed_rate = observed_rate_per_hour(
-            &recent_observations,
-            window.start_at,
-            range_end,
-            lookback_hours,
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let recent = &observations
+            [observations.partition_point(|point| point.observed_at < recent_query_start)..];
+        let fallback_count = recent.last().map_or_else(
+            || usize::try_from(territory_count.max(0)).unwrap_or(0),
+            |point| point.territory_count,
         );
+        let current_territory_count = live_count.max(fallback_count);
+        let series = season_components::hourly(observations)
+            .map(|point| SeasonRacePoint {
+                sampled_at: point.observed_at.to_rfc3339(),
+                season_rating: point.season_rating,
+            })
+            .collect::<Vec<_>>();
+        let components = components_by_name.get(&guild_name.to_ascii_lowercase());
+        let observed_rate =
+            observed_rate_per_hour(recent, window.start_at, range_end, lookback_hours);
         let passive_rate =
             current_scalar.map(|scalar| passive_sr_per_hour(current_territory_count, scalar));
         let current_raid_sr = components
@@ -432,7 +365,7 @@ pub async fn build_race_response(
             current_rank,
             projected_rank: current_rank,
             territory_count: current_territory_count,
-            sample_count: u32::try_from(chart_observations.len()).unwrap_or(u32::MAX),
+            sample_count: u32::try_from(series.len()).unwrap_or(u32::MAX),
             last_sampled_at: observed_at.to_rfc3339(),
             observed_rate_per_hour: observed_rate,
             passive_rate_per_hour: passive_rate,
@@ -446,7 +379,7 @@ pub async fn build_race_response(
             projected_conquest_sr: projected_components.projected_conquest_sr,
             forecast_rate_per_hour: forecast_rate,
             forecast_source,
-            series: downsample_series_hourly(chart_observations),
+            series,
         });
     }
 
@@ -546,7 +479,7 @@ async fn latest_scalar_weighted_for_season(state: &AppState, season_id: i32) -> 
 }
 
 fn observed_rate_per_hour(
-    observations: &[SeriesObservation],
+    observations: &[GuildObservation],
     season_start: DateTime<Utc>,
     generated_at: DateTime<Utc>,
     lookback_hours: i64,
@@ -556,11 +489,11 @@ fn observed_rate_per_hour(
     }
 
     let lookback_start = season_start.max(generated_at - Duration::hours(lookback_hours.max(1)));
-    let recent: Vec<&SeriesObservation> = observations
+    let recent: Vec<&GuildObservation> = observations
         .iter()
         .filter(|point| point.observed_at >= lookback_start)
         .collect();
-    let window: Vec<&SeriesObservation> = if recent.len() >= 2 {
+    let window: Vec<&GuildObservation> = if recent.len() >= 2 {
         recent
     } else {
         observations.iter().collect()
@@ -601,44 +534,6 @@ fn project_final_sr(current_sr: i64, forecast_rate: f64, remaining_hours: f64) -
         .max(0.0) as i64
 }
 
-fn downsample_series_hourly(observations: Vec<SeriesObservation>) -> Vec<SeasonRacePoint> {
-    let mut downsampled: Vec<SeasonRacePoint> = Vec::new();
-    let mut last_bucket: Option<i64> = None;
-    let mut pending: Option<&SeriesObservation> = None;
-
-    for observation in &observations {
-        let bucket = observation.observed_at.timestamp() / 3600;
-        match last_bucket {
-            Some(current_bucket) if current_bucket != bucket => {
-                if let Some(point) = pending.take() {
-                    downsampled.push(SeasonRacePoint {
-                        sampled_at: point.observed_at.to_rfc3339(),
-                        season_rating: point.season_rating,
-                    });
-                }
-                last_bucket = Some(bucket);
-                pending = Some(observation);
-            }
-            Some(_) => {
-                pending = Some(observation);
-            }
-            None => {
-                last_bucket = Some(bucket);
-                pending = Some(observation);
-            }
-        }
-    }
-
-    if let Some(point) = pending {
-        downsampled.push(SeasonRacePoint {
-            sampled_at: point.observed_at.to_rfc3339(),
-            season_rating: point.season_rating,
-        });
-    }
-
-    downsampled
-}
-
 fn apply_projected_ranks(entries: &mut [SeasonRaceEntry]) {
     let mut ranking: Vec<(usize, i64, usize, String)> = entries
         .iter()
@@ -666,25 +561,28 @@ fn apply_projected_ranks(entries: &mut [SeasonRaceEntry]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ForecastSource, SeriesObservation, apply_projected_ranks, downsample_series_hourly,
-        forecast_rate, observed_rate_per_hour, project_final_sr, recent_observation_query_start,
+        ForecastSource, GuildObservation, apply_projected_ranks, forecast_rate,
+        observed_rate_per_hour, project_final_sr, recent_observation_query_start,
     };
     use crate::test_support::ts;
 
     #[test]
     fn observed_rate_uses_recent_window_when_available() {
         let points = vec![
-            SeriesObservation {
+            GuildObservation {
                 observed_at: ts("2026-03-01T00:00:00Z"),
                 season_rating: 100,
+                territory_count: 0,
             },
-            SeriesObservation {
+            GuildObservation {
                 observed_at: ts("2026-03-01T10:00:00Z"),
                 season_rating: 220,
+                territory_count: 0,
             },
-            SeriesObservation {
+            GuildObservation {
                 observed_at: ts("2026-03-01T12:00:00Z"),
                 season_rating: 260,
+                territory_count: 0,
             },
         ];
 
@@ -742,29 +640,6 @@ mod tests {
     #[test]
     fn project_final_sr_clamps_to_zero() {
         assert_eq!(project_final_sr(100, -1000.0, 1.0), 0);
-    }
-
-    #[test]
-    fn downsample_series_hourly_keeps_latest_point_per_hour() {
-        let points = vec![
-            SeriesObservation {
-                observed_at: ts("2026-03-01T10:05:00Z"),
-                season_rating: 100,
-            },
-            SeriesObservation {
-                observed_at: ts("2026-03-01T10:45:00Z"),
-                season_rating: 140,
-            },
-            SeriesObservation {
-                observed_at: ts("2026-03-01T11:10:00Z"),
-                season_rating: 150,
-            },
-        ];
-
-        let downsampled = downsample_series_hourly(points);
-        assert_eq!(downsampled.len(), 2);
-        assert_eq!(downsampled[0].sampled_at, "2026-03-01T10:45:00+00:00");
-        assert_eq!(downsampled[1].season_rating, 150);
     }
 
     #[test]

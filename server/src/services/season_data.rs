@@ -10,8 +10,6 @@ use crate::state::AppState;
 
 type SeasonMetadataRow = (i32, Option<String>, DateTime<Utc>, DateTime<Utc>, String);
 type InferredSeasonRow = (i32, DateTime<Utc>, DateTime<Utc>);
-type LatestGuildRow = (String, String, i32, DateTime<Utc>);
-type SeriesRow = (String, DateTime<Utc>, i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeasonDataError {
@@ -99,12 +97,6 @@ pub(crate) struct ResolvedSeasonWindow {
     pub sr_per_war: Option<i32>,
 }
 
-#[derive(Debug, Clone)]
-struct SeriesObservation {
-    observed_at: DateTime<Utc>,
-    season_rating: i64,
-}
-
 pub async fn build_windows_response(
     state: &AppState,
 ) -> Result<SeasonWindowsResponse, SeasonDataError> {
@@ -137,79 +129,53 @@ pub async fn build_series_response(
     let range_end = generated_at.min(window.end_at);
     let requested_lookup = build_requested_lookup(&requested_names);
 
-    let latest_rows: Vec<LatestGuildRow> = sqlx::query_as(
-        "SELECT guild_name, COALESCE(guild_prefix, ''), season_rating, observed_at \
-         FROM ( \
-             SELECT DISTINCT ON (LOWER(guild_name)) guild_name, guild_prefix, season_rating, observed_at \
-             FROM season_guild_observations \
-             WHERE season_id = $1 \
-               AND LOWER(guild_name) = ANY($2) \
-               AND observed_at >= $3 \
-               AND observed_at <= $4 \
-             ORDER BY LOWER(guild_name), observed_at DESC \
-         ) latest \
-         ORDER BY season_rating DESC, guild_name ASC",
+    let guilds: Vec<(String, String)> = sqlx::query_as(
+        "SELECT guild_name, COALESCE(guild_prefix, '') \
+         FROM season_guild_latest \
+         WHERE season_id = $1 \
+           AND LOWER(guild_name) = ANY($2)",
     )
     .bind(window.season_id)
     .bind(&requested_names)
-    .bind(window.start_at)
-    .bind(range_end)
     .fetch_all(pool)
     .await
     .map_err(|_| SeasonDataError::Internal)?;
-
-    let names_for_series: Vec<String> = latest_rows
+    let guild_names = guilds
         .iter()
-        .map(|row| row.0.to_ascii_lowercase())
-        .collect();
-    let chart_rows: Vec<SeriesRow> = sqlx::query_as(
-        "SELECT guild_name, observed_at, season_rating \
-         FROM ( \
-             SELECT DISTINCT ON (LOWER(guild_name), date_trunc('hour', observed_at)) \
-                 guild_name, observed_at, season_rating \
-             FROM season_guild_observations \
-             WHERE season_id = $1 \
-               AND LOWER(guild_name) = ANY($2) \
-               AND observed_at >= $3 \
-               AND observed_at <= $4 \
-             ORDER BY LOWER(guild_name), date_trunc('hour', observed_at), observed_at DESC \
-         ) hourly \
-         ORDER BY LOWER(guild_name) ASC, observed_at ASC",
-    )
-    .bind(window.season_id)
-    .bind(&names_for_series)
-    .bind(window.start_at)
-    .bind(range_end)
-    .fetch_all(pool)
-    .await
-    .map_err(|_| SeasonDataError::Internal)?;
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    let observations = season_components::load_observations(pool, &window, &guild_names, range_end)
+        .await
+        .map_err(|_| SeasonDataError::Internal)?;
 
-    let mut series_by_name: HashMap<String, Vec<SeriesObservation>> = HashMap::new();
-    for (guild_name, observed_at, season_rating) in chart_rows {
-        series_by_name
-            .entry(guild_name.to_ascii_lowercase())
-            .or_default()
-            .push(SeriesObservation {
-                observed_at,
-                season_rating: i64::from(season_rating),
-            });
-    }
+    let mut latest_rows = guilds
+        .into_iter()
+        .filter_map(|(name, prefix)| {
+            let latest = observations.get(&name)?.last()?;
+            Some((name, prefix, latest.season_rating, latest.observed_at))
+        })
+        .collect::<Vec<_>>();
+    latest_rows.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
 
     let total_guilds = u32::try_from(latest_rows.len()).unwrap_or(u32::MAX);
     let mut entries = Vec::with_capacity(latest_rows.len());
-    let actual_guild_names = latest_rows
-        .iter()
-        .map(|row| row.0.clone())
-        .collect::<Vec<_>>();
     let components_by_name =
-        season_components::build_components(state, &window, &actual_guild_names, range_end)
+        season_components::build_components(state, &window, &guild_names, &observations, range_end)
             .await
             .map_err(|_| SeasonDataError::Internal)?;
     for (idx, (guild_name, guild_prefix, season_rating, observed_at)) in
         latest_rows.into_iter().enumerate()
     {
         let normalized_name = guild_name.to_ascii_lowercase();
-        let observations = series_by_name.remove(&normalized_name).unwrap_or_default();
+        let series = observations
+            .get(&guild_name)
+            .into_iter()
+            .flat_map(|observations| season_components::hourly(observations))
+            .map(|point| SeasonSeriesPoint {
+                sampled_at: point.observed_at.to_rfc3339(),
+                season_rating: point.season_rating,
+            })
+            .collect::<Vec<_>>();
         let components = components_by_name.get(&normalized_name);
         entries.push((
             requested_lookup
@@ -220,11 +186,11 @@ pub async fn build_series_response(
             SeasonSeriesEntry {
                 guild_name,
                 guild_prefix,
-                current_sr: i64::from(season_rating),
+                current_sr: season_rating,
                 current_rank: rank_from_sorted_index(idx, total_guilds),
-                sample_count: u32::try_from(observations.len()).unwrap_or(u32::MAX),
+                sample_count: u32::try_from(series.len()).unwrap_or(u32::MAX),
                 last_sampled_at: observed_at.to_rfc3339(),
-                series: downsample_series_hourly(observations),
+                series,
                 raid_sr_series: components
                     .map(|components| components.cumulative_raid_sr_series.clone())
                     .unwrap_or_default(),
@@ -472,44 +438,6 @@ fn build_requested_lookup(requested_names: &[String]) -> HashMap<String, usize> 
 fn rank_from_sorted_index(idx: usize, total: u32) -> u32 {
     let rank = u32::try_from(idx + 1).unwrap_or(u32::MAX);
     rank.min(total.max(1))
-}
-
-fn downsample_series_hourly(observations: Vec<SeriesObservation>) -> Vec<SeasonSeriesPoint> {
-    let mut downsampled = Vec::new();
-    let mut last_bucket: Option<i64> = None;
-    let mut pending: Option<&SeriesObservation> = None;
-
-    for observation in &observations {
-        let bucket = observation.observed_at.timestamp() / 3600;
-        match last_bucket {
-            Some(current_bucket) if current_bucket != bucket => {
-                if let Some(point) = pending.take() {
-                    downsampled.push(SeasonSeriesPoint {
-                        sampled_at: point.observed_at.to_rfc3339(),
-                        season_rating: point.season_rating,
-                    });
-                }
-                last_bucket = Some(bucket);
-                pending = Some(observation);
-            }
-            Some(_) => {
-                pending = Some(observation);
-            }
-            None => {
-                last_bucket = Some(bucket);
-                pending = Some(observation);
-            }
-        }
-    }
-
-    if let Some(point) = pending {
-        downsampled.push(SeasonSeriesPoint {
-            sampled_at: point.observed_at.to_rfc3339(),
-            season_rating: point.season_rating,
-        });
-    }
-
-    downsampled
 }
 
 impl ResolvedSeasonWindow {
