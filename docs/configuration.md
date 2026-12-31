@@ -15,7 +15,7 @@ numeric settings fall back to defaults.
   in split deployments. Defaults to `SEQUOIA_BACKEND_BASE_URL`.
 - `SEQUOIA_BACKEND_WARCONTROLLER_PATH`: defaults to `/internal/warcontroller`.
 - `SEQUOIA_BACKEND_INTERNAL_TOKEN`: bearer token for backend calls.
-- `INTERNAL_INGEST_TOKEN`: shared secret for gateway-to-server ingestion.
+- `INTERNAL_INGEST_TOKEN`: shared secret for the server's private ingestion routes.
 
 Both tokens must contain at least 24 characters; the ingest token also rejects
 known placeholders. Use separate secrets for these two integrations. The server
@@ -23,7 +23,7 @@ must remain behind an edge that blocks public access to `/api/internal/ingest/*`
 
 ## Runtime settings
 
-Defaults below are the server's defaults. `compose.yaml` may override them.
+Defaults below are the server's defaults.
 See [`server/src/config.rs`](../server/src/config.rs) for parsing, bounds and
 settings not listed here.
 
@@ -49,10 +49,6 @@ settings not listed here.
 | `SEQUOIA_CLIENT_ROOT` | Directory holding the built `client/dist` and `claims-client/dist`; `mise run dev` sets `.data/dev-web` | working directory |
 | `TMPDIR` | Writable disk for the [capture index](api.md#errors-and-caching) and map exports. A memory-backed filesystem charges these files to the memory limit. | `/tmp` in the image, system temp directory otherwise |
 | `MAP_IMAGE_ASSETS_DIR` | Tiles, fonts and icons for map image exports | `client/dist` under the client root |
-
-`compose.yaml` defaults territory-history retention to `36500` days, preserving imported
-history; the server's own default is `365`. Confirm the deployed value before importing
-old history.
 
 ## Map image export
 
@@ -87,9 +83,7 @@ addition to the capture index. Ten distinct full-size PNGs can use about 340 MiB
 The server image sets `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072` and
 `MALLOC_TRIM_THRESHOLD_=131072` to return large allocations to the system.
 
-## Gateway and deployment settings
+## Deployment settings
 
-The [gateway guide](../services/sequoia-ingest/README.md) owns ingest configuration,
-including session verification, quorum, rate limits and trusted proxy CIDRs.
-The [deployment guide](deployment.md) covers domains, TLS, images and backups.
-Local-only settings live in [development](development.md), not production Compose.
+The [deployment guide](deployment.md) covers domains, TLS and images.
+Local-only settings live in [development](development.md).

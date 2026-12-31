@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::{Args, run_output};
 
 const BACKEND_PATHS: [&str; 4] = ["Cargo.toml", "Cargo.lock", "shared", "server"];
-pub const ALL_SERVICES: [&str; 3] = ["server", "ingest", "edge"];
+pub const ALL_SERVICES: [&str; 2] = ["server", "edge"];
 
 /// `xtask release plan [--base REV] [--head REV]` and `xtask release key [--commit REV]`.
 pub fn command(root: &Path, name: &str, args: &[String]) -> Result<()> {
@@ -113,16 +113,14 @@ const RULES: &[Rule] = &[
         false,
     ),
     rule("tools/*", None, NOTHING, false),
-    rule("Cargo.toml", None, &["server", "ingest"], false),
-    rule("shared/*", None, &["server", "ingest"], false),
+    rule("Cargo.toml", None, SERVER_IMAGE, false),
+    rule("shared/*", None, SERVER_IMAGE, false),
     rule("Cargo.lock", None, SERVER_IMAGE, false),
     rule("Dockerfile", None, SERVER_IMAGE, false),
     rule(".ci/*", None, SERVER_IMAGE, false),
     rule("server/*", None, SERVER_IMAGE, false),
-    rule("services/sequoia-ingest/*", None, &["ingest"], false),
     rule("ops/caddy/*", None, &["edge"], false),
     rule(".dockerignore", None, &ALL_SERVICES, false),
-    rule("compose.yaml", None, &ALL_SERVICES, true),
     rule(
         ".github/workflows/deploy-images.yml",
         None,
@@ -140,7 +138,6 @@ const RULES: &[Rule] = &[
     rule(".github/workflows/ci.yml", None, NOTHING, false),
     rule(".github/actionlint.yaml", None, NOTHING, false),
     rule("scripts/*", None, NOTHING, false),
-    rule("ops/backup/*", None, NOTHING, false),
     rule("ops/prometheus/*", None, NOTHING, false),
 ];
 
@@ -319,10 +316,6 @@ mod tests {
         let unknown = needs(&["new-top-level-file"]);
         assert_eq!(unknown.images, ALL_SERVICES);
         assert!(unknown.config && !unknown.static_release_suffices);
-
-        let manifest = needs(&["compose.yaml"]);
-        assert!(manifest.unknown.is_empty() && manifest.config);
-        assert_eq!(manifest.images, ALL_SERVICES);
 
         let docs = needs(&["README.md", "mise.toml"]);
         assert!(docs.images.is_empty() && docs.client_release.is_none());

@@ -30,7 +30,7 @@ lane=docs
 while IFS= read -r -d '' path; do
   case "$path" in
     README.md|AGENTS.md|LICENSE|docs/*|ops/*|.ci/*|.cargo/audit.toml|\
-    Dockerfile|.dockerignore|services/sequoia-ingest/Dockerfile|compose.yaml|\
+    Dockerfile|.dockerignore|\
     .github/workflows/deploy-images.yml|client/input.css|claims-client/input.css) ;;
     client/public/*) lane=full; break ;;
     client/*|claims-client/*|browser-map/*|wasm/*) lane=client ;;

@@ -1,11 +1,10 @@
 //! Releases: what a change needs, client release bundles, and their activation, status and
-//! rollback on the server, plus selective service image updates through Compose.
+//! rollback on the server.
 //!
 //! The target is the server container: `SEQUOIA_RELEASE_EXEC` is the command prefix that runs
 //! a command in it (for example `ssh host docker exec -i <container>`) and
-//! `SEQUOIA_RELEASE_URL` is its public base URL. `SEQUOIA_COMPOSE_EXEC` is the
-//! `docker compose` prefix for the deployed project and its existing configuration, which this
-//! tool never reads. Every stage appends a timed receipt to `.data/releases/receipts.jsonl`.
+//! `SEQUOIA_RELEASE_URL` is its public base URL. Every stage appends a timed receipt to
+//! `.data/releases/receipts.jsonl`.
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -18,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::plan::{ALL_SERVICES, Git, Static, classify, hex};
+use crate::plan::{Git, Static, classify, hex};
 use crate::web::{self, CLIENTS, Profile};
 use crate::{Args, run_output, run_status};
 
@@ -35,7 +34,7 @@ pub fn command(root: &Path, args: &[String]) -> Result<()> {
     let (name, rest) = args.split_first().context("release needs a subcommand")?;
     let args = Args::parse(
         rest,
-        &["base-release", "out", "exec", "url", "compose"],
+        &["base-release", "out", "exec", "url"],
         &["from-target", "dry-run"],
     )?;
     let git = Git(root.to_path_buf());
@@ -44,7 +43,6 @@ pub fn command(root: &Path, args: &[String]) -> Result<()> {
         "activate" => command_activate(&args),
         "status" => print_json(&Target::new(&args)?.status()?),
         "rollback" => command_rollback(&args),
-        "services" => command_services(&args),
         other => bail!("unknown release subcommand {other}"),
     }
 }
@@ -658,217 +656,6 @@ fn command_rollback(args: &Args) -> Result<()> {
     print_json(&activation)
 }
 
-/// The deployed Compose project: a `docker compose` prefix that already names its project,
-/// files and environment.
-struct Compose(Vec<String>);
-
-impl Compose {
-    /// Runs a Compose command; its stdout and stderr, kept apart. Compose writes data such as
-    /// `--format json` to stdout, and warnings and progress to stderr.
-    fn run(&self, args: &[&str]) -> Result<(String, String)> {
-        let output = Command::new(&self.0[0])
-            .args(&self.0[1..])
-            .args(args)
-            .output()
-            .context("start the Compose command")?;
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
-            let tail: String = stderr
-                .trim()
-                .chars()
-                .rev()
-                .take(600)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            bail!("compose {}: {tail}", args[0]);
-        }
-        Ok((String::from_utf8_lossy(&output.stdout).into_owned(), stderr))
-    }
-
-    /// Everything a Compose command printed, for receipts and dry-run plans.
-    fn output(&self, args: &[&str]) -> Result<Value> {
-        let (stdout, stderr) = self.run(args)?;
-        Ok(json!(format!("{stdout}{stderr}")))
-    }
-
-    fn rows(&self, args: &[&str]) -> Result<Vec<Value>> {
-        let args: Vec<&str> = args.iter().copied().chain(["--format", "json"]).collect();
-        parse_rows(&self.run(&args)?.0)
-    }
-
-    /// Each service's container, image and state, for every service in the project.
-    fn identities(&self) -> Result<BTreeMap<String, Value>> {
-        let images: BTreeMap<String, String> = self
-            .rows(&["images"])?
-            .into_iter()
-            .filter_map(|row| {
-                Some((
-                    row["ContainerName"].as_str()?.to_owned(),
-                    row["ID"].as_str()?.to_owned(),
-                ))
-            })
-            .collect();
-        Ok(self
-            .rows(&["ps", "--all"])?
-            .into_iter()
-            .filter_map(|row| {
-                let truncate =
-                    |text: &str, length: usize| text.chars().take(length).collect::<String>();
-                let image_id = row["Name"]
-                    .as_str()
-                    .and_then(|name| images.get(name))
-                    .map_or("", String::as_str);
-                Some((
-                    row["Service"].as_str()?.to_owned(),
-                    json!({
-                        "container": truncate(row["ID"].as_str().unwrap_or(""), 12),
-                        "image": row["Image"],
-                        "image_id": truncate(image_id, 19),
-                        "state": row["State"],
-                        "health": row["Health"].as_str().unwrap_or(""),
-                    }),
-                ))
-            })
-            .collect())
-    }
-}
-
-/// Compose's `--format json` output: one array, or one object per line.
-fn parse_rows(stdout: &str) -> Result<Vec<Value>> {
-    let stdout = stdout.trim();
-    if stdout.starts_with('[') {
-        return Ok(serde_json::from_str(stdout)?);
-    }
-    stdout
-        .lines()
-        .filter(|line| line.starts_with('{'))
-        .map(|line| Ok(serde_json::from_str(line)?))
-        .collect()
-}
-
-/// Which services were replaced, failing when one outside `selected` was or a selected one is
-/// not running and healthy.
-fn check_update(
-    before: &BTreeMap<String, Value>,
-    after: &BTreeMap<String, Value>,
-    selected: &[&str],
-) -> Result<Vec<String>> {
-    let replaced: Vec<String> = after
-        .iter()
-        .filter(|(service, identity)| {
-            before.get(*service).map(|old| &old["container"]) != Some(&identity["container"])
-        })
-        .map(|(service, _)| service.clone())
-        .collect();
-    let unrelated: Vec<_> = replaced
-        .iter()
-        .filter(|service| !selected.contains(&service.as_str()))
-        .cloned()
-        .collect();
-    ensure!(
-        unrelated.is_empty(),
-        "services outside the selection were replaced: {}",
-        unrelated.join(", ")
-    );
-    let unhealthy: Vec<_> = selected
-        .iter()
-        .filter(|service| {
-            after.get(**service).is_none_or(|identity| {
-                identity["state"] != "running"
-                    || !matches!(identity["health"].as_str(), Some("" | "healthy"))
-            })
-        })
-        .copied()
-        .collect();
-    ensure!(
-        unhealthy.is_empty(),
-        "not running and healthy after the update: {}",
-        unhealthy.join(", ")
-    );
-    Ok(replaced)
-}
-
-fn command_services(args: &Args) -> Result<()> {
-    let mut services: Vec<&str> = Vec::new();
-    for name in &args.positional {
-        let service = ALL_SERVICES
-            .into_iter()
-            .find(|service| service == name)
-            .with_context(|| {
-                format!("{name} is not a service this command updates: use server, ingest or edge")
-            })?;
-        if !services.contains(&service) {
-            services.push(service);
-        }
-    }
-    ensure!(
-        !services.is_empty(),
-        "name at least one of server, ingest or edge"
-    );
-    services.sort_by_key(|service| ALL_SERVICES.iter().position(|known| known == service));
-    let prefix = args
-        .value("compose")
-        .map(str::to_owned)
-        .or_else(|| std::env::var("SEQUOIA_COMPOSE_EXEC").ok())
-        .filter(|prefix| !prefix.is_empty())
-        .context("set SEQUOIA_COMPOSE_EXEC or pass --compose")?;
-    let compose = Compose(shell_words(&prefix)?);
-    let receipts = Receipts::new(&crate::repo_root()?, "services")?;
-    let before = receipts.stage("before", || Ok(json!(compose.identities()?)))?;
-    let before: BTreeMap<String, Value> = serde_json::from_value(before)?;
-    let missing: Vec<_> = services
-        .iter()
-        .filter(|service| !before.contains_key(**service))
-        .copied()
-        .collect();
-    ensure!(
-        missing.is_empty(),
-        "the project has no {} service",
-        missing.join(", ")
-    );
-    let up: Vec<&str> = ["up", "--detach", "--no-deps", "--wait", "--pull", "never"]
-        .into_iter()
-        .chain(services.iter().copied())
-        .collect();
-    let pull: Vec<&str> = ["pull"]
-        .into_iter()
-        .chain(services.iter().copied())
-        .collect();
-    if args.has("dry-run") {
-        let plan = receipts.stage("dry-run", || {
-            let mut pull_plan = vec!["--dry-run"];
-            pull_plan.extend(&pull);
-            let mut up_plan = vec!["--dry-run"];
-            up_plan.extend(&up);
-            Ok(json!(format!(
-                "{}{}",
-                compose.output(&pull_plan)?.as_str().unwrap_or_default(),
-                compose.output(&up_plan)?.as_str().unwrap_or_default()
-            )))
-        })?;
-        return print_json(&json!({
-            "dry_run": true,
-            "services": services,
-            "compose": plan.as_str().unwrap_or_default().trim().lines().collect::<Vec<_>>(),
-            "before": before,
-        }));
-    }
-    receipts.stage("pull", || compose.output(&pull))?;
-    receipts.stage("up", || compose.output(&up))?;
-    let after: BTreeMap<String, Value> =
-        serde_json::from_value(receipts.stage("after", || Ok(json!(compose.identities()?)))?)?;
-    let replaced = check_update(&before, &after, &services)?;
-    print_json(&json!({
-        "services": services,
-        "unchanged": after.keys().filter(|service| !replaced.contains(service)).collect::<Vec<_>>(),
-        "replaced": replaced,
-        "before": before,
-        "after": after,
-    }))
-}
-
 /// Timed stage receipts, appended as JSON lines and echoed to stderr.
 struct Receipts {
     action: &'static str,
@@ -932,48 +719,6 @@ mod tests {
             integrity_references(&html),
             [("/app-1.js", "sha384-js"), ("/input-new.css", "sha384-new")]
         );
-    }
-
-    #[test]
-    fn compose_rows_come_from_stdout_in_either_json_shape() {
-        assert_eq!(
-            parse_rows("[{\"Service\":\"server\"}]\n")
-                .expect("array")
-                .len(),
-            1
-        );
-        let lines =
-            parse_rows("{\"Service\":\"server\"}\n{\"Service\":\"edge\"}\n").expect("lines");
-        assert_eq!(lines[1]["Service"], "edge");
-    }
-
-    #[test]
-    fn a_selective_update_fails_when_anything_else_was_replaced_or_is_unhealthy() {
-        let identity = |container: &str, health: &str| json!({ "container": container, "state": "running", "health": health });
-        let before = BTreeMap::from([
-            ("server".to_owned(), identity("a", "healthy")),
-            ("postgres".to_owned(), identity("p", "healthy")),
-        ]);
-        let updated = BTreeMap::from([
-            ("server".to_owned(), identity("b", "healthy")),
-            ("postgres".to_owned(), identity("p", "healthy")),
-        ]);
-        assert_eq!(
-            check_update(&before, &updated, &["server"]).expect("ok"),
-            ["server"]
-        );
-
-        let unrelated = BTreeMap::from([
-            ("server".to_owned(), identity("b", "healthy")),
-            ("postgres".to_owned(), identity("q", "healthy")),
-        ]);
-        assert!(check_update(&before, &unrelated, &["server"]).is_err());
-
-        let unhealthy = BTreeMap::from([
-            ("server".to_owned(), identity("b", "unhealthy")),
-            ("postgres".to_owned(), identity("p", "healthy")),
-        ]);
-        assert!(check_update(&before, &unhealthy, &["server"]).is_err());
     }
 
     #[test]

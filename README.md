@@ -22,8 +22,7 @@ mise run dev
 `mise run dev` prints the ports; in a primary checkout the map is at
 <http://127.0.0.1:3000> and the claims editor at <http://127.0.0.1:3000/claims/new>.
 Saves rebuild and update the open pages. PostgreSQL, the API and the watcher run as this
-worktree's Mise daemons; `mise run stop` stops them. `mise run dev:full` adds the Iris
-ingest gateway. See [development](docs/development.md).
+worktree's Mise daemons; `mise run stop` stops them. See [development](docs/development.md).
 
 The map fetches public territory data from Wynncraft. Website sign-in, season
 backend data and the war-controller feed need a separate Sequoia backend;
@@ -42,20 +41,18 @@ mise run verify
 - `claims-client/`: claims editor.
 - `browser-map/`: the interactive map both clients mount: camera input, tiles,
   live feed and the wgpu renderer.
-- `shared/`: types and calculations shared by the API, clients and gateway.
+- `shared/`: types and calculations shared by the API and clients.
 - `wasm/`: UI-independent map engine (camera gestures, scene invalidation,
   layout math) shared by both clients and tested natively.
-- `services/sequoia-ingest/`: separately locked Rust workspace for Iris reports.
 - `tools/xtask/`: separately locked repository tool: client builds, the dev watcher and releases.
-- `ops/`: deployment edge, monitoring, backups and database maintenance.
+- `ops/`: deployment edge, release helpers and monitoring.
 
 ## Documentation
 
 - [Development](docs/development.md): setup, the dev stack, caches and checks.
 - [API](docs/api.md): the public capture history and how the server limits load.
 - [Configuration](docs/configuration.md): server settings and backend integration.
-- [Deployment and operations](docs/deployment.md): signed images, client releases, backups and monitoring.
-- [Iris gateway](services/sequoia-ingest/README.md): enrollment, quorum and ingest settings.
+- [Deployment and operations](docs/deployment.md): signed images, client releases and monitoring.
 
 ## License
 
