@@ -143,11 +143,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     socket2::SockRef::from(&listener).set_send_buffer_size(256 * 1024)?;
     tracing::info!("Sequoia Map server listening on {addr}");
 
-    axum::serve(listener, app.into_make_service())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server =
+        axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = stopping.send(());
+        });
+    // Live feeds never end by themselves. Requests get a moment, feeds reconnect to the next server.
+    tokio::select! {
+        result = server => result?,
+        () = async {
+            let _ = stopped.await;
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        } => {}
+    }
 
-    tracing::info!("Server shut down gracefully");
+    tracing::info!("Server stopped");
     Ok(())
 }
 
