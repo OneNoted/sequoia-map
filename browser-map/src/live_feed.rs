@@ -25,6 +25,10 @@ const MAX_BUFFERED_UPDATES: usize = 20_000;
 const LIVE_RESYNC_RETRY_BASE_MS: f64 = 500.0;
 const LIVE_RESYNC_RETRY_MAX_MS: f64 = 10_000.0;
 const RECONNECT_EVENT_TIMEOUT_MS: i32 = 4_000;
+const CONNECTION_CHECK_MS: i32 = 5_000;
+const SILENCE_LIMIT_MS: f64 = 90_000.0;
+const REOPEN_BASE_MS: f64 = 1_000.0;
+const REOPEN_MAX_MS: f64 = 30_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -227,9 +231,106 @@ thread_local! {
     static LIVE_RESYNC_RETRY: RefCell<LiveResyncRetryState> = const { RefCell::new(LiveResyncRetryState::new()) };
     static POST_RECONNECT_AWAITING_EVENT: Cell<bool> = const { Cell::new(false) };
     static RECONNECT_WATCHDOG: RefCell<Option<ReconnectWatchdog>> = const { RefCell::new(None) };
+    static CONNECTION_CHECK: RefCell<Option<ConnectionCheck>> = const { RefCell::new(None) };
+    static PULSE: Cell<Pulse> = const { Cell::new(Pulse::new()) };
+}
+
+struct ConnectionCheck {
+    window: web_sys::Window,
+    interval_id: i32,
+    _callback: Closure<dyn Fn()>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pulse {
+    opened_at_ms: f64,
+    heard_at_ms: f64,
+    reopened: u32,
+}
+
+impl Pulse {
+    const fn new() -> Self {
+        Self {
+            opened_at_ms: 0.0,
+            heard_at_ms: 0.0,
+            reopened: 0,
+        }
+    }
+
+    fn opened(self, now_ms: f64) -> Self {
+        Self {
+            opened_at_ms: now_ms,
+            reopened: self.reopened.saturating_add(1),
+            ..self
+        }
+    }
+
+    fn heard(self, now_ms: f64) -> Self {
+        Self {
+            heard_at_ms: now_ms,
+            reopened: 0,
+            ..self
+        }
+    }
+
+    fn wants_reopening(self, closed: bool, now_ms: f64) -> bool {
+        let silent = now_ms - self.heard_at_ms.max(self.opened_at_ms) >= SILENCE_LIMIT_MS;
+        let exponent = self.reopened.saturating_sub(1).min(5);
+        let wait = (REOPEN_BASE_MS * f64::from(1u32 << exponent)).min(REOPEN_MAX_MS);
+        silent || (closed && now_ms - self.opened_at_ms >= wait)
+    }
+}
+
+fn mark_heard() {
+    PULSE.with(|pulse| pulse.set(pulse.get().heard(js_sys::Date::now())));
+}
+
+fn watch_connection(feed: LiveFeed) {
+    if CONNECTION_CHECK.with(|slot| slot.borrow().is_some()) {
+        return;
+    }
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let callback = Closure::<dyn Fn()>::new(move || {
+        let closed = SSE_CONNECTION.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_none_or(|connection| connection.es.ready_state() == EventSource::CLOSED)
+        });
+        let pulse = PULSE.with(Cell::get);
+        if pulse.wants_reopening(closed, js_sys::Date::now()) {
+            web_sys::console::info_1(
+                &format!(
+                    "live_feed_reopened (closed={closed}, attempt={})",
+                    pulse.reopened
+                )
+                .into(),
+            );
+            open(feed);
+        }
+    });
+    let Ok(interval_id) = window.set_interval_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        CONNECTION_CHECK_MS,
+    ) else {
+        return;
+    };
+    CONNECTION_CHECK.with(|slot| {
+        *slot.borrow_mut() = Some(ConnectionCheck {
+            window: window.clone(),
+            interval_id,
+            _callback: callback,
+        });
+    });
 }
 
 pub fn disconnect() {
+    CONNECTION_CHECK.with(|slot| {
+        if let Some(check) = slot.borrow_mut().take() {
+            check.window.clear_interval_with_handle(check.interval_id);
+        }
+    });
     SSE_CONNECTION.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(connection) = slot.take() {
@@ -371,6 +472,13 @@ fn trigger_live_resync(feed: LiveFeed) {
 
 /// Connect to the SSE endpoint and reactively update territory state.
 pub fn connect(feed: LiveFeed) {
+    PULSE.with(|pulse| pulse.set(Pulse::new()));
+    open(feed);
+    watch_connection(feed);
+}
+
+fn open(feed: LiveFeed) {
+    PULSE.with(|pulse| pulse.set(pulse.get().opened(js_sys::Date::now())));
     let LiveFeed {
         territories,
         connection,
@@ -407,6 +515,7 @@ pub fn connect(feed: LiveFeed) {
     // On "snapshot" event
     let terr = territories;
     let snapshot_handler = Closure::<dyn Fn(MessageEvent)>::new(move |e: MessageEvent| {
+        mark_heard();
         let Some(data) = e.data().as_string() else {
             return;
         };
@@ -467,6 +576,7 @@ pub fn connect(feed: LiveFeed) {
     // On "update" event
     let terr = territories;
     let update_handler = Closure::<dyn Fn(MessageEvent)>::new(move |e: MessageEvent| {
+        mark_heard();
         let Some(data) = e.data().as_string() else {
             return;
         };
@@ -539,6 +649,7 @@ pub fn connect(feed: LiveFeed) {
     // On "runtime_update" event
     let terr = territories;
     let runtime_update_handler = Closure::<dyn Fn(MessageEvent)>::new(move |e: MessageEvent| {
+        mark_heard();
         let Some(data) = e.data().as_string() else {
             return;
         };
@@ -609,6 +720,7 @@ pub fn connect(feed: LiveFeed) {
     // War controller state rides this connection but is outside the territory sequence
     // stream, so it must not touch last_live_seq or needs_live_resync.
     let warcontroller_handler = Closure::<dyn Fn(MessageEvent)>::new(move |e: MessageEvent| {
+        mark_heard();
         let Some(data) = e.data().as_string() else {
             return;
         };
@@ -672,7 +784,7 @@ pub fn connect(feed: LiveFeed) {
 mod tests {
     use leptos::prelude::*;
 
-    use super::{LiveFeed, has_seq_gap};
+    use super::{LiveFeed, Pulse, has_seq_gap};
 
     #[test]
     fn a_snapshot_is_held_until_anything_is_applied_over_it() {
@@ -695,6 +807,33 @@ mod tests {
         feed.last_live_seq.set(Some(12));
         assert!(!feed.holds_snapshot(8));
         assert!(!feed.holds_snapshot(12));
+    }
+
+    #[test]
+    fn a_closed_stream_is_opened_again_with_growing_pauses() {
+        let mut pulse = Pulse::new().opened(1_000.0).heard(2_000.0);
+        assert!(!pulse.wants_reopening(false, 31_000.0));
+        assert!(pulse.wants_reopening(true, 31_000.0));
+        for (opened, early, due) in [
+            (31_000.0, 31_500.0, 32_000.0),
+            (32_000.0, 33_500.0, 34_000.0),
+            (34_000.0, 37_000.0, 38_000.0),
+        ] {
+            pulse = pulse.opened(opened);
+            assert!(!pulse.wants_reopening(true, early));
+            assert!(pulse.wants_reopening(true, due));
+        }
+        pulse = pulse.heard(39_000.0).opened(40_000.0);
+        assert!(pulse.wants_reopening(true, 41_000.0));
+    }
+
+    #[test]
+    fn a_silent_stream_is_opened_again_even_if_the_browser_calls_it_open() {
+        let pulse = Pulse::new().opened(1_000.0).heard(10_000.0);
+        assert!(!pulse.wants_reopening(false, 99_000.0));
+        assert!(pulse.wants_reopening(false, 100_000.0));
+        let pulse = pulse.opened(100_000.0);
+        assert!(!pulse.wants_reopening(false, 105_000.0));
     }
 
     #[test]
