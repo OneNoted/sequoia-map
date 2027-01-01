@@ -179,7 +179,7 @@ fn connections(territories: &TerritoryMap, named: &[(&String, &Territory)]) -> V
 }
 
 /// Compact hold time, coarse enough to stay fixed for at least a minute.
-fn held_label(seconds: i64) -> String {
+pub(super) fn held_label(seconds: i64) -> String {
     match seconds.max(0) {
         seconds if seconds < 60 => "now".to_string(),
         seconds if seconds < 3_600 => format!("{}m", seconds / 60),

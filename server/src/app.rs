@@ -139,6 +139,10 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route(
             "/api/live/map.png",
             axum::routing::get(routes::map_image::get_map_png),
+        )
+        .route(
+            "/api/live/board.jpg",
+            axum::routing::get(routes::map_board::get_board),
         );
     let captures = Router::new()
         .route(

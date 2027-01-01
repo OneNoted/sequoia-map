@@ -136,6 +136,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     spawn_essential("retention", services::retention_cleaner::run(state.clone()));
 
+    let boards = state.map_boards.clone();
+    tokio::spawn(async move { boards.warm().await });
+
     let app = app::build_app(state);
 
     let addr = config::server_bind();
