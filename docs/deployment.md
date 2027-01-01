@@ -1,5 +1,18 @@
 # Deployment and operations
 
+## Replacing a running server
+
+Start the new server next to the old one on the same database. It prepares
+itself, then asks for the recording lock. The old server sees the request, saves
+its live state, lets go of the lock and keeps answering requests. The new server
+loads that state and only then opens its port, so a health check on
+`/api/health` is enough to know when to send visitors to it. Then stop the old
+server with SIGTERM. It answers for two more seconds, tells open live feeds to
+reconnect and exits. If the new server dies first, the old one records again.
+
+On Kubernetes this is a rolling update with `maxSurge: 1` and
+`maxUnavailable: 0`.
+
 ## Live releases
 
 For ready pull requests that OneNoted opens from this repository into main,

@@ -4,9 +4,7 @@ mod client_release;
 mod config;
 mod db_migrations;
 mod db_sqlx;
-mod deploy;
-#[path = "../../shared/handoff.rs"]
-mod handoff;
+mod handover;
 mod history;
 mod map_image;
 mod routes;
@@ -22,10 +20,14 @@ pub use crate::db_sqlx::{
 
 use sqlx::postgres::PgPoolOptions;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::signal;
 use tracing_subscriber::EnvFilter;
 
 use crate::state::AppState;
+
+const STILL_FOUND: Duration = Duration::from_secs(2);
+const LAST_REQUESTS: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -50,13 +52,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "DATABASE_URL is required to run sequoia-server")?;
     let db_max_connections = config::db_max_connections();
     tracing::info!(db_max_connections, "Connecting to PostgreSQL...");
-    let instance = std::env::var("MAP_INSTANCE").ok();
-    let options = database_url
-        .parse::<sqlx_postgres::PgConnectOptions>()?
-        .application_name(instance.as_deref().unwrap_or("map-unmanaged"));
     let db = PgPoolOptions::new()
         .max_connections(db_max_connections)
-        .connect_with(options)
+        .connect(&database_url)
         .await?;
     if let [command, action, ..] = args.as_slice()
         && command == "history"
@@ -64,45 +62,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return history::convert::run_cli(&db, &args[1..]).await;
     }
-    let _writer = if instance.is_none() || args.first().is_some_and(|arg| arg == "history") {
-        Some(deploy::writer(&db).await?)
-    } else {
-        None
-    };
-    db_migrations::run(&db).await?;
-    tracing::info!("Database connected and migrations applied");
-
     if let Some((command, rest)) = args.split_first()
         && command == "history"
     {
+        let _lease = handover::Lease::free(&db)
+            .await?
+            .ok_or("another server is recording")?;
+        db_migrations::run(&db).await?;
         return history::convert::run_cli(&db, rest).await;
     }
+    db_migrations::run(&db).await?;
+    tracing::info!("Database connected and migrations applied");
 
-    // Converts whatever the legacy tables gained since a pre-run conversion, before anything
-    // new is recorded.
-    if std::env::var_os("MAP_INSTANCE").is_none() {
-        let converted = history::convert::convert_history(&db).await?;
-        tracing::info!(
-            ?converted,
-            "history store is current with the legacy tables"
-        );
-    }
-    let state = AppState::new(Some(db));
+    let state = AppState::new(Some(db.clone()));
     if !state.seq_live_handoff_v1 {
         tracing::warn!("seq_live_handoff_v1 feature flag is disabled");
     }
-    if instance.is_some() {
-        handoff::Service::recover(&state).await?;
-    } else if let Some(pool) = state.db.as_ref() {
-        let seq = state.history.lock().await.recover(pool).await?;
-        state.next_seq.store(seq, Ordering::Relaxed);
-        tracing::info!("Stream sequence continues above {seq}");
-    }
-
-    for handle in handoff::listen(state.clone()).await? {
-        watch_essential("writer handoff", handle);
-    }
     services::season_scalar_estimator::warm_cache(&state).await;
+    let boards = state.map_boards.clone();
+    tokio::spawn(async move { boards.warm().await });
+
+    let lease = handover::start(&state, &db).await?;
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    spawn_essential("recording", handover::keep(state.clone(), lease, stopping));
 
     spawn_essential(
         "territory poller",
@@ -136,28 +118,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     spawn_essential("retention", services::retention_cleaner::run(state.clone()));
 
-    let boards = state.map_boards.clone();
-    tokio::spawn(async move { boards.warm().await });
-
-    let app = app::build_app(state);
+    let app = app::build_app(state.clone());
 
     let addr = config::server_bind();
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     socket2::SockRef::from(&listener).set_send_buffer_size(256 * 1024)?;
     tracing::info!("Sequoia Map server listening on {addr}");
 
-    let (stopping, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server =
-        axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = stopping.send(());
-        });
-    // Live feeds never end by themselves. Requests get a moment, feeds reconnect to the next server.
+    let (close, closed) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app.into_make_service()).with_graceful_shutdown(async {
+        let _ = closed.await;
+    });
     tokio::select! {
         result = server => result?,
         () = async {
-            let _ = stopped.await;
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            shutdown_signal().await;
+            let _ = stop.send(true);
+            tokio::time::sleep(STILL_FOUND).await;
+            state.draining.store(true, Ordering::Release);
+            let _ = state.event_tx.send(state::PreSerializedEvent::Drain);
+            let _ = close.send(());
+            tokio::time::sleep(LAST_REQUESTS).await;
         } => {}
     }
 
@@ -199,13 +180,7 @@ fn spawn_essential(
     name: &'static str,
     task: impl Future<Output = ()> + Send + 'static,
 ) -> tokio::task::AbortHandle {
-    watch_essential(name, tokio::spawn(task))
-}
-
-fn watch_essential(
-    name: &'static str,
-    task: tokio::task::JoinHandle<()>,
-) -> tokio::task::AbortHandle {
+    let task = tokio::spawn(task);
     let abort = task.abort_handle();
     tokio::spawn(async move {
         match task.await {
@@ -221,7 +196,6 @@ fn watch_essential(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[tokio::test]
     async fn losing_an_essential_task_stops_the_process() {

@@ -14,6 +14,9 @@ use crate::config::SSE_KEEPALIVE_SECS;
 use crate::routes::war_access::{WarAccess, war_access};
 use crate::state::{AppState, PreSerializedEvent};
 
+const RECONNECT: Duration = Duration::from_secs(3);
+const MOVE_ON: Duration = Duration::from_millis(250);
+
 /// How soon to re-probe after the backend failed to answer at all.
 ///
 /// Shorter than [`crate::config::war_feed_revalidate`] so a stream that connected during a
@@ -157,9 +160,7 @@ pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap)
     };
     let stream = async_stream::stream! {
         let mut sent = seq;
-        if headers.contains_key("x-map-resume") {
-            yield Ok(Event::default().comment("resumed"));
-        } else if !data.is_empty() {
+        if !data.is_empty() {
             if let Some(payload) = event_payload(data.as_ref()) {
                 // Pins the stream's error type; the handler now returns an erased
                 // `Response`, so there is no signature left to infer it from.
@@ -167,6 +168,7 @@ pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap)
                     Event::default()
                         .id(seq.to_string())
                         .event("snapshot")
+                        .retry(RECONNECT)
                         .data(payload),
                 );
             } else {
@@ -175,6 +177,7 @@ pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap)
         }
 
         if draining {
+            yield Ok(Event::default().retry(MOVE_ON).comment("moving"));
             return;
         }
         let mut stream = BroadcastStream::new(rx);
@@ -229,7 +232,10 @@ pub async fn territory_events(State(state): State<AppState>, headers: HeaderMap)
                     // `seq` is None for events outside the territory sequence stream; those
                     // are emitted without an SSE id so Last-Event-ID reconnect stays correct.
                     let (event_type, seq, data) = match event {
-                        PreSerializedEvent::Drain => break,
+                        PreSerializedEvent::Drain => {
+                            yield Ok(Event::default().retry(MOVE_ON).comment("moving"));
+                            break;
+                        }
                         PreSerializedEvent::Snapshot { seq, json } => ("snapshot", Some(seq), json),
                         PreSerializedEvent::Update { seq, json } => ("update", Some(seq), json),
                         PreSerializedEvent::RuntimeUpdate { seq, json } => {

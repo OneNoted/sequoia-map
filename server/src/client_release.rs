@@ -955,9 +955,6 @@ pub(crate) fn serve_from_environment() -> Option<ServedReleases> {
     let root = std::env::var_os(RELEASES_ENV).filter(|root| !root.is_empty())?;
     let prepared = server_backend_key().and_then(|key| {
         let store = ReleaseStore::open(PathBuf::from(&root))?;
-        if std::env::var_os("MAP_INSTANCE").is_some() {
-            return Ok((store, None));
-        }
         let commit = source_commit().unwrap_or_default();
         let activation = store.reconcile_embedded(&crate::config::client_root(), &commit, &key)?;
         Ok((store, activation))

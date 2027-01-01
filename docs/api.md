@@ -78,7 +78,8 @@ guild out: `top_takers` took the most from it and `top_losers` lost the most to 
 Both 503 answers carry `Retry-After`. Windows that ended over an hour ago may be cached for a
 day, anything else for 5 seconds.
 
-A few seconds after becoming the active writer, the server builds a local capture index.
+The server builds a local capture index before it takes over from another server, or a few
+seconds after a cold start.
 It reads newer captures from the database on demand, at most once every 3 seconds.
 A failed index read or write makes captures unavailable until the server can rebuild
 the index. Health reports `captures_available: false` during that time. The server

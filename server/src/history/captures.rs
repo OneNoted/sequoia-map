@@ -17,7 +17,7 @@ use storage::{List, Row, Store};
 mod storage;
 
 const UNKNOWN: u32 = u32::MAX;
-const AFTER_HANDOFF: Duration = Duration::from_secs(5);
+const AFTER_START: Duration = Duration::from_secs(5);
 const LOAD_RETRY: Duration = Duration::from_secs(300);
 const TOP_UP_EVERY: Duration = Duration::from_secs(3);
 const TOP_UP_LIMIT: Duration = Duration::from_secs(2);
@@ -898,6 +898,18 @@ impl Captures {
         Ok(added)
     }
 
+    pub async fn load(self: &Arc<Self>, pool: &sqlx::PgPool) {
+        let started = Instant::now();
+        match self.extend(pool).await {
+            Ok(captures) => {
+                *self.checked.lock().await = Some(Instant::now());
+                let load_ms = started.elapsed().as_millis();
+                tracing::info!(captures, load_ms, "capture index loaded");
+            }
+            Err(error) => tracing::warn!(%error, "capture index load failed"),
+        }
+    }
+
     pub async fn top_up(self: &Arc<Self>, pool: &sqlx::PgPool) {
         let recent = |checked: &Option<Instant>| {
             checked.is_some_and(|checked| checked.elapsed() < TOP_UP_EVERY)
@@ -931,18 +943,10 @@ pub async fn run(state: AppState) {
         return;
     };
     drop(state.writer_gate.read().await);
-    tokio::time::sleep(AFTER_HANDOFF).await;
+    tokio::time::sleep(AFTER_START).await;
     loop {
         if !state.captures.ready().await {
-            let started = Instant::now();
-            match state.captures.extend(pool).await {
-                Ok(captures) => {
-                    *state.captures.checked.lock().await = Some(Instant::now());
-                    let load_ms = started.elapsed().as_millis();
-                    tracing::info!(captures, load_ms, "capture index loaded");
-                }
-                Err(error) => tracing::warn!(%error, "capture index load failed"),
-            }
+            state.captures.load(pool).await;
         }
         tokio::time::sleep(LOAD_RETRY).await;
         if let Some(cutoff) = Captures::cutoff()
