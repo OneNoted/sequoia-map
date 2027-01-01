@@ -98,6 +98,39 @@ fn the_gap_between_two_lands_of_one_guild_is_filled() {
     assert_eq!(canvas.pixel(300, 250).expect("empty").alpha(), 0);
 }
 
+#[test]
+fn a_name_is_drawn_on_the_visible_part_of_a_large_region() {
+    let world = World::new(
+        &TerritoryMap::from([("A".to_string(), land("Sequoia", [-900, -2000], &[]))]),
+        now(),
+    );
+    let view = View {
+        left: -900.0,
+        top: -2000.0,
+        scale: 10.0,
+        x: -940.0,
+        y: 0.0,
+    };
+    let assets = Assets::load(std::path::Path::new(ASSETS)).expect("assets");
+    let visible = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).expect("visible");
+    let mut canvas = Pixmap::new(200, 200).expect("canvas");
+    let mut taken = Vec::new();
+    let region = &regions(&world)[0];
+    overview::name(
+        &mut canvas,
+        &world,
+        &assets,
+        region,
+        &mut taken,
+        |_| view,
+        (visible, 2),
+    );
+    assert!(
+        taken.len() == 1 && taken[0].right() <= 62.0 && taken[0].left() >= 0.0,
+        "{taken:?}"
+    );
+}
+
 #[tokio::test]
 async fn both_boards_are_drawn_and_kept_until_the_world_changes() {
     let boards = Boards::new(ASSETS);
