@@ -1,7 +1,7 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use sequoia_shared::{GuildRef, Region as Place, Territory, TerritoryMap, TerritoryRuntimeData};
 
-use super::regions::{Mask, regions};
+use super::label::{Label, Words};
 use super::*;
 
 const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../client/public");
@@ -49,17 +49,6 @@ fn world() -> World {
 }
 
 #[test]
-fn neighbouring_lands_of_one_guild_form_one_region() {
-    let world = world();
-    let mut sizes: Vec<usize> = regions(&world)
-        .iter()
-        .map(|region| region.lands.len())
-        .collect();
-    sizes.sort_unstable();
-    assert_eq!(sizes, [1, 1, 1, 1, 2]);
-}
-
-#[test]
 fn a_dark_guild_colour_becomes_readable_and_a_light_one_stays() {
     let light =
         |[r, g, b]: [u8; 3]| 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
@@ -69,56 +58,48 @@ fn a_dark_guild_colour_becomes_readable_and_a_light_one_stays() {
 }
 
 #[test]
-fn the_gap_between_two_lands_of_one_guild_is_filled() {
-    let world = world();
-    let view = View {
-        left: 0.0,
-        top: -2000.0,
-        scale: 1.0,
-        x: 10.0,
-        y: 10.0,
+fn a_label_stays_inside_its_territory_or_is_left_out() {
+    let assets = Assets::load(std::path::Path::new(ASSETS)).expect("assets");
+    let label = Label {
+        crown: None,
+        lines: vec![Words {
+            text: "SEQ".to_string(),
+            face: &assets.bold,
+            cell: 2,
+            ink: tint([255, 255, 255], 1.0),
+        }],
     };
-    let mut canvas = Pixmap::new(400, 300).expect("canvas");
-    Mask::new(&world, 400, 300, |_| view).paint(&mut canvas, &world, |_| regions::Paints {
-        fill: 1.0,
-        edge: 1.0,
-        border: 1,
-    });
-    assert_eq!(canvas.pixel(112, 50).expect("gap").alpha(), 255);
-    assert_eq!(canvas.pixel(300, 250).expect("empty").alpha(), 0);
+    let room = Rect::from_xywh(100.0, 50.0, 90.0, 60.0).expect("room");
+    let spot = label.within(room, |_| true).expect("spot");
+    assert!(room.intersect(&spot) == Some(spot), "{spot:?}");
+    let busy = |other: Rect| lands::apart(spot, other);
+    let moved = label.within(room, busy).expect("another spot");
+    assert!(
+        room.intersect(&moved) == Some(moved) && lands::apart(spot, moved),
+        "{moved:?}"
+    );
+    let small = Rect::from_xywh(0.0, 0.0, 30.0, 12.0).expect("small");
+    assert!(label.within(small, |_| true).is_none());
 }
 
 #[test]
-fn a_name_is_drawn_on_the_visible_part_of_a_large_region() {
-    let world = World::new(
-        &TerritoryMap::from([("A".to_string(), land("Sequoia", [-900, -2000], &[]))]),
-        now(),
+fn a_connection_far_away_ends_at_the_edge_of_the_picture() {
+    let open = Rect::from_ltrb(372.0, 6.0, 1018.0, 334.0).expect("open");
+    let (x, y) = closeup::inside((700.0, 176.0), (700.0, -900.0), open);
+    assert!((x - 700.0).abs() < 0.1 && (y - 14.0).abs() < 0.1, "{x} {y}");
+    assert_eq!(
+        closeup::inside((700.0, 176.0), (760.0, 200.0), open),
+        (760.0, 200.0)
     );
-    let view = View {
-        left: -900.0,
-        top: -2000.0,
-        scale: 10.0,
-        x: -940.0,
-        y: 0.0,
-    };
+}
+
+#[test]
+fn a_name_wraps_between_words_and_never_inside_one() {
     let assets = Assets::load(std::path::Path::new(ASSETS)).expect("assets");
-    let visible = Rect::from_xywh(0.0, 0.0, 200.0, 200.0).expect("visible");
-    let mut canvas = Pixmap::new(200, 200).expect("canvas");
-    let mut taken = Vec::new();
-    let region = &regions(&world)[0];
-    overview::name(
-        &mut canvas,
-        &world,
-        &assets,
-        region,
-        &mut taken,
-        |_| view,
-        (visible, 2),
-    );
-    assert!(
-        taken.len() == 1 && taken[0].right() <= 62.0 && taken[0].left() >= 0.0,
-        "{taken:?}"
-    );
+    let wrap = |room| label::wrapped("Forgotten Path", &assets.regular, 2, room);
+    assert_eq!(wrap(400.0).expect("one line"), ["Forgotten Path"]);
+    assert_eq!(wrap(110.0).expect("two lines"), ["Forgotten", "Path"]);
+    assert!(wrap(60.0).is_none());
 }
 
 #[tokio::test]

@@ -1,7 +1,8 @@
 mod closeup;
 mod ground;
+mod label;
+mod lands;
 mod overview;
-mod regions;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -20,7 +21,6 @@ use super::MapImageError;
 use super::assets::Assets;
 use ground::Ground;
 
-const JPEG_QUALITY: u8 = 88;
 const KEPT: usize = 24;
 const WAITING: usize = 24;
 const DRAWING: usize = 2;
@@ -312,8 +312,13 @@ impl Shared {
 fn jpeg(canvas: &Pixmap) -> Result<Bytes, MapImageError> {
     let side = |value: u32| u16::try_from(value).map_err(|_| MapImageError::Canvas);
     let mut out = Vec::with_capacity(canvas.data().len() / 8);
-    let mut encoder = Encoder::new(&mut out, JPEG_QUALITY);
-    encoder.set_sampling_factor(SamplingFactor::F_1_1);
+    let (quality, sampling) = if canvas.width() > closeup::WIDTH {
+        (82, SamplingFactor::F_2_2)
+    } else {
+        (88, SamplingFactor::F_1_1)
+    };
+    let mut encoder = Encoder::new(&mut out, quality);
+    encoder.set_sampling_factor(sampling);
     encoder
         .encode(
             canvas.data(),

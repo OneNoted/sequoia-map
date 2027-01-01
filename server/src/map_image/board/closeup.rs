@@ -1,47 +1,42 @@
-use tiny_skia::{
-    ColorU8, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform,
-};
+use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, StrokeDash, Transform};
 
 use super::super::MapImageError;
 use super::super::assets::Assets;
-use super::super::glyphs::draw_text;
-use super::super::paint::{draw_crown, fill_rect, solid_paint, stroke_inset};
-use super::super::palette::{self, color};
+use super::super::paint::{solid_paint, stroke_inset};
+use super::super::palette;
 use super::ground::{Area, Ground, NIGHT};
-use super::overview::{free, name, style};
-use super::regions::regions;
+use super::label::{Label, Tag, Words, wrapped};
+use super::lands::{Line, apart, leaving, meets, stroke, territory, web};
 use super::{Land, View, World, tint};
 
 pub(super) const WIDTH: u32 = 1024;
-pub(super) const HEIGHT: u32 = 600;
+pub(super) const HEIGHT: u32 = 720;
 
-const FOCUS: (f32, f32) = (700.0, 176.0);
-const REACH: (f32, f32) = (214.0, 106.0);
-const OPEN: [f32; 4] = [372.0, 6.0, 1018.0, 334.0];
-const LINE: usize = 13;
-const ROW: f32 = 20.0;
+const FOCUS: (f32, f32) = (696.0, 224.0);
+const REACH: (f32, f32) = (190.0, 150.0);
+const CLOSEST: f32 = 1.6;
+const OPEN: [f32; 4] = [372.0, 6.0, 1018.0, 446.0];
+const TITLE: [f32; 4] = [42.0, 30.0, 560.0, 74.0];
 const CROWN: u32 = 32;
-const FILL: f32 = 0.4;
-const EDGE: f32 = 0.92;
-const EDGE_BLOCKS: f32 = 4.0;
 const DOT: f32 = 5.0;
 const HELD: [u8; 3] = [255, 255, 255];
 const LOST: [u8; 3] = [255, 85, 85];
 
 fn view(world: &World, focus: usize) -> View {
     let land = &world.lands[focus];
-    let middle = |low: i32, high: i32| (low + high + 1) as f32 / 2.0;
-    let (x, z) = (
-        middle(land.bounds[0], land.bounds[2]),
-        middle(land.bounds[1], land.bounds[3]),
-    );
-    let (mut wide, mut high) = (120.0_f32, 90.0_f32);
-    for &link in &land.links {
-        let [left, top, right, bottom] = world.lands[link].bounds;
-        wide = wide.max((middle(left, right) - x).abs());
-        high = high.max((middle(top, bottom) - z).abs());
-    }
-    let scale = (REACH.0 / wide).min(REACH.1 / high).clamp(0.45, 1.5);
+    let [left, top, right, bottom] = land.bounds.map(|edge| edge as f32);
+    let (x, z) = ((left + right + 1.0) / 2.0, (top + bottom + 1.0) / 2.0);
+    let scale = land
+        .links
+        .iter()
+        .map(|&link| {
+            let [left, top, right, bottom] = world.lands[link].bounds.map(|edge| edge as f32);
+            let wide = (left - x).max(x - right).max(1.0);
+            let high = (top - z).max(z - bottom).max(1.0);
+            (REACH.0 / wide).min(REACH.1 / high)
+        })
+        .fold(CLOSEST, f32::min)
+        .max(0.45);
     View {
         left: x,
         top: z,
@@ -68,7 +63,7 @@ pub(super) fn draw(
     for other in &world.lands {
         territory(&mut canvas, world, other, view);
     }
-    web(&mut canvas, world, view);
+    web(&mut canvas, world, |_| view);
 
     let land = &world.lands[focus];
     let [left, top, right, bottom] = OPEN;
@@ -76,229 +71,224 @@ pub(super) fn draw(
     else {
         return Ok(canvas);
     };
-    let mut lines = Vec::new();
-    for &link in &land.links {
-        let held = land.owner.is_some() && world.lands[link].owner == land.owner;
-        lines.push(link_to(
-            &mut canvas,
-            rect,
-            view.centre(&world.lands[link]),
-            held,
-        ));
-    }
     stroke_inset(&mut canvas, rect, palette::GOLD, 3.0, 0.0);
-    let mut taken = vec![rect];
-    for (_, (x, y)) in &lines {
-        let size = 2.0 * DOT + 4.0;
-        taken.extend(Rect::from_xywh(x - size / 2.0, y - size / 2.0, size, size));
+    let mut taken: Vec<Rect> = title(assets, land).into_iter().collect();
+    taken.extend(tagged(&mut canvas, world, land, rect, assets, |_| true));
+
+    let lines: Vec<Line> = land
+        .links
+        .iter()
+        .map(|&link| {
+            let end = inside(view.centre(land), view.centre(&world.lands[link]), open);
+            (leaving(rect, end), end)
+        })
+        .collect();
+    let mut named = Vec::new();
+    for (at, &link) in land.links.iter().enumerate() {
+        let other = &world.lands[link];
+        let found = view
+            .rect(other)
+            .and_then(|room| room.intersect(&open))
+            .and_then(|room| {
+                let clear = |spot: Rect| taken.iter().all(|other| apart(*other, spot));
+                let away = |spot: Rect| {
+                    clear(spot)
+                        && lines
+                            .iter()
+                            .enumerate()
+                            .all(|(line, ends)| line == at || !meets(spot, *ends))
+                };
+                neighbour(world, other, assets, room, away)
+                    .or_else(|| neighbour(world, other, assets, room, clear))
+            });
+        let found = found.or_else(|| beside(other, lines[at], assets, open, &taken));
+        taken.extend(found.as_ref().map(|(_, spot, _)| *spot));
+        named.push(found);
     }
-    if land.headquarters {
-        let half = CROWN as f32 / 2.0;
-        draw_crown(
-            &mut canvas,
-            &assets.crown,
-            (FOCUS.0 - half, FOCUS.1 - half),
-            CROWN,
-        );
+    for ((at, &link), found) in land.links.iter().enumerate().zip(&named) {
+        let held = land.owner.is_some() && world.lands[link].owner == land.owner;
+        let (line, dotted) = match found {
+            Some((_, spot, true)) => {
+                let from = leaving(rect, middle(*spot));
+                ((from, leaving(*spot, from)), false)
+            }
+            _ => (lines[at], true),
+        };
+        connection(&mut canvas, line, held, dotted);
     }
-    for &link in &land.links {
-        title(
-            &mut canvas,
-            &world.lands[link],
-            view,
-            assets,
-            &lines,
-            &mut taken,
-            open,
-        );
+    for (label, spot, _) in named.iter().flatten() {
+        label.draw(&mut canvas, assets, *spot);
     }
-    for region in regions(world)
-        .into_iter()
-        .filter(|region| Some(region.owner) != land.owner)
-    {
-        name(
-            &mut canvas,
-            world,
-            assets,
-            &region,
-            &mut taken,
-            |_| view,
-            (open, 4),
-        );
+    for (at, other) in world.lands.iter().enumerate() {
+        let link = land.links.iter().position(|&link| link == at);
+        let named = link.and_then(|link| named[link].as_ref());
+        if at == focus || named.is_some_and(|(_, _, inside)| *inside) {
+            continue;
+        }
+        if let Some(room) = view.rect(other).and_then(|room| room.intersect(&open)) {
+            let spot = tagged(&mut canvas, world, other, room, assets, |spot| {
+                taken.iter().all(|other| apart(*other, spot))
+                    && lines.iter().all(|ends| !meets(spot, *ends))
+            });
+            taken.extend(spot);
+        }
     }
     Ok(canvas)
 }
 
-fn territory(canvas: &mut Pixmap, world: &World, land: &Land, view: View) {
-    let Some(rect) = view.rect(land) else {
-        return;
-    };
-    let edge = (EDGE_BLOCKS * view.scale).max(2.0);
-    let Some(house) = world.house(land) else {
-        stroke_inset(canvas, rect, palette::UNCLAIMED, edge, 0.0);
-        return;
-    };
-    fill_rect(canvas, rect, tint(house.color, FILL));
-    stroke_inset(canvas, rect, tint(house.color, EDGE), edge, 0.0);
+fn title(assets: &Assets, land: &Land) -> Option<Rect> {
+    let [left, top, room, high] = TITLE;
+    let wide = (3..=7)
+        .rev()
+        .map(|cell| assets.regular.width(&land.name, cell))
+        .find(|wide| *wide <= room)
+        .unwrap_or(room);
+    Rect::from_xywh(left, top, wide, high)
 }
 
-fn stroke(
+fn tagged(
     canvas: &mut Pixmap,
-    (from, to): ((f32, f32), (f32, f32)),
-    ink: ColorU8,
-    width: f32,
-    dash: Option<StrokeDash>,
-) {
-    let mut path = PathBuilder::new();
-    path.move_to(from.0, from.1);
-    path.line_to(to.0, to.1);
-    let stroke = Stroke {
-        width,
-        line_cap: LineCap::Round,
-        dash,
-        ..Stroke::default()
-    };
-    if let Some(path) = path.finish() {
-        let paint: Paint = solid_paint(ink);
-        canvas.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
-}
-
-fn web(canvas: &mut Pixmap, world: &World, view: View) {
-    for (at, land) in world.lands.iter().enumerate() {
-        for &to in land.links.iter().filter(|&&to| to > at) {
-            let ends = (view.centre(land), view.centre(&world.lands[to]));
-            stroke(canvas, ends, tint(HELD, 0.1), 2.4, None);
-            stroke(canvas, ends, tint(HELD, 0.1), 1.0, None);
-        }
-    }
-}
-
-type Line = ((f32, f32), (f32, f32));
-
-fn link_to(canvas: &mut Pixmap, rect: Rect, to: (f32, f32), held: bool) -> Line {
-    let (x, y) = (
-        (rect.left() + rect.right()) / 2.0,
-        (rect.top() + rect.bottom()) / 2.0,
-    );
-    let (dx, dy) = (to.0 - x, to.1 - y);
-    let share = (rect.width() / 2.0 / dx.abs().max(0.01))
-        .min(rect.height() / 2.0 / dy.abs().max(0.01))
-        .min(1.0);
-    let line = ((x + dx * share, y + dy * share), to);
-    let ink = tint(if held { HELD } else { LOST }, 1.0);
-    let dash = if held {
-        None
-    } else {
-        StrokeDash::new(vec![9.0, 8.0], 0.0)
-    };
-    stroke(canvas, line, tint(NIGHT, 0.6), 6.0, None);
-    stroke(canvas, line, ink, 2.5, dash);
-    for (radius, ink) in [(DOT + 1.5, tint(NIGHT, 0.85)), (DOT, ink)] {
-        if let Some(dot) = PathBuilder::from_circle(to.0, to.1, radius) {
-            canvas.fill_path(
-                &dot,
-                &solid_paint(ink),
-                tiny_skia::FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-    line
-}
-
-fn crosses(rect: Rect, lines: &[Line]) -> bool {
-    lines.iter().any(|(from, to)| {
-        (0..=48).any(|step| {
-            let share = step as f32 / 48.0;
-            let (x, y) = (
-                from.0 + (to.0 - from.0) * share,
-                from.1 + (to.1 - from.1) * share,
-            );
-            (rect.left() - 3.0..rect.right() + 3.0).contains(&x)
-                && (rect.top() - 3.0..rect.bottom() + 3.0).contains(&y)
-        })
-    })
-}
-
-fn wrapped(name: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for word in name.split_whitespace() {
-        match lines.last_mut() {
-            Some(line) if line.len() + word.len() < LINE => {
-                line.push(' ');
-                line.push_str(word);
-            }
-            _ => lines.push(word.to_string()),
-        }
-    }
-    lines
-}
-
-fn title(
-    canvas: &mut Pixmap,
+    world: &World,
     land: &Land,
-    view: View,
+    room: Rect,
     assets: &Assets,
-    links: &[Line],
-    taken: &mut Vec<Rect>,
+    free: impl Fn(Rect) -> bool,
+) -> Option<Rect> {
+    Tag {
+        house: world.house(land)?,
+        held: world.held(land),
+        crown: land.headquarters.then_some(CROWN),
+        largest: 3,
+        smallest: 2,
+    }
+    .draw(canvas, assets, room, free)
+}
+
+type Named<'a> = (Label<'a>, Rect, bool);
+
+fn neighbour<'a>(
+    world: &World,
+    land: &Land,
+    assets: &'a Assets,
+    room: Rect,
+    free: impl Fn(Rect) -> bool,
+) -> Option<Named<'a>> {
+    let names = wrapped(&land.name, &assets.regular, 2, room.width() - 8.0)?;
+    for tagged in [true, false] {
+        let house = world.house(land).filter(|_| tagged);
+        let tag = house.map(|house| Words {
+            text: house.prefix.clone(),
+            face: &assets.bold,
+            cell: 2,
+            ink: tint(house.ink, 1.0),
+        });
+        let lines = names.iter().map(|text| Words {
+            text: text.clone(),
+            face: &assets.regular,
+            cell: 2,
+            ink: palette::TEXT,
+        });
+        let label = Label {
+            crown: land.headquarters.then_some(CROWN).filter(|_| tagged),
+            lines: lines.chain(tag).collect(),
+        };
+        if let Some(spot) = label.within(room, &free) {
+            return Some((label, spot, true));
+        }
+    }
+    None
+}
+
+fn beside<'a>(
+    land: &Land,
+    (_, (x, y)): Line,
+    assets: &'a Assets,
     open: Rect,
-) {
-    let lines = wrapped(&land.name);
-    let width = |line: &String| assets.regular.width(line, 2);
-    let wide = lines.iter().map(width).fold(0.0, f32::max) + 4.0;
-    let high = lines.len() as f32 * ROW;
-    let (x, y) = view.centre(land);
-    let away = DOT + 6.0;
-    let (over, under) = (y - away - high, y + away);
-    let (first, second) = if y < FOCUS.1 {
-        (over, under)
-    } else {
-        (under, over)
+    taken: &[Rect],
+) -> Option<Named<'a>> {
+    let label = Label {
+        crown: None,
+        lines: wrapped(&land.name, &assets.regular, 2, 150.0)?
+            .into_iter()
+            .map(|text| Words {
+                text,
+                face: &assets.regular,
+                cell: 2,
+                ink: palette::TEXT,
+            })
+            .collect(),
     };
-    let middle = y - high / 2.0;
+    let (wide, high) = label.size();
+    let away = DOT + 5.0;
     let (west, east) = (x - wide - away, x + away);
     let (near, far) = if x < FOCUS.0 {
         (west, east)
     } else {
         (east, west)
     };
+    let (over, under) = (y - away - high, y + away);
     let spots = [
-        (x - wide / 2.0, first),
-        (near, middle),
-        (x - wide / 2.0, second),
-        (far, middle),
-        (near, first),
-        (near, second),
+        (near, y - high / 2.0),
+        (x - wide / 2.0, if y < FOCUS.1 { over } else { under }),
+        (far, y - high / 2.0),
+        (x - wide / 2.0, if y < FOCUS.1 { under } else { over }),
     ];
-    let placed = |(left, top): (f32, f32)| {
-        let left = left.clamp(open.left(), open.right() - wide);
-        let top = top.clamp(open.top(), open.bottom() - high);
-        Rect::from_xywh(left, top, wide, high)
-    };
-    let room: Vec<Rect> = spots
+    let spot = spots
         .into_iter()
-        .filter_map(placed)
-        .filter(|rect| free(taken, *rect))
-        .collect();
-    let Some(rect) = room
-        .iter()
-        .find(|rect| !crosses(**rect, links))
-        .or(room.first())
-        .copied()
-    else {
-        return;
+        .filter_map(|(left, top)| {
+            let left = left.clamp(open.left(), open.right() - wide);
+            let top = top.clamp(open.top(), open.bottom() - high);
+            Rect::from_xywh(left.round(), top.round(), wide, high)
+        })
+        .find(|spot| taken.iter().all(|other| apart(*other, *spot)))?;
+    Some((label, spot, false))
+}
+
+fn middle(rect: Rect) -> (f32, f32) {
+    (
+        (rect.left() + rect.right()) / 2.0,
+        (rect.top() + rect.bottom()) / 2.0,
+    )
+}
+
+fn connection(canvas: &mut Pixmap, (from, to): Line, held: bool, dotted: bool) {
+    let ink = tint(if held { HELD } else { LOST }, 1.0);
+    let dash = if held {
+        None
+    } else {
+        StrokeDash::new(vec![9.0, 8.0], 0.0)
     };
-    for (row, line) in lines.iter().enumerate() {
-        let left = rect.left() + (rect.width() - width(line)) / 2.0;
-        draw_text(
-            canvas,
-            &assets.regular,
-            line,
-            (left, rect.top() + 3.0 + row as f32 * ROW),
-            style(2, color(palette::TEXT)),
-        );
+    stroke(canvas, (from, to), tint(NIGHT, 0.6), 6.0, None);
+    stroke(canvas, (from, to), ink, 2.5, dash);
+    if !dotted {
+        return;
     }
-    taken.push(rect);
+    for (radius, ink) in [(DOT + 1.5, tint(NIGHT, 0.85)), (DOT, ink)] {
+        if let Some(dot) = PathBuilder::from_circle(to.0, to.1, radius) {
+            canvas.fill_path(
+                &dot,
+                &solid_paint(ink),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+}
+
+pub(super) fn inside(from: (f32, f32), to: (f32, f32), open: Rect) -> (f32, f32) {
+    let room = |at: f32, step: f32, low: f32, high: f32| {
+        let edge = if step < 0.0 { low } else { high };
+        if step.abs() < 0.01 {
+            1.0
+        } else {
+            (edge - at) / step
+        }
+    };
+    let pad = DOT + 3.0;
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let share = room(from.0, dx, open.left() + pad, open.right() - pad)
+        .min(room(from.1, dy, open.top() + pad, open.bottom() - pad))
+        .clamp(0.0, 1.0);
+    (from.0 + dx * share, from.1 + dy * share)
 }
