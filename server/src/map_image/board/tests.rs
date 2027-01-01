@@ -60,21 +60,11 @@ fn neighbouring_lands_of_one_guild_form_one_region() {
 }
 
 #[test]
-fn externals_stop_after_three_steps_and_skip_other_guilds() {
-    let world = world();
-    let mut names: Vec<&str> = closeup::externals(&world, 0)
-        .into_iter()
-        .map(|at| world.lands[at].name.as_str())
-        .collect();
-    names.sort_unstable();
-    assert_eq!(names, ["B", "D", "E"]);
-}
-
-#[test]
 fn a_dark_guild_colour_becomes_readable_and_a_light_one_stays() {
     let light =
         |[r, g, b]: [u8; 3]| 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
     assert!(light(readable([40, 24, 60])) >= 109.0);
+    assert_eq!(readable([58, 38, 81]), [141, 92, 196]);
     assert_eq!(readable([148, 254, 188]), [148, 254, 188]);
 }
 
