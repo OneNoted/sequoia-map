@@ -89,7 +89,7 @@ fn alpha(opacity: f32) -> u8 {
     (opacity * 255.0).round() as u8
 }
 
-fn solid_paint(value: ColorU8) -> Paint<'static> {
+pub(super) fn solid_paint(value: ColorU8) -> Paint<'static> {
     let mut paint = Paint {
         anti_alias: true,
         ..Paint::default()
@@ -98,12 +98,18 @@ fn solid_paint(value: ColorU8) -> Paint<'static> {
     paint
 }
 
-fn fill_rect(canvas: &mut Pixmap, rect: Rect, value: ColorU8) {
+pub(super) fn fill_rect(canvas: &mut Pixmap, rect: Rect, value: ColorU8) {
     canvas.fill_rect(rect, &solid_paint(value), Transform::identity(), None);
 }
 
 /// Strokes the rectangle's inside edge, `inset` pixels in from its bounds.
-fn stroke_inset(canvas: &mut Pixmap, rect: Rect, value: ColorU8, width: f32, inset: f32) {
+pub(super) fn stroke_inset(
+    canvas: &mut Pixmap,
+    rect: Rect,
+    value: ColorU8,
+    width: f32,
+    inset: f32,
+) {
     let half = width / 2.0 + inset;
     let Some(inner) = Rect::from_ltrb(
         rect.left() + half,
@@ -281,7 +287,7 @@ fn plan_label(assets: &Assets, plot: &Plot, tag: &str, rect: Rect, max_cell: u32
         })
 }
 
-fn draw_crown(canvas: &mut Pixmap, crown: &Pixmap, (x, y): (f32, f32), size: u32) {
+pub(super) fn draw_crown(canvas: &mut Pixmap, crown: &Pixmap, (x, y): (f32, f32), size: u32) {
     let scale = size as f32 / crown.width() as f32;
     canvas.draw_pixmap(
         0,

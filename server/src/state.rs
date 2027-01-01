@@ -22,6 +22,7 @@ use crate::config::{
 };
 use crate::history::writer::HistoryWriter;
 use crate::map_image::MapImages;
+use crate::map_image::board::Boards;
 use crate::routes::war_access::WarAccess;
 use crate::services::wynncraft_api::GuildSeasonDefinition;
 
@@ -233,6 +234,7 @@ pub struct AppState {
     pub observability: Arc<ObservabilityCounters>,
     /// Renderer and caches behind the public map image endpoints.
     pub map_images: MapImages,
+    pub map_boards: Boards,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -557,6 +559,7 @@ impl AppState {
             guild_catalog_url: Arc::new(WYNNCRAFT_GUILD_LIST_URL.to_string()),
             observability: Arc::new(ObservabilityCounters::default()),
             map_images: MapImages::new(map_image_assets_dir()),
+            map_boards: Boards::new(map_image_assets_dir()),
         }
     }
 }

@@ -38,6 +38,7 @@ base64 = "0.22"
 tower = { version = "0.5", features = ["util"] }
 fast_image_resize = "6.1"
 image-webp = "0.2.4"
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 png = "0.18.1"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }

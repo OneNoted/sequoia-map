@@ -5,6 +5,7 @@
 //! queue, and the latest encoded image per format and width is cached.
 //!
 mod assets;
+pub mod board;
 mod encode;
 mod frame;
 mod glyphs;

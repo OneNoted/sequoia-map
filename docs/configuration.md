@@ -83,6 +83,18 @@ addition to the capture index. Ten distinct full-size PNGs can use about 340 MiB
 The server image sets `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072` and
 `MALLOC_TRIM_THRESHOLD_=131072` to return large allocations to the system.
 
+### Discord board
+
+`GET /api/live/board.jpg` draws the same snapshot for Discord: dark terrain, one area and
+name per guild, the guild list and the latest captures, 2000 by 1500 pixels. With
+`?around=NAME` it draws the surroundings of one territory, 1024 by 600, with its
+connections; the backend writes its card over the left and lower part. Unknown names
+answer 404, an empty snapshot or a full queue 503.
+
+The terrain is prepared once after startup and kept in two unnamed files under `TMPDIR`,
+12 MB for the whole board and 92 MB for the surroundings. Pictures are kept until the
+territories or the minute change.
+
 ## Deployment settings
 
 The [deployment guide](deployment.md) covers domains, TLS and images.
