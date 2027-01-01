@@ -934,7 +934,7 @@ mod tests {
     };
     use sqlx::postgres::PgPoolOptions;
 
-    use crate::handoff::Service;
+    use crate::handover;
     use crate::history::ticks;
     use crate::state::{AppState, PreSerializedEvent};
 
@@ -982,7 +982,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn previous_release_handoff_round_trips_without_clock_fields() {
+    async fn a_saved_server_state_round_trips() {
         let previous = serde_json::json!({
             "live": {"seq": 41, "timestamp": "2026-12-19T13:00:00Z",
                      "territories": single_territory_map("g", "Guild", "G")},
@@ -994,16 +994,15 @@ mod tests {
                 "pending_facts": 0, "pending_reports": 0, "pending_items": 0
             },
             "overrides": {}, "extra": {}, "colors": {}, "wars": null,
-            "next_poll": 1797685210000_u64, "access": []
+            "next_poll": 1797685210000_u64
         });
-        let candidate = AppState::new(None);
-        candidate
-            .load(serde_json::to_vec(&previous).unwrap())
+        let next = AppState::new(None);
+        handover::load(&next, &serde_json::to_vec(&previous).unwrap())
             .await
             .unwrap();
-        let rollback: serde_json::Value =
-            serde_json::from_slice(&candidate.save().await.unwrap()).unwrap();
-        assert_eq!(rollback, previous);
+        let saved = handover::save(&next, &lazy_test_pool()).await.unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved, previous);
     }
 
     #[tokio::test]
@@ -1050,7 +1049,8 @@ mod tests {
 
         let first = AppState::new(Some(pool.clone()));
         let second = AppState::new(Some(pool.clone()));
-        first.recover().await.unwrap();
+        handover::recover(&first, &pool).await.unwrap();
+        first.resource_metrics.recover(&pool).await.unwrap();
         for i in 0..=6 {
             record(&first, i * 10, 1).await;
         }
@@ -1066,7 +1066,9 @@ mod tests {
             ..poll()
         });
         let frozen = first.writer_gate.write().await;
-        second.load(first.save().await.unwrap()).await.unwrap();
+        let saved = handover::save(&first, &pool).await.unwrap();
+        handover::load(&second, &saved).await.unwrap();
+        second.resource_metrics.recover(&pool).await.unwrap();
         assert_eq!(second.next_poll.load(Relaxed), 10000);
         for i in 8..=12 {
             record(&second, i * 10, 1).await;
@@ -1079,7 +1081,8 @@ mod tests {
         );
         record(&second, 130, 1).await;
         let other_seq = second.next_seq.load(Relaxed);
-        first.recover().await.unwrap();
+        handover::recover(&first, &pool).await.unwrap();
+        first.resource_metrics.recover(&pool).await.unwrap();
         assert!(first.next_seq.load(Relaxed) > other_seq);
         assert_eq!(first.next_poll.load(Relaxed), 0);
         drop(frozen);

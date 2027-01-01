@@ -186,7 +186,7 @@ pub struct ExtraTerrInfo {
 
 #[derive(Clone)]
 pub struct AppState {
-    pub writer_gate: crate::handoff::Gate,
+    pub writer_gate: crate::handover::Gate,
     pub draining: Arc<AtomicBool>,
     pub next_poll: Arc<AtomicU64>,
     pub live_snapshot: Arc<RwLock<LiveSnapshot>>,
