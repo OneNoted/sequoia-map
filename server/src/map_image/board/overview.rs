@@ -100,8 +100,18 @@ pub(super) fn draw(
             ));
         }
     }
-    for region in regions(world) {
-        name(&mut canvas, world, assets, &region, &mut taken, view, 9);
+    if let Some(whole) = Rect::from_xywh(0.0, 0.0, WIDTH as f32, HEIGHT as f32) {
+        for region in regions(world) {
+            name(
+                &mut canvas,
+                world,
+                assets,
+                &region,
+                &mut taken,
+                view,
+                (whole, 9),
+            );
+        }
     }
     panel(&mut canvas, world, assets);
     Ok(canvas)
@@ -177,7 +187,7 @@ pub(super) fn name(
     region: &Region,
     taken: &mut Vec<Rect>,
     view: impl Fn(&Land) -> View,
-    largest: u32,
+    (visible, largest): (Rect, u32),
 ) {
     let Some(house) = world
         .houses
@@ -190,6 +200,7 @@ pub(super) fn name(
         .lands
         .iter()
         .filter_map(|&at| view(&world.lands[at]).rect(&world.lands[at]))
+        .filter_map(|rect| rect.intersect(&visible))
         .collect();
     let (mut weight, mut x, mut y) = (0.0, 0.0, 0.0);
     let mut around: Option<Rect> = None;

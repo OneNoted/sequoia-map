@@ -17,6 +17,7 @@ pub(super) const HEIGHT: u32 = 600;
 
 const FOCUS: (f32, f32) = (704.0, 214.0);
 const REACH: (f32, f32) = (300.0, 196.0);
+const OPEN: (f32, f32) = (400.0, 390.0);
 const HOPS: u32 = 3;
 const LINE: usize = 13;
 const CROWN: u32 = 32;
@@ -118,11 +119,21 @@ pub(super) fn draw(
     for &link in &land.links {
         title(&mut canvas, world, link, view, assets, &mut taken);
     }
-    for region in regions(world)
-        .into_iter()
-        .filter(|region| Some(region.owner) != land.owner)
-    {
-        name(&mut canvas, world, assets, &region, &mut taken, |_| view, 4);
+    if let Some(open) = Rect::from_ltrb(OPEN.0, 0.0, WIDTH as f32, OPEN.1) {
+        for region in regions(world)
+            .into_iter()
+            .filter(|region| Some(region.owner) != land.owner)
+        {
+            name(
+                &mut canvas,
+                world,
+                assets,
+                &region,
+                &mut taken,
+                |_| view,
+                (open, 4),
+            );
+        }
     }
     Ok(canvas)
 }
