@@ -85,14 +85,15 @@ The server image sets `MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072` and
 
 ### Discord board
 
-`GET /api/live/board.jpg` draws the same snapshot for Discord in the map's own colours, with one area and
-name per guild, the guild list and the latest captures, 2000 by 1500 pixels. With
-`?around=NAME` it draws the surroundings of one territory, 1024 by 600, with its
-connections marked; the backend writes its card over the left and lower part. Unknown names
-answer 404, an empty snapshot or a full queue 503.
+`GET /api/live/board.jpg` draws the same snapshot for Discord in the map's own colours:
+every territory with its guild's tag and hold time, the guild list and the latest
+captures, 4000 by 3000 pixels. With `?around=NAME` it draws the surroundings of one
+territory, 1024 by 720, with its connections marked and named; the backend writes its card
+over the left and lower part. A label that does not fit its territory is left out. Unknown
+names answer 404, an empty snapshot or a full queue 503.
 
 The terrain is prepared once after startup and kept in two unnamed files under `TMPDIR`,
-12 MB for the whole board and 92 MB for the surroundings. Pictures are kept until the
+48 MB for the whole board and 92 MB for the surroundings. Pictures are kept until the
 territories or the minute change.
 
 ## Deployment settings
