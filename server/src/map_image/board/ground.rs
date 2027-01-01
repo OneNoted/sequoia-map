@@ -13,8 +13,6 @@ use super::super::assets::read_webp;
 use super::overview;
 
 pub(super) const NIGHT: [u8; 3] = [9, 11, 18];
-const COLOUR: f32 = 0.55;
-const LIGHT: f32 = 0.52;
 const WHOLE: Area = Area {
     left: -2560,
     top: -6656,
@@ -106,7 +104,7 @@ impl Ground {
                     .chunks_exact_mut(3)
                     .zip(pixels.chunks_exact(image.channels))
                 {
-                    if let Some(colour) = graded(from) {
+                    if let Some(colour) = natural(from) {
                         to.copy_from_slice(&colour);
                     } else if to == [0, 0, 0] {
                         to.copy_from_slice(&NIGHT);
@@ -145,7 +143,7 @@ impl Ground {
                     .chunks_exact_mut(3)
                     .zip(image.pixels[from..].chunks_exact(image.channels))
                 {
-                    if let Some(colour) = graded(from) {
+                    if let Some(colour) = natural(from) {
                         to.copy_from_slice(&colour);
                     }
                 }
@@ -192,21 +190,11 @@ fn cut(file: &File, area: Area) -> Result<Sheet, MapImageError> {
     })
 }
 
-fn graded(pixel: &[u8]) -> Option<[u8; 3]> {
+fn natural(pixel: &[u8]) -> Option<[u8; 3]> {
     if pixel.get(3).is_some_and(|alpha| *alpha < 128) {
         return None;
     }
-    let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(f32::from);
-    let grey = 0.299 * r + 0.587 * g + 0.114 * b;
-    let channel = |value: f32, night: u8| {
-        let muted = grey + (value - grey) * COLOUR;
-        (f32::from(night) * 0.8 + muted * LIGHT).clamp(1.0, 255.0) as u8
-    };
-    Some([
-        channel(r, NIGHT[0]),
-        channel(g, NIGHT[1]),
-        channel(b, NIGHT[2]),
-    ])
+    Some([pixel[0], pixel[1], pixel[2]].map(|channel| channel.max(1)))
 }
 
 fn scaled(sheet: &Sheet, (width, height): (u32, u32)) -> Result<Pixmap, MapImageError> {

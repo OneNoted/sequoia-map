@@ -167,10 +167,6 @@ pub(super) fn outline(canvas: &mut Pixmap, rect: Rect, ink: ColorU8, width: f32)
     }
 }
 
-fn lighter(channel: u8) -> u8 {
-    channel + (u8::MAX - channel) / 3
-}
-
 pub(super) fn free(taken: &[Rect], wanted: Rect) -> bool {
     taken.iter().all(|other| {
         wanted.right() <= other.left()
@@ -236,7 +232,7 @@ pub(super) fn name(
         .rev()
         .find(|&cell| assets.bold.width(&house.prefix, cell) <= wide && (7 * cell) as f32 <= high)
         .unwrap_or(2);
-    let style = style(cell, color(tint(house.color.map(lighter), 1.0)));
+    let style = style(cell, color(tint(house.ink, 1.0)));
     let size = (assets.bold.width(&house.prefix, cell), style.cap_height());
     let halo = style.halo_width;
     let shift = size.1 / 2.0 + 21.0;
@@ -292,9 +288,9 @@ fn panel(canvas: &mut Pixmap, world: &World, assets: &Assets) {
     };
     for house in world.houses.iter().take(shown) {
         let share = (house.lands as f32 / most as f32).max(0.1);
-        bar(canvas, y, house.color, share);
+        bar(canvas, y, house.ink, share);
         let base = y + (ROW - 6.0 - 28.0) / 2.0;
-        let ink = color(tint(house.color, 1.0));
+        let ink = color(tint(house.ink, 1.0));
         write(
             canvas,
             &assets.bold,
@@ -364,7 +360,7 @@ fn panel(canvas: &mut Pixmap, world: &World, assets: &Assets) {
         let Some(house) = world.house(land) else {
             continue;
         };
-        let ink = color(tint(house.color, 1.0));
+        let ink = color(tint(house.ink, 1.0));
         write(canvas, &assets.bold, &house.prefix, (PANEL_LEFT, y), 3, ink);
         let held = world.held(land);
         let end = right - assets.regular.width(&held, 3);

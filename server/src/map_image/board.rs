@@ -41,6 +41,7 @@ pub struct House {
     prefix: String,
     name: String,
     color: [u8; 3],
+    ink: [u8; 3],
     lands: u32,
 }
 
@@ -126,7 +127,8 @@ fn houses(named: &[(&String, &Territory)]) -> Vec<House> {
                     uuid: guild.uuid.clone(),
                     prefix: guild.prefix.trim().to_string(),
                     name: guild.name.trim().to_string(),
-                    color: readable([r, g, b]),
+                    color: [r, g, b],
+                    ink: readable([r, g, b]),
                     lands: 0,
                 }
             })
@@ -137,24 +139,12 @@ fn houses(named: &[(&String, &Territory)]) -> Vec<House> {
     houses
 }
 
-fn readable([r, g, b]: [u8; 3]) -> [u8; 3] {
-    let light = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
-    let (hue, saturation, lightness) = sequoia_shared::colors::rgb_to_hsl(r, g, b);
-    if light >= 110.0 {
-        return [r, g, b];
-    }
-    let mut lifted = (r, g, b);
-    for step in 1..=20 {
-        let lightness = lightness + (0.9 - lightness) * f64::from(step) / 20.0;
-        lifted = sequoia_shared::colors::hsl_to_rgb(hue, saturation.max(0.35), lightness);
-        let light = 0.2126 * f32::from(lifted.0)
-            + 0.7152 * f32::from(lifted.1)
-            + 0.0722 * f32::from(lifted.2);
-        if light >= 110.0 {
-            break;
-        }
-    }
-    lifted.into()
+fn readable(color: [u8; 3]) -> [u8; 3] {
+    let [r, g, b] = color.map(f32::from);
+    let light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let lift = (110.0 / light.max(1.0)).clamp(1.0, 255.0 / r.max(g).max(b).max(1.0));
+    let pale = ((110.0 - light * lift) / (255.0 - light * lift)).clamp(0.0, 1.0);
+    [r, g, b].map(|channel| (channel * lift + (255.0 - channel * lift) * pale).round() as u8)
 }
 
 fn tint([r, g, b]: [u8; 3], opacity: f32) -> ColorU8 {
